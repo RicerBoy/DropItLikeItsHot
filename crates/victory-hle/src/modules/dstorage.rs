@@ -1051,7 +1051,36 @@ fn into_destination(
             );
         }
     }
+    // A list with every page named whose write still fails: a page the title
+    // has just made, or a view the host refuses for a moment (commit or
+    // address space short while a load maps many at once), can come right a
+    // little later. Tried again before the request fails
+    // (`VICTORY_DSTORAGE_RETRIES`, default 12, about 1.5 s in all; 0 turns
+    // it off). A list still naming page 0 already waited above.
+    static RETRIES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let retries = *RETRIES.get_or_init(|| {
+        std::env::var("VICTORY_DSTORAGE_RETRIES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(12)
+    });
+    if !pages.contains(&0) {
+        for tries in 1..=retries {
+            std::thread::sleep(std::time::Duration::from_millis((2u64 << (tries - 1).min(6)).min(128)));
+            if super::xmem::write_physical(pages, offset, &data[..n]) {
+                tracing::info!(
+                    offset,
+                    len,
+                    tries,
+                    "dstorage: a destination's physical pages written after a retry"
+                );
+                return Ok(());
+            }
+        }
+    }
     {
+        let last_error = std::io::Error::last_os_error().raw_os_error();
+        let known = super::xmem::pages_known(pages, offset, len);
         // Said aloud: the title never reads a request's result
         // (it only polls for completion), so a destination left unwritten
         // is a model or texture that silently holds whatever its pages
@@ -1060,6 +1089,8 @@ fn into_destination(
             offset,
             len,
             pages = pages.len(),
+            known,
+            last_error,
             "dstorage: a destination's physical pages could not be written (unknown page or a host failure); its request fails"
         );
         Err(E_INVALIDARG)

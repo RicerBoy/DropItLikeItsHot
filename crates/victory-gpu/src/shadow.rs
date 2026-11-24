@@ -1676,7 +1676,10 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
-    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    // The memory-status query (`GlobalMemoryStatusEx`) only once something
+    // could go: not at all while both tables are empty or all held.
+    let idle_ms_cell = std::cell::OnceCell::new();
+    let idle_ms = || *idle_ms_cell.get_or_init(|| crate::host::ram_idle_ms(crate::host::available_physical_ram()));
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -1693,7 +1696,7 @@ pub(crate) fn let_go_idle() {
             .filter(|(_, s)| {
                 let ptr = Arc::as_ptr(s) as usize;
                 Arc::strong_count(s) == counts[&ptr]
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms(), IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1
                     && !s.writes_pending()
             })
@@ -1732,7 +1735,7 @@ pub(crate) fn let_go_idle() {
         for entry in map.values_mut() {
             let idle = entry.shadow.as_ref().is_some_and(|s| {
                 Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms(), IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1
                     && !s.writes_pending()
             });

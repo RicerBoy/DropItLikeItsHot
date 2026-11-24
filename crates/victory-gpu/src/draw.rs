@@ -1486,9 +1486,12 @@ impl State {
             return;
         }
         let memory = crate::host::host().and_then(|h| h.video_memory());
+        // Bytes of texture memory staged per frame: `VICTORY_TEXTURE_QUEUE_MB`
+        // (or `VICTORY_TEXTURE_STAGE_MB`) sets it; otherwise by the card's budget.
         static PER_FRAME_OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
         let per_frame = (*PER_FRAME_OVERRIDE.get_or_init(|| {
             std::env::var("VICTORY_TEXTURE_QUEUE_MB")
+                .or_else(|_| std::env::var("VICTORY_TEXTURE_STAGE_MB"))
                 .ok()
                 .and_then(|v| v.trim().parse::<u64>().ok())
                 .map(|mb| mb << 20)
@@ -1549,10 +1552,22 @@ impl State {
         static SPAN_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let span = std::time::Duration::from_millis(*SPAN_MS.get_or_init(|| {
             std::env::var("VICTORY_TEXTURE_QUEUE_MS")
+                .or_else(|_| std::env::var("VICTORY_TEXTURE_STAGE_MS"))
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(250)
         }));
+        // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of
+        // black surfaces at 192 MB a frame) can get three times the bytes and
+        // the time until it drains. Opt-in, `VICTORY_TEXTURE_CATCHUP=1`: on by
+        // default it held some runs at 0.2 fps for minutes after a load.
+        static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_some_and(|v| v != "0"));
+        let (per_frame, span) = if catchup && due.len() >= 1024 {
+            (per_frame * 3, span * 3)
+        } else {
+            (per_frame, span)
+        };
         let began = std::time::Instant::now();
         for (index, write) in due {
             if SPENT.load(Ordering::Relaxed) >= per_frame || began.elapsed() > span {
