@@ -42,7 +42,7 @@ Tested on one machine: Windows 11, Intel i7-14700KF, NVIDIA RTX 4070 12 GB,
 | Saves | the game autosaves a checkpoint and loads it again |
 | First gameplay scene (the prologue) | renders: characters, textures, sky, sunlit exterior; HUD, pause menu and pad input work; walking, the camera, the objective hints and the hold-LT interaction menu work (RTX 5080, 2026-11-24) |
 | Light in shadow | missing: the game's ray-traced bounce light and ray-traced lamp and sun shadows do not run yet, so anything the sun does not hit directly is black |
-| Frame rate in the world | 2-4 fps: 420-450 ms per frame by default, 240-350 ms with the newer switches (`VICTORY_RELAY=2`, or `VICTORY_LATE_WAIT=3 VICTORY_WIDE_BACK=1 VICTORY_CARD_BUFFERS_MIN_MB=1 VICTORY_CARD_BUFFERS_MB=1024`); it started at 3-6 seconds per frame. RTX 5080, 2026-11-24: 226-290 ms by default once the shader cache is warm (the first run of a build that changes shaders waits about 7 minutes on some 2,100 pipeline builds) |
+| Frame rate in the world | 2-4 fps: 420-450 ms per frame without the relay (`VICTORY_RELAY=0`), 240-350 ms with it (the default now) or with `VICTORY_LATE_WAIT=3 VICTORY_WIDE_BACK=1 VICTORY_CARD_BUFFERS_MIN_MB=1 VICTORY_CARD_BUFFERS_MB=1024`; it started at 3-6 seconds per frame. RTX 5080, 2026-11-24: 226-290 ms by default once the shader cache is warm (the first run of a build that changes shaders waits about 7 minutes on some 2,100 pipeline builds) |
 | Stability | no driver hang or device loss in normal runs (a hang introduced by the wave64 update was found and fixed: its barrier form for 64-lane programs is now off unless `VICTORY_WAVE_WIDE=1`) |
 
 ### What this fork changed (summary)
@@ -60,7 +60,7 @@ Rendering:
 Speed and memory:
 - Waits for memory values, write-watch queries and page queries no longer walk page tables per call.
 - Large title buffers get a copy in card memory, with shader writes found by hashing on the card.
-- Submissions can be sent ahead of the wait for the card (`VICTORY_LATE_WAIT`), with a relay thread that lands results as the card finishes (`VICTORY_RELAY`): in a first five-minute run the card's idle time behind the submitting thread fell from about 136 to 30 ms per frame.
+- Submissions can be sent ahead of the wait for the card (`VICTORY_LATE_WAIT`), with a relay thread that lands results as the card finishes (`VICTORY_RELAY`, at stage 2 by default; `0` turns it off): in a first five-minute run the card's idle time behind the submitting thread fell from about 136 to 30 ms per frame.
 - Title memory can be opened as a graphics heap so that buffers are used in place instead of copied (`VICTORY_INPLACE`, first stage only; a probe confirmed the approach on the test GPU).
 - The bindless texture queue no longer uploads stale views; the view table no longer grows without bound; the pipeline library is mapped instead of read into memory.
 - An intermittent device loss was traced to the pipeline library file being replaced while mapped; fixed.
@@ -68,7 +68,7 @@ Speed and memory:
 - Translated shaders get clean-up passes over the finished module (dead code, constant folding, reuse of values, branch facts); the pack's host instruction count falls by about 43 %, worth about 20 ms of GPU time per frame on the test machine (`VICTORY_SHADER_OPT=0` turns them off).
 
 Most of the newer speed changes sit behind environment switches that are off
-by default (`VICTORY_LATE_WAIT`, `VICTORY_RELAY`, `VICTORY_WIDE_BACK`,
+by default (`VICTORY_LATE_WAIT`, `VICTORY_WIDE_BACK`,
 `VICTORY_CARD_BUFFERS_MIN_MB`, `VICTORY_INPLACE`, `VICTORY_BVH_BUILDER`, ...).
 Each is described in a comment where it is read.
 
@@ -149,6 +149,17 @@ cargo test --workspace                   # needs no game data
 cargo run -p victory -- config           # check your paths
 ```
 
+On Windows systems with multiple GPUs, select the hardware adapter used by the
+shader test harness with a case-insensitive substring of its DXGI name:
+
+```powershell
+$env:VICTORY_SHADER_ADAPTER = 'NVIDIA'
+cargo test -p victory-shader --lib
+Remove-Item Env:VICTORY_SHADER_ADAPTER
+```
+
+The default is the Windows-selected adapter. Explicit WARP runs still use WARP.
+
 Run the title:
 
 ```powershell
@@ -205,6 +216,7 @@ cargo build --profile diag -p victory --features diagnostics   # target\diag\vic
 | `VICTORY_PRESS_FILE=<file>` | (release builds too) presses what is appended to the file: pad buttons, sticks `LSUP`..`RSRIGHT`, `LT` `RT` `LS` `RS`; `NAME:MS` holds, `+NAME`/`-NAME` keep a key held and let it go |
 | `VICTORY_CRASH_SAVE=<rva>:<len>,...` | saves title memory to the cache folder on a crash |
 | `VICTORY_CAPTURE=<dir>` | saves presented frames (powers of two, or `VICTORY_CAPTURE_FRAMES=<list>`) |
+| `VICTORY_CAPTURE_SYNC=1` | finishes each presented frame's PNG before presenting it (normally PNG encoding runs on a worker) |
 | `VICTORY_DUMP_TARGETS=1` | with the two above, saves every render target of those frames |
 | `VICTORY_D3D12_DEBUG=1` | host debug layer |
 | `VICTORY_D3D12_GBV=1` | with the above, GPU-based validation (bad descriptor use reported, not faulted; slow) |
@@ -219,6 +231,29 @@ cargo build --profile diag -p victory --features diagnostics   # target\diag\vic
 
 Every build appends crashes and host GPU failures to `crashes.log` in the
 title's data folder.
+
+
+## Fork notes: measured progress on one RTX 3060 12 GB (2026-11-24)
+
+Work on this fork, measured with `VICTORY_GPU_TIMING=1` and a frame grabber,
+same scene each time (the title's opening world, a city street):
+
+| change | before | after |
+| --- | --- | --- |
+| texture refresh without waiting on the remap lock (`VICTORY_TEXTURE_NO_WAIT=1`) | 312–545 ms a frame in texture work | 12–23 ms |
+| card-buffer copies kept on the card (`VICTORY_CARD_BUFFERS_MIN_MB=8`, `VICTORY_CARD_BUFFERS_MB=1536`) | heap pass 262 ms, 1 906 draws | heap pass 15–24 ms, 4 833 draws |
+| both together | 1.3–1.8 frames a second | 2.5–4 frames a second |
+
+The menu runs at a locked 30. Saves persist across restarts. Cutscenes render
+with light and subtitles.
+
+Wave64 → wave32: a console wave64 program runs on a 32-lane host as two host
+waves when its cross-lane code stays inside each half and its shared memory
+is ordered. This fork adds an analysis that also halves programs whose every
+shared-memory access names only the lane's own words (the address derives
+from the thread id), which needs no ordering at all: of 1 163 dumped compute
+programs, 37 more now run in waves of 32 than did before. The probe lives in
+`crates/victory-shader/examples` (`wave_why`, `lds_dump`, `validate_dump`).
 
 ## License
 

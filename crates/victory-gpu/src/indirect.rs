@@ -20,8 +20,6 @@
 //! dispatches, the budget) cut legitimate work beyond them; raise them if
 //! the title needs more.
 
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
 
@@ -158,47 +156,14 @@ fn clamp() -> Option<&'static Clamp> {
 
 fn make() -> windows::core::Result<Clamp> {
     let device = &host().ok_or_else(windows::core::Error::empty)?.device;
-    make_for(device)
+    make_for(device, SOURCE)
 }
 
-fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
-    let mut code: Option<ID3DBlob> = None;
-    let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; out pointers ours.
-    let compiled = unsafe {
-        D3DCompile(
-            SOURCE.as_ptr().cast(),
-            SOURCE.len(),
-            s!("clamp"),
-            None,
-            None,
-            s!("main"),
-            s!("cs_5_1"),
-            0,
-            0,
-            &mut code,
-            Some(&mut errors),
-        )
-    };
-    if let Err(e) = compiled {
-        if let Some(errors) = errors {
-            // SAFETY: the blob's own bytes.
-            let text = unsafe {
-                std::slice::from_raw_parts(
-                    errors.GetBufferPointer().cast::<u8>(),
-                    errors.GetBufferSize(),
-                )
-            };
-            tracing::warn!("argument clamp: {}", String::from_utf8_lossy(text));
-        }
-        return Err(e);
-    }
-    let code = code.ok_or_else(windows::core::Error::empty)?;
-    // SAFETY: the blob's own bytes; the root signature is inside the shader.
+fn make_for(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+    let bytes = crate::host::compile(source, s!("main"), s!("cs_5_1"))?;
+    // SAFETY: the shader bytes include the root signature.
     unsafe {
-        let bytes =
-            std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-        let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, &bytes)?;
         let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
             CS: D3D12_SHADER_BYTECODE {
@@ -221,8 +186,33 @@ fn min_stride(kind: u32) -> Option<u32> {
     }
 }
 
+/// Parses `VICTORY_INDIRECT_CLAMP`: enabled by default; explicit `"0"`,
+/// `"false"`, `"no"`, or `"off"` (ASCII case-insensitive) bypasses the
+/// argument-clamp compute pass so `ExecuteIndirect` reads the title's
+/// argument buffer directly.
+pub(crate) fn parse_clamp_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    let Some(value) = value else {
+        return true;
+    };
+    let Some(text) = value.to_str() else {
+        return true;
+    };
+    let trimmed = text.trim();
+    !(trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("no")
+        || trimmed.eq_ignore_ascii_case("off"))
+}
+
+/// Whether indirect arguments are copied and clamped by our compute shader
+/// before `ExecuteIndirect` (`VICTORY_INDIRECT_CLAMP=0` disables it).
+pub(crate) fn clamp_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_clamp_enabled(std::env::var_os("VICTORY_INDIRECT_CLAMP").as_deref()))
+}
+
 /// Validates record alignment and returns the scratch byte size `stride * records`.
-fn validate_layout(
+pub(crate) fn validate_layout(
     (kind, stride, records): (u32, u32, u32),
     src_offset: u64,
     count_offset: Option<u64>,
@@ -253,6 +243,14 @@ pub(crate) fn bound(
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
     let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
     record_clamp(c, &list.list, &dst, budget, src, count, spec).then_some(dst)
+}
+
+/// Ensures earlier compute writes to indirect argument/count buffers are
+/// visible before a direct (unclamped) `ExecuteIndirect`, without running
+/// the clamp compute shader or invalidating compute pipeline state.
+pub(crate) fn wait_direct(list: &HostList) {
+    // SAFETY: an open command list; global UAV barrier has no resource hazards.
+    unsafe { list.list.ResourceBarrier(&[uav_barrier()]) };
 }
 
 /// [`bound`] for a window of records clamped ahead of the draws that will
@@ -481,8 +479,8 @@ void main() {
                     .ok()?;
                 let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
                 let event = CreateEventW(None, false, false, None).ok()?;
-                let clamp = make_for(&device).expect("clamp shader must compile on WARP");
-                let worker = compile_cs(&device, WORKER_CS).expect("worker shader must compile");
+                let clamp = make_for(&device, SOURCE).expect("clamp shader must compile on WARP");
+                let worker = make_for(&device, WORKER_CS).expect("worker shader must compile");
                 Some(Self {
                     device,
                     queue,
@@ -616,41 +614,6 @@ void main() {
         }
     }
 
-    fn compile_cs(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-        let mut code: Option<ID3DBlob> = None;
-        // SAFETY: source and entry names outlive `D3DCompile`.
-        unsafe {
-            D3DCompile(
-                source.as_ptr().cast(),
-                source.len(),
-                s!("worker"),
-                None,
-                None,
-                s!("main"),
-                s!("cs_5_1"),
-                0,
-                0,
-                &mut code,
-                None,
-            )?;
-            let code = code.unwrap();
-            let bytes = std::slice::from_raw_parts(
-                code.GetBufferPointer().cast::<u8>(),
-                code.GetBufferSize(),
-            );
-            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
-            let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
-                CS: D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: bytes.as_ptr().cast(),
-                    BytecodeLength: bytes.len(),
-                },
-                ..Default::default()
-            })?;
-            Ok(Clamp { root, pso })
-        }
-    }
-
     /// The compare of copies in the card's memory (`crate::host`), on the
     /// software adapter. Told 1 it flags the pieces whose bytes are not
     /// what was hashed last and leaves the hashes: a piece a shader changed
@@ -664,7 +627,8 @@ void main() {
         let Some(mut warp) = WarpHarness::new() else {
             return;
         };
-        let compare = compile_cs(&warp.device, crate::host::CARD_COMPARE).expect("the card compare must compile on WARP");
+        let compare = make_for(&warp.device, crate::host::CARD_COMPARE)
+            .expect("the card compare must compile on WARP");
         const PIECE: usize = 64 << 10;
         const PIECES: u32 = 3;
         let size = PIECE * PIECES as usize;
@@ -742,7 +706,7 @@ void main() {
         assert_eq!(run(&mut warp, 1), [0, 1, 0]);
     }
 
-    /// The clamp compiles with the system's compiler and the host takes it.
+    /// The clamp compiles and the host accepts the resulting pipeline.
     #[test]
     fn argument_clamp_builds() {
         if super::host().is_none() {
@@ -1234,5 +1198,33 @@ void main() {
         list.close();
         host.execute(&[&list]);
         list.reset();
+    }
+
+    #[test]
+    fn parse_clamp_enabled_defaults_on_and_respects_explicit_disable() {
+        use std::ffi::OsStr;
+        assert!(parse_clamp_enabled(None));
+        for on in ["", "1", " 1 ", "true", "TRUE", "yes", "on"] {
+            assert!(
+                parse_clamp_enabled(Some(OsStr::new(on))),
+                "{on:?} must keep indirect clamp enabled"
+            );
+        }
+        for off in ["0", " 0 ", "false", "FALSE", "no", "NO", "off", "OFF"] {
+            assert!(
+                !parse_clamp_enabled(Some(OsStr::new(off))),
+                "{off:?} must disable indirect clamp"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_layout_rejects_misaligned_or_overflowing_direct_arguments() {
+        assert_eq!(validate_layout((0, 16, 4), 0, None), Some(64));
+        assert_eq!(validate_layout((10, 12, 8), 16, Some(4)), Some(96));
+        assert_eq!(validate_layout((0, 12, 1), 0, None), None);
+        assert_eq!(validate_layout((0, 16, 1), 2, None), None);
+        assert_eq!(validate_layout((0, 16, 1), 0, Some(2)), None);
+        assert_eq!(validate_layout((0, 16, u32::MAX), 0, None), None);
     }
 }

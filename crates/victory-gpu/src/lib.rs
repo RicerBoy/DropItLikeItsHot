@@ -24,11 +24,15 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
+#[cfg(windows)]
+mod dxc;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
 #[cfg(windows)]
 mod host;
+#[cfg(windows)]
+mod over;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
@@ -55,6 +59,20 @@ pub mod signature;
 mod texture;
 #[cfg(windows)]
 mod watch;
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy)]
+pub struct GpuInfo {
+    pub mesh_shaders: bool,
+}
+
+#[cfg(windows)]
+pub fn gpu_info() -> Option<GpuInfo> {
+    let h = host::host()?;
+    Some(GpuInfo {
+        mesh_shaders: h.mesh_shaders(),
+    })
+}
 
 #[cfg(windows)]
 pub use host::on_failure;

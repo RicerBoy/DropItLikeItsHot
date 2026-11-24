@@ -16,7 +16,7 @@
 //! runs only once and whose pipeline takes longer is lost.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -247,24 +247,69 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    #[cfg(test)]
-    fn pop(&mut self) -> Option<Arc<Pending>> {
-        self.pop_kind().map(|(p, _)| p)
-    }
-
-    /// The next pipeline and whether a draw or dispatch asked for it (not
-    /// only an early start from the last run's list).
-    fn pop_kind(&mut self) -> Option<(Arc<Pending>, bool)> {
-        let requested = self.requested.pop_front();
-        let asked = requested.is_some();
-        let p = requested.or_else(|| {
+    /// The next pipeline to make, and whether it is an "early" one. Requested ones come first;
+    /// an early one only where `early_ok` (not too many workers on early ones already) and
+    /// where it needs no translation (`ready`): an early pipeline of a shader the cache does
+    /// not hold would put the translator on every worker at the title's start, and is left
+    /// for its first use instead.
+    fn pop_kind(&mut self, early_ok: bool, ready: impl Fn(&Pending) -> bool) -> Popped {
+        if let Some(p) = self.requested.pop_front() {
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            return Popped {
+                made: Some((p, false)),
+                skipped: 0,
+            };
+        }
+        let mut skipped = 0;
+        while early_ok && let Some(p) = self.early.pop_front() {
             // An early entry can have been promoted and claimed already.
-            std::iter::from_fn(|| self.early.pop_front())
-                .find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
-        })?;
-        p.queue_state.store(MAKING, Ordering::Relaxed);
-        Some((p, asked))
+            if p.queue_state.load(Ordering::Relaxed) != EARLY {
+                continue;
+            }
+            if !ready(&p) {
+                p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                skipped += 1;
+                continue;
+            }
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            return Popped {
+                made: Some((p, true)),
+                skipped,
+            };
+        }
+        Popped {
+            made: None,
+            skipped,
+        }
     }
+}
+
+/// What [`Queue::pop_kind`] found.
+struct Popped {
+    made: Option<(Arc<Pending>, bool)>,
+    skipped: usize,
+}
+
+/// How many workers may make early pipelines at once, of `workers`: a quarter of them, at
+/// least one (`VICTORY_EARLY_WORKERS` sets it; 0 sets no limit).
+fn early_cap_for(workers: usize, setting: Option<&str>) -> usize {
+    match setting.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(0) => usize::MAX,
+        Some(n) => n,
+        None => workers.div_ceil(4).max(1),
+    }
+}
+
+/// Workers making an early pipeline now. Changed only under the queue's lock.
+static EARLY_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+/// The most workers on early pipelines at once ([`early_cap_for`]).
+static EARLY_CAP: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// Whether every shader of `p` is translated already or in the shader cache.
+fn translations_ready(p: &Pending) -> bool {
+    p.shaders
+        .iter()
+        .all(|s| s.translated.get().is_some() || crate::shader_cache::is_cached(&s.container))
 }
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
@@ -294,11 +339,27 @@ fn start(p: &Arc<Pending>, priority: u8) {
 fn next() -> (Arc<Pending>, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop_kind() {
-            return p;
+        let early_ok = EARLY_ACTIVE.load(Ordering::Relaxed) < EARLY_CAP.load(Ordering::Relaxed);
+        let found = queue.pop_kind(early_ok, translations_ready);
+        if found.skipped > 0 {
+            WAITING.fetch_sub(found.skipped as u64, Ordering::Relaxed);
+        }
+        if let Some((p, early)) = found.made {
+            if early {
+                EARLY_ACTIVE.fetch_add(1, Ordering::Relaxed);
+            }
+            return (p, early);
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
+}
+
+/// A worker is done with an early pipeline: another may take one.
+fn early_done() {
+    let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    EARLY_ACTIVE.fetch_sub(1, Ordering::Relaxed);
+    drop(queue);
+    AVAILABLE.notify_all();
 }
 
 /// Number of background pipeline compile workers for a machine with `cores`
@@ -313,9 +374,6 @@ fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
-        // Three quarters of the logical processors, 2 to 8 (was half:
-        // world pipelines waited behind the early starts);
-        // `VICTORY_PIPELINE_THREADS` sets the count (1 to 8).
         let workers = std::env::var("VICTORY_PIPELINE_THREADS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -323,18 +381,15 @@ fn workers() -> bool {
                 pipeline_worker_count(std::thread::available_parallelism().map_or(4, |n| n.get()))
             })
             .clamp(1, 12);
+        let cap = early_cap_for(
+            workers,
+            std::env::var("VICTORY_EARLY_WORKERS").ok().as_deref(),
+        );
+        EARLY_CAP.store(cap, Ordering::Relaxed);
         for i in 0..workers {
             let spawned = std::thread::Builder::new()
                 .name(format!("victory-pipelines-{i}"))
                 .spawn(|| {
-                    // Early starts (the last run's list, ~2,000 pipelines,
-                    // each translated in several wave forms) run at the
-                    // lowest priority: at normal priority they took the
-                    // cores from the intro video's decoder and the audio
-                    // mixer (stutter, frames skipped). Pipelines a draw is
-                    // waiting for run at normal priority, so the world's
-                    // are not starved by the title's own threads. (Both
-                    // ran below normal before.)
                     let mut low = None;
                     let mut set_low = |want: bool| {
                         if low != Some(want) {
@@ -348,9 +403,12 @@ fn workers() -> bool {
                         }
                     };
                     loop {
-                        let (p, asked) = next();
-                        set_low(!asked);
+                        let (p, early) = next();
+                        set_low(early);
                         p.make();
+                        if early {
+                            early_done();
+                        }
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                             drained();
                         } else {
@@ -431,11 +489,60 @@ mod tests {
         assert_eq!(queue.push(&promoted, REQUESTED), Some(false));
         assert_eq!(queue.push(&promoted, REQUESTED), None);
 
-        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &requested));
-        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &promoted));
+        let first = |queue: &mut Queue| queue.pop_kind(true, |_| true).made;
+        let (p, early) = first(&mut queue).unwrap();
+        assert!(Arc::ptr_eq(&p, &requested) && !early);
+        let (p, early) = first(&mut queue).unwrap();
+        assert!(Arc::ptr_eq(&p, &promoted) && !early);
         assert_eq!(queue.push(&promoted, REQUESTED), None);
-        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &earlier));
-        assert!(queue.pop().is_none());
+        let (p, early) = first(&mut queue).unwrap();
+        assert!(Arc::ptr_eq(&p, &earlier) && early);
+        assert!(first(&mut queue).is_none());
+    }
+
+    #[test]
+    fn early_workers_are_a_quarter_of_them_and_one_at_least() {
+        assert_eq!(early_cap_for(8, None), 2);
+        assert_eq!(early_cap_for(4, None), 1);
+        assert_eq!(early_cap_for(5, None), 2);
+        assert_eq!(early_cap_for(2, None), 1);
+        assert_eq!(early_cap_for(1, None), 1);
+        assert_eq!(early_cap_for(8, Some("3")), 3);
+        assert_eq!(early_cap_for(8, Some("0")), usize::MAX);
+        assert_eq!(early_cap_for(8, Some("many")), 2);
+    }
+
+    #[test]
+    fn early_pipelines_wait_for_a_free_early_worker_and_requested_ones_do_not() {
+        let early = Arc::new(Pending::new(Vec::new(), None));
+        let requested = Arc::new(Pending::new(Vec::new(), None));
+        let mut queue = Queue::new();
+        queue.push(&early, EARLY);
+        assert!(queue.pop_kind(false, |_| true).made.is_none());
+        assert_eq!(early.queue_state.load(Ordering::Relaxed), EARLY);
+        queue.push(&requested, REQUESTED);
+        let taken = queue.pop_kind(false, |_| true).made.unwrap();
+        assert!(Arc::ptr_eq(&taken.0, &requested) && !taken.1);
+        let taken = queue.pop_kind(true, |_| true).made.unwrap();
+        assert!(Arc::ptr_eq(&taken.0, &early) && taken.1);
+    }
+
+    #[test]
+    fn an_early_pipeline_that_needs_a_translation_is_left_for_its_first_use() {
+        let ready = Arc::new(Pending::new(Vec::new(), None));
+        let cold = Arc::new(Pending::new(Vec::new(), None));
+        let mut queue = Queue::new();
+        queue.push(&cold, EARLY);
+        queue.push(&ready, EARLY);
+        let only_ready = |p: &Pending| std::ptr::eq(p, Arc::as_ptr(&ready));
+        let popped = queue.pop_kind(true, only_ready);
+        assert_eq!(popped.skipped, 1);
+        let (p, early) = popped.made.unwrap();
+        assert!(Arc::ptr_eq(&p, &ready) && early);
+        assert_eq!(cold.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert_eq!(queue.push(&cold, REQUESTED), Some(true));
+        let (p, early) = queue.pop_kind(true, |_| false).made.unwrap();
+        assert!(Arc::ptr_eq(&p, &cold) && !early);
     }
 
     #[test]
