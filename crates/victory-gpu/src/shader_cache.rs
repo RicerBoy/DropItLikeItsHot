@@ -37,13 +37,15 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
-/// What identifies this build: the BLAKE3 of our executable file and of
-/// the translation settings it runs with (the loop limit, which a
-/// diagnostics build can change at run time).
+/// What identifies a translation besides the container: the translator that made it and the
+/// settings it ran with. The translator is named by the BLAKE3 of the sources of
+/// `victory-shader` (`victory_shader::SOURCE_HASH`, made by its `build.rs`) and by
+/// [`CACHE_SCHEMA_VERSION`], not by the whole executable: a rebuild that leaves the translator
+/// alone serves the translations an earlier build cached, and one that changes it translates
+/// again. Run with `VICTORY_SHADER_CACHE_KEY=exe` for the BLAKE3 of the executable instead.
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
-        let exe = std::env::current_exe().and_then(std::fs::read);
         let limit = victory_shader::emit::loop_limit();
         if limit != victory_shader::emit::DEFAULT_LOOP_LIMIT {
             tracing::warn!(
@@ -51,34 +53,33 @@ fn build() -> &'static [u8; 32] {
                 "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
-        match exe {
-            Ok(mut bytes) => {
-                bytes.extend_from_slice(&limit.to_le_bytes());
-                // Which group barriers wait is part of the translation too.
-                bytes.push(victory_shader::emit::group_sync());
-                // So are the switches that pick the form of a wave64 program:
-                // without them here a run with `VICTORY_WAVE_WIDE=0` was
-                // served the translations an earlier run of the same
-                // executable had cached with the switch unset.
-                for name in [
+        let translator = if std::env::var_os("VICTORY_SHADER_CACHE_KEY").is_some_and(|v| v == "exe")
+        {
+            std::env::current_exe().and_then(std::fs::read)
+        } else {
+            Ok([
+                &CACHE_SCHEMA_VERSION.to_le_bytes()[..],
+                victory_shader::SOURCE_HASH.as_bytes(),
+            ]
+            .concat())
+        };
+        match translator {
+            Ok(translator) => {
+                let switches = [
                     "VICTORY_WAVE_WIDE",
                     "VICTORY_WAVE_DEEP_SKIPS",
                     "VICTORY_WAVE_OWN_BITS",
                     "VICTORY_F16_NEAREST",
-                ] {
-                    bytes.extend_from_slice(name.as_bytes());
-                    bytes.push(b'=');
-                    if let Some(value) = std::env::var_os(name) {
-                        bytes.extend_from_slice(value.as_encoded_bytes());
-                    }
-                    bytes.push(0);
-                }
-                // And which clean-up passes ran over the translated code.
-                bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
-                if victory_shader::emit::portable_heap() {
-                    bytes.extend_from_slice(b"portable-heap");
-                }
-                *blake3::hash(&bytes).as_bytes()
+                ]
+                .map(|name| (name, std::env::var_os(name)));
+                key(
+                    &translator,
+                    limit,
+                    victory_shader::emit::group_sync(),
+                    &switches,
+                    victory_shader::emit::shader_opt(),
+                    victory_shader::emit::portable_heap(),
+                )
             }
             Err(e) => {
                 // Without it no entry can be trusted: a fresh key per run.
@@ -90,6 +91,79 @@ fn build() -> &'static [u8; 32] {
             }
         }
     })
+}
+
+/// Serialization schema version of [`encode`] / [`decode`]: bump it whenever [`HostShader`]'s
+/// on-disk format changes (the sources hash covers the translator, not this file).
+const CACHE_SCHEMA_VERSION: u32 = 1;
+
+/// The key of a translation's context: the translator's identity and the settings that
+/// change what it makes.
+fn key(
+    translator: &[u8],
+    limit: u32,
+    group_sync: u8,
+    switches: &[(&str, Option<std::ffi::OsString>)],
+    shader_opt: u32,
+    portable_heap: bool,
+) -> [u8; 32] {
+    let mut bytes = translator.to_vec();
+    bytes.extend_from_slice(&limit.to_le_bytes());
+    bytes.push(group_sync);
+    for (name, value) in switches {
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.push(b'=');
+        if let Some(value) = value {
+            bytes.extend_from_slice(value.as_encoded_bytes());
+        }
+        bytes.push(0);
+    }
+    bytes.extend_from_slice(&shader_opt.to_le_bytes());
+    if portable_heap {
+        bytes.extend_from_slice(b"portable-heap");
+    }
+    *blake3::hash(&bytes).as_bytes()
+}
+
+/// Full per-target cache key matching [`host_shader`] and [`is_cached`].
+fn current_key() -> [u8; 32] {
+    let options: Vec<_> = [
+        "VICTORY_WAVE_LOCAL",
+        "VICTORY_STRICT_JOINS",
+        "VICTORY_MESH_OUTPUT_STRICT",
+        "VICTORY_REF_VS",
+        "VICTORY_REF_PS",
+        "VICTORY_DXIL_VALIDATE",
+    ]
+    .into_iter()
+    .map(|name| (name, std::env::var(name).ok()))
+    .collect();
+    target_key(build(), victory_shader::emit::translation_limits(), &options)
+}
+
+/// Whether the translation of `container` is in the cache already (nothing is read or
+/// translated: the entry's file is looked for).
+pub(crate) fn is_cached(container: &[u8]) -> bool {
+    CACHE
+        .get()
+        .is_some_and(|cache| has_entry(cache, &current_key(), container))
+}
+
+/// Whether `cache` holds the translation of `container` made in context `build`.
+fn has_entry(cache: &Cache, build: &[u8; 32], container: &[u8]) -> bool {
+    let converter = Translate {
+        translate: |_: &[u8]| Err::<HostShader, String>(String::new()),
+        ran: AtomicBool::new(false),
+    };
+    let input = cache_input(build, container);
+    cache
+        .path_for(&victory_pipeline::CacheKey::new(&converter, &input))
+        .exists()
+}
+
+/// What a cache entry is made from: the context's key and the container.
+fn cache_input(build: &[u8; 32], container: &[u8]) -> Vec<u8> {
+    [&build[..], container].concat()
 }
 
 /// The translation of a console shader container, from the cache when
@@ -112,18 +186,7 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     };
     match CACHE.get() {
         Some(cache) => {
-            // `VICTORY_DXIL_VALIDATE` too: a translation cached without (or
-            // with a lenient) validation is not one a strict run passed.
-            let options: Vec<_> = [
-                "VICTORY_WAVE_LOCAL",
-                "VICTORY_STRICT_JOINS",
-                "VICTORY_MESH_OUTPUT_STRICT",
-                "VICTORY_REF_VS",
-                "VICTORY_REF_PS",
-                "VICTORY_DXIL_VALIDATE",
-            ]
-                .into_iter().map(|name| (name, std::env::var(name).ok())).collect();
-            let key = target_key(build(), victory_shader::emit::translation_limits(), &options);
+            let key = current_key();
             cached(cache, &key, container, translate)
         }
         None => translate(container),
@@ -234,7 +297,7 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], container].concat();
+    let input = cache_input(build, container);
     let converter = Translate {
         translate,
         ran: AtomicBool::new(false),
@@ -506,6 +569,66 @@ mod tests {
         // Failures are not stored.
         let fail = |_: &[u8]| Err::<HostShader, _>("unsupported".to_owned());
         assert!(cached(&cache, &build, b"other", fail).is_err());
+    }
+
+    #[test]
+    fn an_entry_is_found_for_the_translator_that_stored_it_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let (container, mine, other) = (b"a container".as_slice(), [1; 32], [2; 32]);
+        assert!(!has_entry(&cache, &mine, container));
+        let translate = |_: &[u8]| Ok(shader());
+        cached(&cache, &mine, container, translate).unwrap();
+        assert!(has_entry(&cache, &mine, container));
+        assert!(!has_entry(&cache, &other, container));
+        assert!(!has_entry(&cache, &mine, b"another container"));
+    }
+
+    #[test]
+    fn the_key_follows_the_translator_and_its_settings_and_nothing_else() {
+        let k = |translator: &[u8], limit: u32, wide: Option<&str>| {
+            key(
+                translator,
+                limit,
+                1,
+                &[("VICTORY_WAVE_WIDE", wide.map(Into::into))],
+                3,
+                true,
+            )
+        };
+        let base = k(b"fingerprint A", 4096, None);
+        assert_eq!(base, k(b"fingerprint A", 4096, None));
+        assert_ne!(base, k(b"fingerprint B", 4096, None));
+        assert_ne!(base, k(b"fingerprint A", 16, None));
+        assert_ne!(base, k(b"fingerprint A", 4096, Some("1")));
+        assert_eq!(k(b"x", 1, None), k(b"x", 1, Some("")));
+    }
+
+    #[test]
+    fn the_translator_of_this_build_is_named_by_a_fingerprint_not_the_executable() {
+        assert_eq!(victory_shader::SOURCE_HASH.len(), 64);
+        assert!(victory_shader::SOURCE_HASH.bytes().all(|b| b.is_ascii_hexdigit()));
+        if std::env::var_os("VICTORY_SHADER_CACHE_KEY").is_none() {
+            let expected = key(
+                &[
+                    &CACHE_SCHEMA_VERSION.to_le_bytes()[..],
+                    victory_shader::SOURCE_HASH.as_bytes(),
+                ]
+                .concat(),
+                victory_shader::emit::loop_limit(),
+                victory_shader::emit::group_sync(),
+                &[
+                    "VICTORY_WAVE_WIDE",
+                    "VICTORY_WAVE_DEEP_SKIPS",
+                    "VICTORY_WAVE_OWN_BITS",
+                    "VICTORY_F16_NEAREST",
+                ]
+                .map(|name| (name, std::env::var_os(name))),
+                victory_shader::emit::shader_opt(),
+                victory_shader::emit::portable_heap(),
+            );
+            assert_eq!(build(), &expected);
+        }
     }
 
     fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
