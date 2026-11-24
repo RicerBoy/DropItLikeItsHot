@@ -426,14 +426,14 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
-/// The shader of `p` that `VICTORY_SKIP_PIPELINES` names, if any: its
-/// draws and dispatches are not run. Read in release builds too, empty
+/// The shader of a pipeline's `shaders` that `VICTORY_SKIP_PIPELINES`
+/// names, if any: its draws and dispatches are not run. Read in release builds too, empty
 /// unless set. On AMD's Windows drivers the host compile of compute shader
 /// 39f0e9aeb156a61c never finishes, and the driver's memory grows by about
 /// 240 MB a second while it waits for it: AMD users may want to skip it
 /// (`VICTORY_SKIP_PIPELINES=39f0e9aeb156a61c`).
 #[cfg(windows)]
-fn skipped_shader(p: &Pipeline) -> Option<&str> {
+fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
@@ -442,7 +442,7 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
     if hashes.is_empty() {
         return None;
     }
-    p.shaders
+    shaders
         .iter()
         .find(|shader| hashes.contains(&shader.hash))
         .map(|shader| shader.hash.as_str())
@@ -450,7 +450,7 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
 
 #[cfg(windows)]
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(pipeline(this)).is_some()
+    !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -461,7 +461,7 @@ pub(crate) fn note_drop(this: This) {
         Some("no pipeline set".to_owned())
     } else {
         let p = pipeline(this);
-        skipped_shader(p)
+        skipped_shader(&p.shaders)
             .map(|hash| format!("skipped shader {hash}"))
             .or_else(|| make::missing(&p.host))
     };
