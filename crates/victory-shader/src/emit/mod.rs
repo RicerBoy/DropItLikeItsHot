@@ -315,7 +315,7 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
-    let original = emit_once(c, native, p, st, io, res);
+    let original = emit_measured(c, native, p, st, io, res);
     // Retry unsupported programs only. Threading can separate an unknown
     // register value from its apparent use on a mutually exclusive path.
     if !matches!(original, Err(ShaderError::Unsupported { .. })) {
@@ -329,7 +329,27 @@ pub fn emit(
     let st = structure::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    emit_once(c, native, &p, &st, &io, &res)
+    emit_measured(c, native, &p, &st, &io, &res)
+}
+
+/// [`emit_once`], and where it is refused for a descriptor load no
+/// instruction uses, once more with eight-dword such loads taken for 2D
+/// images ([`lower::with_measured_descriptors`]): programs that translated
+/// before come out as they did.
+fn emit_measured(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    match emit_once(c, native, p, st, io, res) {
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
+            lower::with_measured_descriptors(|| emit_once(c, native, p, st, io, res))
+        }
+        r => r,
+    }
 }
 
 /// One emission attempt: `emit_program` plus the wave64-on-wave32 and
