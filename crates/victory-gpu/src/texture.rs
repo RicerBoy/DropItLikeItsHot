@@ -788,8 +788,10 @@ impl Staging {
             let (mip, slice) = (i as u32 % self.mips, i as u32 / self.mips);
             let f = footprint.Footprint;
             let pitch = f.RowPitch as usize;
-            let len = pitch * rows as usize * f.Depth as usize;
-            // SAFETY: the subresource's part of the mapped staging buffer.
+            let len = subresource_len(footprint.Offset, pitch, rows, f.Depth, self.bytes);
+            // SAFETY: `subresource_len` clamps `len` to `self.bytes - footprint.Offset`,
+            // keeping the slice strictly inside the mapped staging buffer even when
+            // `GetCopyableFootprints` omits trailing row-pitch padding on the final row.
             let linear = unsafe {
                 std::slice::from_raw_parts_mut(self.data.add(footprint.Offset as usize), len)
             };
@@ -822,7 +824,13 @@ fn detile_wide(
 ) -> Result<(), victory_formats::texture::Error> {
     let height = layout.mips.get(mip as usize).map_or(0, |m| m.height);
     let deep = layout.subresource_depth(mip) != 1;
-    if deep || linear.len() < 2 * BAND_BYTES || pitch == 0 || height < 2 || height > rows {
+    if deep
+        || linear.len() < 2 * BAND_BYTES
+        || pitch == 0
+        || height < 2
+        || height > rows
+        || linear.len() < height as usize * pitch
+    {
         return layout.detile(tiled, mip, slice, linear, pitch, pitch * rows as usize);
     }
     let band = (BAND_BYTES / pitch).clamp(1, height as usize) as u32;
@@ -859,6 +867,18 @@ fn detile_wide(
         Some(e) => Err(e),
         None => Ok(()),
     }
+}
+
+/// Bytes available in the staging buffer for a subresource at `offset`.
+/// D3D12's `GetCopyableFootprints` omits trailing row-pitch padding on the
+/// final row of the final subresource, so `pitch * rows * depth` can exceed
+/// `total - offset`.
+fn subresource_len(offset: u64, pitch: usize, rows: u32, depth: u32, total: u64) -> usize {
+    let padded = pitch
+        .saturating_mul(rows as usize)
+        .saturating_mul(depth as usize);
+    let remaining = usize::try_from(total.saturating_sub(offset)).unwrap_or(usize::MAX);
+    padded.min(remaining)
 }
 
 /// Lets go of a title texture's staging buffer (lists that recorded an
@@ -928,7 +948,10 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
     use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     const KERNEL_PAGE: usize = 4096;
-    let (first, last) = (at / KERNEL_PAGE, at.saturating_add(len - 1) / KERNEL_PAGE);
+    let Some(end_incl) = at.checked_add(len - 1) else {
+        return (0, 1);
+    };
+    let (first, last) = (at / KERNEL_PAGE, end_incl / KERNEL_PAGE);
     let of = last - first + 1;
     let mut there = 0;
     // SAFETY: plain data.
@@ -963,19 +986,34 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
     (there, of)
 }
 
+fn is_readable_commit(
+    info: &windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION,
+) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS};
+    info.State == MEM_COMMIT
+        && info.Protect != 0
+        && (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0
+}
+
 fn committed_by_query(at: *const u8, len: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     let mut p = at as usize;
-    let end = p + len;
+    let Some(end) = p.checked_add(len) else {
+        return false;
+    };
     while p < end {
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
         let n = unsafe { VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
-        if n == 0 || info.State != MEM_COMMIT {
+        if n == 0 || !is_readable_commit(&info) {
             return false;
         }
-        p = info.BaseAddress as usize + info.RegionSize;
+        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if next <= p {
+            return false;
+        }
+        p = next;
     }
     true
 }
@@ -987,12 +1025,14 @@ fn committed_by_query(at: *const u8, len: usize) -> bool {
 /// answer is none without a look at the pages between (two queries for the
 /// slots whose texture is away, which are asked again and again).
 pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     if len == 0 {
         return 0;
     }
     let start = at as usize;
-    let end = start.saturating_add(len);
+    let Some(end) = start.checked_add(len) else {
+        return 0;
+    };
     if !committed(at, 1) && !committed((end - 1) as *const u8, 1) {
         return 0;
     }
@@ -1033,7 +1073,7 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         if n == 0 || next <= p {
             break;
         }
-        if info.State == MEM_COMMIT {
+        if is_readable_commit(&info) {
             there += (next - p) as u64;
         }
         p = next;
@@ -1221,6 +1261,57 @@ mod title_memory_tests {
                     .expect("the staging buffer's bytes are enough");
                 assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
             }
+        }
+    }
+
+    #[test]
+    fn subresource_len_stays_inside_staging_bytes() {
+        // 4 rows, RowPitch=256, final row=128 -> total=896 (padded 1024 exceeds total).
+        assert_eq!(super::subresource_len(0, 256, 4, 1, 896), 896);
+        assert_eq!(super::subresource_len(512, 256, 4, 1, 896), 384);
+        assert_eq!(super::subresource_len(0, 256, 4, 1, 2048), 1024);
+        assert_eq!(super::subresource_len(1024, 256, 4, 1, 896), 0);
+    }
+
+    #[test]
+    fn readable_and_query_reject_overflow_noaccess_and_guard_pages() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_GUARD, PAGE_NOACCESS, PAGE_READWRITE,
+            VirtualAlloc, VirtualFree,
+        };
+        // Address overflow must fail fast instead of saturating to usize::MAX or panicking.
+        assert!(!super::committed(usize::MAX as *const u8, 64));
+        assert!(!super::committed_by_query(usize::MAX as *const u8, 64));
+        assert_eq!(super::readable(usize::MAX - 8, 64, true), (0, 1));
+        assert_eq!(super::mapped_bytes(usize::MAX as *const u8, 64), 0);
+
+        // SAFETY: private committed test pages allocated and freed within this test.
+        unsafe {
+            let noaccess =
+                VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+            assert!(!noaccess.is_null());
+            assert!(!super::committed(noaccess.cast::<u8>(), 4096));
+            assert!(!super::committed_by_query(noaccess.cast::<u8>(), 4096));
+            assert_eq!(super::mapped_bytes(noaccess.cast::<u8>(), 4096), 0);
+            assert_ne!(VirtualFree(noaccess, 0, MEM_RELEASE), 0);
+
+            let guard = VirtualAlloc(
+                std::ptr::null(),
+                4096,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE | PAGE_GUARD,
+            );
+            assert!(!guard.is_null());
+            assert!(!super::committed_by_query(guard.cast::<u8>(), 4096));
+            assert_ne!(VirtualFree(guard, 0, MEM_RELEASE), 0);
+
+            // Negative control: readable committed page passes all paths.
+            let rw = VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            assert!(!rw.is_null());
+            assert!(super::committed(rw.cast::<u8>(), 4096));
+            assert!(super::committed_by_query(rw.cast::<u8>(), 4096));
+            assert_eq!(super::mapped_bytes(rw.cast::<u8>(), 4096), 4096);
+            assert_ne!(VirtualFree(rw, 0, MEM_RELEASE), 0);
         }
     }
 
