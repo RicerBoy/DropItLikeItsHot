@@ -57,6 +57,20 @@ mod texture;
 mod watch;
 
 #[cfg(windows)]
+#[derive(Debug, Clone, Copy)]
+pub struct GpuInfo {
+    pub mesh_shaders: bool,
+}
+
+#[cfg(windows)]
+pub fn gpu_info() -> Option<GpuInfo> {
+    let h = host::host()?;
+    Some(GpuInfo {
+        mesh_shaders: h.mesh_shaders(),
+    })
+}
+
+#[cfg(windows)]
 pub use host::on_failure;
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view};
