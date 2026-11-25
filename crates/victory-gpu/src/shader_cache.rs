@@ -224,10 +224,11 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     result
 }
 
-/// The stand-ins of `victory_shader::emit::stand_in` (#30), each opt-in:
-/// `VICTORY_AMBIENT_STUB=1` (the diffuse illumination's last pass writes
+/// The stand-ins of `victory_shader::emit::stand_in` (#30), each on by
+/// default (`=0` turns it off; see [`stand_in_on`]):
+/// `VICTORY_AMBIENT_STUB` (the diffuse illumination's last pass writes
 /// `VICTORY_AMBIENT_STUB_VALUE`, 0.1 grey by default) and
-/// `VICTORY_SHADOWMASK_STUB=1` (the ray-traced distant shadows write
+/// `VICTORY_SHADOWMASK_STUB` (the ray-traced distant shadows write
 /// `VICTORY_SHADOWMASK_STUB_VALUE`, 1 = lit); each output in its own
 /// encoding by slot (`VICTORY_AMBIENT_STUB_SLOTS="152=rgb9e5,208=mask,*=f"`
 /// adds to the measured layout), for the containers in
@@ -243,7 +244,8 @@ fn stand_in(container: &[u8]) -> Option<HostShader> {
         ("VICTORY_SHADOWMASK_STUB", s::SHADOWMASK_HASHES, s::SHADOWMASK_VALUE, s::SHADOWMASK_SLOTS),
     ];
     for (name, hashes, value, defaults) in kinds {
-        if std::env::var(name).ok().as_deref().map(str::trim) != Some("1") {
+        let rt_emulate = std::env::var("VICTORY_RT_EMULATE").ok();
+        if !stand_in_on(std::env::var(name).ok().as_deref(), rt_emulate.as_deref()) {
             continue;
         }
         let listed = match std::env::var(format!("{name}_HASHES")) {
@@ -282,6 +284,16 @@ fn stand_in(container: &[u8]) -> Option<HostShader> {
         }
     }
     None
+}
+
+/// Whether a stand-in switch is on: `1` turns it on, `0` (or anything else
+/// set) off; unset, it is on unless ray tracing is emulated
+/// (`VICTORY_RT_EMULATE=1`), where what those passes read does come (#30).
+fn stand_in_on(switch: Option<&str>, rt_emulate: Option<&str>) -> bool {
+    match switch.map(str::trim) {
+        Some(v) => v == "1",
+        None => rt_emulate.map(str::trim) != Some("1"),
+    }
 }
 
 /// Why a translation failed: the translator's refusal (an unsupported construct is
@@ -696,6 +708,16 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stand_ins_are_on_by_default_and_off_with_ray_tracing_emulated() {
+        assert!(stand_in_on(None, None));
+        assert!(stand_in_on(Some("1"), None));
+        assert!(!stand_in_on(Some("0"), None));
+        assert!(!stand_in_on(None, Some("1")));
+        assert!(stand_in_on(None, Some("0")));
+        assert!(stand_in_on(Some(" 1 "), Some("1")));
+    }
 
     #[test]
     fn cache_separates_nvidia_amd_and_software_translation_limits() {

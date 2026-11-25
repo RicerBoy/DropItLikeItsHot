@@ -23,10 +23,12 @@ The title has no setting of its own for this: its pause menu's Settings
 (control scheme, controller, gameplay, display, UI, camera, audio,
 accessibility) has no graphics mode or ray-tracing option (#30).
 
-Stand-ins (#30, from ScarlettPort, off by default): `VICTORY_AMBIENT_STUB=1`
+Stand-ins (#30, from ScarlettPort, on by default; `=0` turns each off,
+and they stay off with `VICTORY_RT_EMULATE=1` unless set to `1`):
+`VICTORY_AMBIENT_STUB`
 makes the diffuse illumination's last pass
 (`indirect_diffuse_lighting:CS_ScreenProbes_TemporalResolve*`) write a grey
-floor (`VICTORY_AMBIENT_STUB_VALUE`, 0.1) and `VICTORY_SHADOWMASK_STUB=1`
+floor (`VICTORY_AMBIENT_STUB_VALUE`, 0.1) and `VICTORY_SHADOWMASK_STUB`
 makes the ray-traced distant shadows write lit; the title's own programs
 translated with every image store writing the constant in the output's own
 encoding (`crates/victory-shader/src/emit/stand_in.rs`).
