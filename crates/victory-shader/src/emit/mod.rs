@@ -131,7 +131,8 @@ pub use rayquery::{State as RayQueryState, VectorState as RayQueryVector, commit
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_WORDS, USER_DATA_SPACE, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDES_COUNT, SLOT_WORDS, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_VIEW_ADDRESS,
+    USER_VIEW_BIAS,
     set_view_heap_limit, view_heap_limit,
     portable_heap,
 };
@@ -390,7 +391,7 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
-    let original = emit_once(c, native, p, st, io, res);
+    let original = emit_measured(c, native, p, st, io, res);
     // Retry unsupported programs only. Threading can separate an unknown
     // register value from its apparent use on a mutually exclusive path.
     if !matches!(original, Err(ShaderError::Unsupported { .. })) {
@@ -404,7 +405,27 @@ pub fn emit(
     let st = structure::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    emit_once(c, native, &p, &st, &io, &res)
+    emit_measured(c, native, &p, &st, &io, &res)
+}
+
+/// [`emit_once`], and where it is refused for a descriptor load no
+/// instruction uses, once more with eight-dword such loads taken for 2D
+/// images ([`lower::with_measured_descriptors`]): programs that translated
+/// before come out as they did.
+fn emit_measured(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    match emit_once(c, native, p, st, io, res) {
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
+            lower::with_measured_descriptors(|| emit_once(c, native, p, st, io, res))
+        }
+        r => r,
+    }
 }
 
 /// One emission attempt: `emit_program` plus the wave64-on-wave32 and
@@ -2590,6 +2611,26 @@ mod barycentric_tests {
         if ran == 0 {
             eprintln!("no SM 6.6 host with barycentrics; GPU checks skipped");
         }
+    }
+
+    /// An f16 interpolation's first half keeps no value of its own (the second half writes
+    /// another VGPR and recomputes it). A `v_fma_mixlo_f16` into that VGPR keeps its high
+    /// half: zero then, as for other 16-bit writes, and the program translates.
+    /// Eight of the title's deferred material pixel programs do this.
+    #[test]
+    fn mixlo_over_an_f16_first_interpolation_half() {
+        let [e0, e1] = exp_mrt0(4);
+        let words = [
+            0xD742_0003, 0x0002_0000, // v_interp_p1ll_f16 v3, v0, attr0.x
+            0xD75A_0002, 0x040E_0200, // v_interp_p2_f16 v2, v1, attr0.x, v3
+            0xCC21_0003, 0x0A02_0502, // v_fma_mixlo_f16 v3, v2, v2, 0
+            0x7E08_1703,              // v_cvt_f32_f16 v4, v3
+            e0,
+            e1,
+            0xBF81_0000,
+        ];
+        let shader = pixel_with_half(&words, PERSP_CENTER, true).unwrap();
+        validate(&shader);
     }
 
     /// Both: the attribute is interpolated and J is used as a value.

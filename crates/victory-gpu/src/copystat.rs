@@ -86,6 +86,12 @@ pub(crate) enum C {
     /// Texture uploads recorded, and left out as unchanged.
     TexUploads,
     TexSkipped,
+    /// Texture subresources detiled and their bytes, and of them the ones
+    /// detiled in bands on several threads (`texture::detile_wide`).
+    TexDetiled,
+    TexDetiledBytes,
+    TexBanded,
+    TexBandedBytes,
     /// Held submissions a present ran although their waits were not met.
     Forced,
     /// Ranges named through unordered access views by shaders that cannot
@@ -837,6 +843,12 @@ fn log_memory() {
         made[4],
         mb(made[5]),
     );
+    if !crate::resource::placed_filler_kept() {
+        tracing::info!(
+            "memory, placed textures: {} of them were asked for again with other filler words in their description              (one resource and host copy each since VICTORY_PLACED_FILLER=0 left the filler out of the key)",
+            crate::resource::placed_filler_twins()
+        );
+    }
     // What the line above leaves open: what is alive of the buffers "made
     // so far", what the windows hold and what holds them, and what our own
     // code has allocated.
@@ -1171,6 +1183,12 @@ pub(crate) fn log(frames: f64) {
         c[C::GpuWritesLeftOut as usize],
         mb(c[C::GpuWritesLeftOutBytes as usize]),
     );
+    let [together, written, mapped] =
+        [0, 1, 2].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));
+    tracing::info!(
+        "guards over several views of a page, since the start: {together} blocks guarded with their other views, \
+         {written} views opened by a write through another, {mapped} ranges opened because a view of them was mapped"
+    );
     // Where the wall clock of a frame goes: the phases of a frame, the
     // processor time of the whole process, and what each submitting and
     // recording thread did.
@@ -1187,7 +1205,8 @@ pub(crate) fn log(frames: f64) {
          until the first submission; {:.1} ms from the last submission to the present call; \
          lists reset in {:.1} ms; the process ran {user:.0} ms user + {kernel:.0} ms kernel on \
          all threads; what shaders wrote: {:.1} ms finding {:.0} pieces that differ, {:.1} ms \
-         putting them back; texture uploads: {:.0} recorded, {:.0} left out; {:.1} held \
+         putting them back; texture uploads: {:.0} recorded, {:.0} left out; {:.0} subresources \
+         detiled {:.1} MB, {:.0} of them in bands {:.1} MB; {:.1} held \
          submissions run at the present with their waits not met; waits for memory values: \
          {:.0} looks {:.1} ms; {:.0} host lists made {:.1} ms; {:.0} parts of held submissions \
          ran alone that the next part could have run with",
@@ -1200,6 +1219,10 @@ pub(crate) fn log(frames: f64) {
         ms(c[C::BackSyncUs as usize]),
         c[C::TexUploads as usize],
         c[C::TexSkipped as usize],
+        c[C::TexDetiled as usize],
+        c[C::TexDetiledBytes as usize] / 1e6,
+        c[C::TexBanded as usize],
+        c[C::TexBandedBytes as usize] / 1e6,
         c[C::Forced as usize],
         c[C::WaitChecks as usize],
         c[C::WaitCheckNs as usize] / 1e6,

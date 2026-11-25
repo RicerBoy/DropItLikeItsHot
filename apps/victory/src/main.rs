@@ -8,6 +8,7 @@ mod doctor;
 mod inspect;
 #[cfg(windows)]
 mod prebuild;
+mod rt_off;
 mod run;
 mod shader;
 #[cfg(windows)]
