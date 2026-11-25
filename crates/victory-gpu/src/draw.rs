@@ -394,11 +394,13 @@ pub(crate) static HEAP_TEXTURES_EVICTED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_TEXTURES_REUPLOADED_FULL: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a texture that has its host copy is still brought up to date
-/// while the card has no room for new ones (`VICTORY_REUPLOAD_WHEN_FULL=0`:
-/// no). fxceless/victory-fork 310c6eb.
+/// while the card has no room for new ones (`VICTORY_REUPLOAD_WHEN_FULL=1`:
+/// yes). fxceless/victory-fork 310c6eb. Off by default: on the RTX 5080 the
+/// cutscene bench ran out of memory (an allocation failed) 2 of 2 times with
+/// it on, at 155-182 s, and ran its 120 s with it off (#43).
 fn reupload_when_full() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_REUPLOAD_WHEN_FULL").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REUPLOAD_WHEN_FULL").is_some_and(|v| v == "1"))
 }
 
 /// Looks at uploaded textures picked by index that found the memory as it
@@ -1863,7 +1865,8 @@ impl State {
             // 33,000 findings of the same slots changed again, never
             // uploaded), and the main character's face had its colour only
             // in the launches that entered the world under the line.
-            // `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as before.
+            // Only with `VICTORY_REUPLOAD_WHEN_FULL=1`; by default refused,
+            // as before.
             if !room {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
