@@ -495,6 +495,9 @@ pub(crate) static PREPARING: [std::sync::atomic::AtomicU64; 4] = [
     std::sync::atomic::AtomicU64::new(0),
 ];
 
+/// Bytes of host copies made in GPU upload heaps ([`gpu_upload_level`]).
+pub(crate) static MADE_GPU_UPLOAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Host buffers made since the start, as (count, bytes): in the upload heap
 /// (staging, list scratch), shared with the processor (host copies of title
 /// memory) and the graphics card's own (indirect arguments, twins' copies).
@@ -674,6 +677,20 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host wave lanes");
             victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
+        // Card memory the CPU writes directly (Resizable BAR):
+        // `VICTORY_GPU_UPLOAD` puts host copies of title memory there.
+        let mut o16 = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        let options16 = device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, (&raw mut o16).cast(), size_of_val(&o16) as u32)
+            .is_ok();
+        let gpu_upload = options16 && o16.GPUUploadHeapSupported.as_bool();
+        GPU_UPLOAD_SUPPORTED.store(gpu_upload, Ordering::Relaxed);
+        tracing::info!(
+            options16,
+            supported = gpu_upload,
+            requested = gpu_upload_level(),
+            "host GPU upload heap (card memory the CPU writes; VICTORY_GPU_UPLOAD)"
+        );
         // Ray tracing on the RT cores (docs/rt-hardware-path.md): DXR tier
         // 1.1 has inline ray queries, which the translated trace programs
         // use behind VICTORY_RT_HW=1; without it ray tracing is off.
@@ -7607,6 +7624,55 @@ fn shared_slabs_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SHARED_SLABS").is_none_or(|v| v != "0"))
 }
 
+/// Whether the device has GPU upload heaps (`D3D12_HEAP_TYPE_GPU_UPLOAD`:
+/// card memory the CPU maps, with Resizable BAR), asked at device creation.
+static GPU_UPLOAD_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What of the title's memory goes in GPU upload heaps
+/// (`VICTORY_GPU_UPLOAD`, bits, 0 by default): 1 the host copies of
+/// title buffers, 2 those of windows of title memory (for windows also
+/// on the card, the CPU's side the card copies from), 3 both. The CPU
+/// writes those copies across the PCIe bus and the card reads them from
+/// its own memory, instead of across the bus as from the PC's memory.
+///
+/// shortcut: the CPU reads that memory uncached (write-combined), very
+/// slowly: snapshots, compares and copy-backs of what shaders write read
+/// the host copy. Nothing changes otherwise; when the heap cannot be made
+/// (no support, or the card's memory is full) the PC's memory is used.
+/// Measured on an RTX 5080 with Resizable BAR (supported, cutscene bench):
+/// 1 gave 10.5 s a frame against 206 ms (preparing 2.9 s, copying back
+/// 8.2 s), 3 crashed the title; to win, the CPU's reads need a copy of
+/// their own in the PC's memory.
+pub(crate) fn gpu_upload_level() -> u8 {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    *LEVEL.get_or_init(|| parse_gpu_upload(std::env::var("VICTORY_GPU_UPLOAD").ok().as_deref()))
+}
+
+fn parse_gpu_upload(value: Option<&str>) -> u8 {
+    value.and_then(|v| v.trim().parse::<u8>().ok()).map_or(0, |v| v & 3)
+}
+
+/// Whether host copies of the kind `bit` ([`gpu_upload_level`]) go in GPU
+/// upload heaps.
+pub(crate) fn gpu_upload_for(bit: u8) -> bool {
+    gpu_upload_level() & bit != 0 && GPU_UPLOAD_SUPPORTED.load(Ordering::Relaxed)
+}
+
+/// The heap a shared buffer lives in: the PC's memory, write-back, or
+/// with `card` the card's memory the CPU writes ([`gpu_upload_level`]).
+fn shared_heap_properties(card: bool) -> D3D12_HEAP_PROPERTIES {
+    if card {
+        D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() }
+    } else {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        }
+    }
+}
+
 fn shared_buffer_desc(size: u64) -> D3D12_RESOURCE_DESC {
     D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -7704,7 +7770,8 @@ impl Drop for SlabLease {
     }
 }
 
-static SHARED_SLABS: Mutex<Vec<std::sync::Weak<SharedSlab>>> = Mutex::new(Vec::new());
+/// The slabs in the PC's memory, then those in GPU upload heaps.
+static SHARED_SLABS: [Mutex<Vec<std::sync::Weak<SharedSlab>>>; 2] = [const { Mutex::new(Vec::new()) }; 2];
 
 /// Placed `ID3D12Resource`s whose owning `Shadow` dropped while an external
 /// COM reference (e.g. a descriptor slot in `HostHeap::kept`) was still alive.
@@ -7771,26 +7838,42 @@ impl Host {
     /// to eliminate NVIDIA's ~256 KiB per-committed-resource padding across
     /// thousands of small title buffers (~700 MB commit saved in the world).
     /// `VICTORY_SHARED_SLABS=0` falls back to committed resources.
+    ///
+    /// With `card` ([`gpu_upload_for`]) in a GPU upload heap, the card's
+    /// memory, or in the PC's when that cannot be made.
     pub(crate) fn shared_buffer_placed(
         &self,
         size: u64,
+        card: bool,
     ) -> Option<(ID3D12Resource, *mut u8, Option<SlabLease>)> {
         let size = size.max(1);
+        if card {
+            if let Some(placed) = self.shared_buffer_in(size, true) {
+                MADE_GPU_UPLOAD.fetch_add(size, Ordering::Relaxed);
+                return Some(placed);
+            }
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(size, "no GPU upload heap memory: the PC's memory instead"));
+        }
+        self.shared_buffer_in(size, false)
+    }
+
+    fn shared_buffer_in(&self, size: u64, card: bool) -> Option<(ID3D12Resource, *mut u8, Option<SlabLease>)> {
         if shared_slabs_enabled()
             && size <= SHARED_SLAB_MAX_SIZE
-            && let Some(placed) = self.alloc_in_shared_slab(size)
+            && let Some(placed) = self.alloc_in_shared_slab(size, card)
         {
             MADE[2].fetch_add(1, Ordering::Relaxed);
             MADE[3].fetch_add(size, Ordering::Relaxed);
             return Some(placed);
         }
-        self.shared_buffer_committed(size)
-            .map(|(buf, data)| (buf, data, None))
+        self.shared_buffer_committed_in(size, card).map(|(buf, data)| (buf, data, None))
     }
 
     fn alloc_in_shared_slab(
         &self,
         size: u64,
+        card: bool,
     ) -> Option<(ID3D12Resource, *mut u8, Option<SlabLease>)> {
         let blocks = size.div_ceil(SHARED_SLAB_BLOCK) as usize;
         if blocks == 0 || blocks > SHARED_SLAB_BLOCKS {
@@ -7798,7 +7881,7 @@ impl Host {
         }
         let desc = shared_buffer_desc(size);
         let (slab, start) = {
-            let mut slabs = SHARED_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut slabs = SHARED_SLABS[usize::from(card)].lock().unwrap_or_else(|e| e.into_inner());
             let mut found = None;
             slabs.retain(|w| {
                 let Some(slab) = w.upgrade() else {
@@ -7821,12 +7904,7 @@ impl Host {
                 None => {
                     let heap_desc = D3D12_HEAP_DESC {
                         SizeInBytes: (SHARED_SLAB_BLOCKS as u64) * SHARED_SLAB_BLOCK,
-                        Properties: D3D12_HEAP_PROPERTIES {
-                            Type: D3D12_HEAP_TYPE_CUSTOM,
-                            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
-                            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
-                            ..Default::default()
-                        },
+                        Properties: shared_heap_properties(card),
                         Alignment: SHARED_SLAB_BLOCK,
                         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
                     };
@@ -7881,14 +7959,13 @@ impl Host {
     }
 
     fn shared_buffer_committed(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.shared_buffer_committed_in(size, false)
+    }
+
+    fn shared_buffer_committed_in(&self, size: u64, card: bool) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_CUSTOM,
-            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
-            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
-            ..Default::default()
-        };
+        let heap = shared_heap_properties(card);
         let desc = shared_buffer_desc(size);
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
@@ -7911,7 +7988,7 @@ impl Host {
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
-                tracing::warn!(error = %e, size, "no shared buffer");
+                tracing::warn!(error = %e, size, card, "no shared buffer");
                 None
             }
         }
@@ -8437,8 +8514,8 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     #[test]
     fn shared_buffer_placed_maps_distinct_disjoint_slices_on_gpu() {
         let Some(host) = super::host() else { return };
-        let (b1, p1, l1) = host.shared_buffer_placed(64 << 10).expect("placed 1");
-        let (b2, p2, l2) = host.shared_buffer_placed(128 << 10).expect("placed 2");
+        let (b1, p1, l1) = host.shared_buffer_placed(64 << 10, false).expect("placed 1");
+        let (b2, p2, l2) = host.shared_buffer_placed(128 << 10, false).expect("placed 2");
         if super::shared_slabs_enabled() {
             assert!(l1.is_some());
             assert!(l2.is_some());
@@ -8458,6 +8535,43 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         drop(l1);
         drop(b2);
         drop(l2);
+        // SAFETY: plain device query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    #[test]
+    fn gpu_upload_level_is_two_bits_and_off_by_default() {
+        assert_eq!(super::parse_gpu_upload(None), 0);
+        assert_eq!(super::parse_gpu_upload(Some("")), 0);
+        assert_eq!(super::parse_gpu_upload(Some("x")), 0);
+        assert_eq!(super::parse_gpu_upload(Some(" 1 ")), 1);
+        assert_eq!(super::parse_gpu_upload(Some("2")), 2);
+        assert_eq!(super::parse_gpu_upload(Some("3")), 3);
+        assert_eq!(super::parse_gpu_upload(Some("7")), 3);
+    }
+
+    #[test]
+    fn shared_buffer_placed_on_the_card_or_in_the_pc_reads_back() {
+        let Some(host) = super::host() else { return };
+        // A GPU upload heap where the device has them, the PC's memory where
+        // it does not: either way a mapped buffer the CPU writes and reads.
+        let supported = super::GPU_UPLOAD_SUPPORTED.load(std::sync::atomic::Ordering::Relaxed);
+        let before = super::MADE_GPU_UPLOAD.load(std::sync::atomic::Ordering::Relaxed);
+        for size in [64 << 10, 3 << 20] {
+            let (buffer, data, lease) = host.shared_buffer_placed(size, true).expect("placed");
+            // SAFETY: the buffer is mapped for its full length.
+            unsafe {
+                std::ptr::write_bytes(data, 0x5d, size as usize);
+                assert_eq!(*data, 0x5d);
+                assert_eq!(*data.add(size as usize - 1), 0x5d);
+                assert_ne!(buffer.GetGPUVirtualAddress(), 0);
+            }
+            drop(buffer);
+            drop(lease);
+        }
+        if supported {
+            assert!(super::MADE_GPU_UPLOAD.load(std::sync::atomic::Ordering::Relaxed) >= before + (64 << 10) + (3 << 20));
+        }
         // SAFETY: plain device query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }

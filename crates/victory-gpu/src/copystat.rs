@@ -768,6 +768,10 @@ fn log_memory() {
         }
     }
     let kept = crate::pipeline::kept();
+    if crate::host::gpu_upload_level() != 0 {
+        let made = crate::host::MADE_GPU_UPLOAD.load(Relaxed);
+        tracing::info!("host copies made in GPU upload heaps (VICTORY_GPU_UPLOAD) since the start: {:.0} MB", mb(made));
+    }
     tracing::info!(
         "memory kept beside the lines below: {} shader containers {:.0} MB, {} translations \
          {:.0} MB; the pipeline library's file {:.0} MB (its last save wrote {:.0} MB)",

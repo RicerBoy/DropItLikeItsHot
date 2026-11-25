@@ -3236,7 +3236,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(shadow.clone());
             return Some(shadow);
         }
-        let (buffer, data, slab) = host()?.shared_buffer_placed(size)?;
+        let (buffer, data, slab) = host()?.shared_buffer_placed(size, crate::host::gpu_upload_for(1))?;
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
         // memory, and the one just made is the CPU's side.
@@ -3462,7 +3462,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
-    let (buffer, data, slab) = host()?.shared_buffer_placed(len)?;
+    let (buffer, data, slab) = host()?.shared_buffer_placed(len, crate::host::gpu_upload_for(2))?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the one just made is the CPU's side.
