@@ -765,3 +765,15 @@ fn lane_uniform_handles_v255_and_high_pair_operands() {
         "varying v255 high word must require all lanes, got: {err}"
     );
 }
+
+#[test]
+fn wave_loop_vote_follows_the_console_test() {
+    use super::wave_vote_any;
+    // vccnz on the lanes' own bit: taken when some lane's holds
+    assert!(wave_vote_any(true, false));
+    // vccz: taken when no lane's bit is set, i.e. every lane's negation holds
+    assert!(!wave_vote_any(false, false));
+    // with the negation swapped onto the other edge, the other way round
+    assert!(wave_vote_any(false, true));
+    assert!(!wave_vote_any(true, true));
+}

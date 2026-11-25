@@ -11105,22 +11105,42 @@ impl<'a> Lower<'a> {
         if !vcc_test || !per_lane {
             return cond;
         }
+        // `exit` hands a negated condition over with the edges swapped.
+        let swapped = !matches!(self.x.st.exits[b], LaneExit::Branch { taken: t, .. } if t == taken);
+        let Some(any) = self.x.st.wave_any[b] else {
+            return cond;
+        };
         let c = self.cur;
         let i1 = self.s.t.i1;
         let (t, f) = (self.s.m.bool(true), self.s.m.bool(false));
         self.s.flags |= flags::WAVE_OPS;
-        if back_taken {
-            // `cond` continues the loop: leave when some lane leaves.
-            let leave = self.s.m.select(c, cond, f, t);
-            let any = self.s.op(c, "waveAnyTrue", Attr::NoUnwind, i1, 113, &[leave]);
-            self.s.m.select(c, any, f, cond)
-        } else {
-            // `cond` leaves the loop.
+        if wave_vote_any(any, swapped) {
+            // taken when some lane's `cond` holds
             let any = self.s.op(c, "waveAnyTrue", Attr::NoUnwind, i1, 113, &[cond]);
             self.s.m.bin(c, Bin::Or, cond, any)
+        } else {
+            // taken when every lane's `cond` holds: not when some lane's fails
+            let fails = self.s.m.select(c, cond, f, t);
+            let any = self.s.op(c, "waveAnyTrue", Attr::NoUnwind, i1, 113, &[fails]);
+            self.s.m.select(c, any, f, cond)
         }
     }
+}
 
+/// Whether the console takes a loop branch of [`Lower::wave_loop_exit`] when some lane's
+/// lowered condition holds (`true`) or only when every lane's does (`false`). `any`: the
+/// instruction asks for some lane's bit (`vccnz`), else for none (`vccz`)
+/// ([`crate::structure::Structured::wave_any`]); `swapped`: the lowered condition is the
+/// negation of the lanes' own, for the other edge. Which edge stays in the loop does not
+/// matter: the console's wave follows the vote both ways. (The vote used to be "every"
+/// for all of them: a `vccnz` loop that runs while some lane still has work then left as
+/// soon as the first lane was done, and the lane rule there left each lane on its own bit;
+/// both left lanes with unfinished results.)
+pub(super) fn wave_vote_any(any: bool, swapped: bool) -> bool {
+    any != swapped
+}
+
+impl<'a> Lower<'a> {
 
     fn exit(&mut self, b: usize) -> Result<(), Stop> {
         let offset = self.x.p.blocks[b]
