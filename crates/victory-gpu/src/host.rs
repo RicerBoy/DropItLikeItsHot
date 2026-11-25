@@ -1906,6 +1906,10 @@ enum Step {
     Run(Box<dyn Fn() + Send>),
     /// Work that writes host memory only.
     Host(Box<dyn Fn() + Send>),
+    /// Work that writes host memory only, reading title memory `(address,
+    /// bytes)` (`HostList::defer_host_read`): it waits for flights that may
+    /// write there, as a `Fill` does.
+    HostRead(usize, usize, Box<dyn Fn() + Send>),
     /// Shaders write a range (address, bytes) of a buffer's host copy.
     GpuWrite(std::sync::Arc<crate::shadow::Shadow>, usize, usize),
     /// Brings a texture's staging buffer up to date: once per submission,
@@ -2202,7 +2206,26 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 
 #[cfg(test)]
 mod relay_tests {
-    use super::{flagged_pieces, join_copy_ranges, join_ranges, landable, touches_other};
+    use super::{Step, WHY_RUN, blocked_by_step, flagged_pieces, join_copy_ranges, join_ranges, landable, touches_other};
+
+    /// A host step that reads title memory (`expand_rects`) waits for
+    /// flights that write what it reads, as a fill does; work that may
+    /// write anywhere always does (victory-fork VIwork bfe17c0, #32).
+    #[test]
+    fn host_reads_wait_for_flights_writing_what_they_read() {
+        let written = [(0x2000usize, 0x3000usize)];
+        let step = |s: &Step| blocked_by_step(&written, &[], &[], s);
+        assert_eq!(step(&Step::HostRead(0x4000, 0x100, Box::new(|| {}))), None);
+        assert_eq!(step(&Step::HostRead(0x2800, 0x200, Box::new(|| {}))), Some(16));
+        assert_eq!(step(&Step::HostRead(0x1f00, 0x100, Box::new(|| {}))), None);
+        assert_eq!(step(&Step::HostRead(0x1f00, 0x101, Box::new(|| {}))), Some(16));
+        assert_eq!(step(&Step::Host(Box::new(|| {}))), None);
+        assert_eq!(step(&Step::Fill(0x1000, 0x2400, 0x100)), Some(16));
+        assert_eq!(step(&Step::Run(Box::new(|| {}))), Some(WHY_RUN));
+        // Nothing in the air written there: bottom-of-pipe writes count too.
+        let immed = [(0x8000usize, 0x8010usize)];
+        assert_eq!(blocked_by_step(&[], &[], &immed, &Step::HostRead(0x8008, 4, Box::new(|| {}))), Some(16));
+    }
 
     /// Two flights and what follows each: nothing of the second lands
     /// before the card has run it, and nothing behind a flight lands
@@ -2537,51 +2560,51 @@ fn blocked_by(
     if written.is_empty() && immed.is_empty() {
         return None;
     }
-    let any_written = |from: usize, to: usize| touches(written, from, to) || touches(immed, from, to);
+    // The first read of what flights write (its counter), but a later step
+    // of ours that may write title memory anywhere (`Run`) wins: that needs
+    // every flight settled, not only those that write what is read.
+    let mut read: Option<usize> = None;
     for list in runs {
         for step in &list.deferred().copies {
-            match step {
-                &Step::Copy(dst, src, len) => {
-                    if any_written(src, src + len) || any_written(dst, dst + len) {
-                        if count {
-                            LATE_STATS[15].fetch_add(1, Ordering::Relaxed);
-                        }
-                        return Some(WHY_READ);
-                    }
-                }
-                &Step::Fill(_, src, len) => {
-                    if any_written(src, src + len) {
-                        if count {
-                            LATE_STATS[16].fetch_add(1, Ordering::Relaxed);
-                        }
-                        return Some(WHY_READ);
-                    }
-                }
-                Step::Texture(staging) => {
-                    let (at, len) = staging.memory();
-                    if any_written(at, at + len) {
-                        if count {
-                            LATE_STATS[17].fetch_add(1, Ordering::Relaxed);
-                        }
-                        return Some(WHY_READ);
-                    }
-                }
-                Step::Refresh(shadow, address, len) => {
-                    let (from, to) = (*address, *address + *len);
-                    let copy = std::sync::Arc::as_ptr(shadow) as usize;
-                    if touches_other(written, by_copy, copy, from, to) || touches(immed, from, to) {
-                        if count {
-                            LATE_STATS[18].fetch_add(1, Ordering::Relaxed);
-                        }
-                        return Some(WHY_READ);
-                    }
-                }
-                Step::Run(_) => return Some(WHY_RUN),
-                Step::GpuWrite(..) | Step::Host(_) => {}
+            match blocked_by_step(written, by_copy, immed, step) {
+                Some(WHY_RUN) => return Some(WHY_RUN),
+                Some(stat) if read.is_none() => read = Some(stat),
+                _ => {}
             }
         }
     }
-    None
+    let slot = read?;
+    if count {
+        LATE_STATS[slot].fetch_add(1, Ordering::Relaxed);
+    }
+    Some(WHY_READ)
+}
+
+/// One step of [`blocked_by`]: [`WHY_RUN`] for work that may write title
+/// memory anywhere, else for a step that reads (or, a title copy, writes)
+/// what flights may write the `LATE_STATS` counter of its kind, else none.
+fn blocked_by_step(
+    written: &[(usize, usize)],
+    by_copy: &[(usize, usize, usize)],
+    immed: &[(usize, usize)],
+    step: &Step,
+) -> Option<usize> {
+    let any_written = |from: usize, to: usize| touches(written, from, to) || touches(immed, from, to);
+    match step {
+        &Step::Copy(dst, src, len) => (any_written(src, src + len) || any_written(dst, dst + len)).then_some(15),
+        &Step::Fill(_, src, len) | &Step::HostRead(src, len, _) => any_written(src, src + len).then_some(16),
+        Step::Texture(staging) => {
+            let (at, len) = staging.memory();
+            any_written(at, at + len).then_some(17)
+        }
+        Step::Refresh(shadow, address, len) => {
+            let (from, to) = (*address, *address + *len);
+            let copy = std::sync::Arc::as_ptr(shadow) as usize;
+            (touches_other(written, by_copy, copy, from, to) || touches(immed, from, to)).then_some(18)
+        }
+        Step::Run(_) => Some(WHY_RUN),
+        Step::GpuWrite(..) | Step::Host(_) => None,
+    }
 }
 
 /// Whether any texture staging buffer refreshed by `runs` is still being
@@ -6105,9 +6128,11 @@ impl HostList {
         self.deferred().refreshed.clear();
     }
 
-    /// As [`HostList::defer`], for work that writes only host memory.
-    pub(crate) fn defer_host(&self, work: impl Fn() + Send + 'static) {
-        self.deferred().copies.push(Step::Host(Box::new(work)));
+    /// As [`HostList::defer`], for work that writes only host memory and
+    /// reads title memory `[src, src + len)`: with flights in the air the
+    /// submission waits for those that may write there (`blocked_by`).
+    pub(crate) fn defer_host_read(&self, src: *const u8, len: usize, work: impl Fn() + Send + 'static) {
+        self.deferred().copies.push(Step::HostRead(src as usize, len, Box::new(work)));
     }
 
     /// Brings a texture's staging buffer up to date when the list is
@@ -6165,7 +6190,7 @@ impl HostList {
                     batch.add(shadow, *address, *len);
                     continue;
                 }
-                Step::Run(work) | Step::Host(work) => {
+                Step::Run(work) | Step::Host(work) | Step::HostRead(_, _, work) => {
                     if matches!(step, Step::Run(_)) {
                         batch.title_written();
                     }
