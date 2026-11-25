@@ -70,11 +70,36 @@ fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
 /// before the clean-up passes (`emit::shader_opt`), AMD's took a core and
 /// 0.8 GB more every 10 s for it and did not finish (RX 7800 XT: 47 GB after
 /// 8 minutes); cleaned up, it takes 85 s and 1.3 GB, once.
-/// `VICTORY_ACTIVATE_RAYS=0` leaves it out.
+///
+/// Left out by default: on an RTX 5080 with ray tracing off it cost ~20 ms
+/// a frame on the card (bench, warmup 150: 250.9 ms with it, 231.4 without;
+/// 164.7 / 142.2 ms on the GPU) and the prison window looked the same.
+/// `VICTORY_ACTIVATE_RAYS=1` makes it.
 fn too_dear(shaders: &[Arc<Shader>]) -> bool {
     static OUT: OnceLock<bool> = OnceLock::new();
-    let out = *OUT.get_or_init(|| std::env::var_os("VICTORY_ACTIVATE_RAYS").is_some_and(|v| v == "0"));
+    let out = *OUT
+        .get_or_init(|| activate_rays_out(std::env::var_os("VICTORY_ACTIVATE_RAYS").as_deref()));
     out && named(shaders, b"CS_ScreenProbes_ActivateRays")
+}
+
+/// Whether `VICTORY_ACTIVATE_RAYS` (its value, if set) leaves the program
+/// out: unless it is `1`.
+fn activate_rays_out(var: Option<&std::ffi::OsStr>) -> bool {
+    var.is_none_or(|v| v != "1")
+}
+
+#[cfg(test)]
+mod activate_rays_tests {
+    use super::activate_rays_out;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn left_out_unless_one() {
+        assert!(activate_rays_out(None));
+        assert!(activate_rays_out(Some(OsStr::new("0"))));
+        assert!(activate_rays_out(Some(OsStr::new(""))));
+        assert!(!activate_rays_out(Some(OsStr::new("1"))));
+    }
 }
 
 /// Whether a shader only shades what the console's ray-tracing structures
