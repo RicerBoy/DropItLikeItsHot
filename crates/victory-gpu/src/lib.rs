@@ -29,6 +29,10 @@ mod draw;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod heap_pass;
+#[cfg(windows)]
+mod heap_marks;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]

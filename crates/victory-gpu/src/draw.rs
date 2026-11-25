@@ -363,11 +363,12 @@ pub(crate) static HEAP_VIEWS_ELSEWHERE: AtomicU64 = AtomicU64::new(0);
 /// Passes over the view heap's buffer views for shaders that pick them by
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
-/// Per host view heap (its address): the spans of the host copies that its
-/// unordered access buffer views show, as the last pass over the heap
-/// found them ([`State::heap_buffers`]).
+/// Per host view heap (its address): the ranges of host copies shown by
+/// those of its unordered access buffer views that shaders store through
+/// ([`crate::heap_marks`]), as the last pass over the heap found them
+/// ([`State::heap_buffers`]).
 #[allow(clippy::type_complexity)]
-static HEAP_UNORDERED: std::sync::Mutex<
+static HEAP_MARKED: std::sync::Mutex<
     Option<std::collections::HashMap<usize, Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>>>,
 > = std::sync::Mutex::new(None);
 /// Per host view heap (its address): the spans of host copies its buffer
@@ -397,33 +398,18 @@ fn heap_every_list() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_EVERY_LIST").is_some_and(|v| v == "1"))
 }
 
-/// Lists that ran a shader that picks buffers by index and can store, and
-/// the bytes of the heap's unordered views they had (declared written with
-/// [`heap_writes`], only counted without), since the last frame-rate line.
+/// Lists that ran a shader storing through buffer views it picks by index,
+/// and the bytes they declared written (the views of the slots such
+/// shaders marked, [`crate::heap_marks`]; only counted with
+/// `VICTORY_HEAP_WRITES=0`), since the last frame-rate line.
 pub(crate) static HEAP_WRITE_LISTS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_WRITE_BYTES: AtomicU64 = AtomicU64::new(0);
-
-/// Whether what shaders store through buffer views they pick from the view
-/// heap by a computed index (SM 6.6 dynamic resources) goes back into
-/// title memory (`VICTORY_HEAP_WRITES=1`; off by default until a run shows
-/// what it costs).
-///
-/// On the console the view names title memory itself, so the store is in
-/// the title's memory at once, for the CPU and for every other view of the
-/// same bytes. Here it lands in the host copy the view shows, and only
-/// ranges declared written ([`crate::shadow::Shadow::gpu_writes`]: table
-/// views, root views, raw addresses) are compared and copied back after
-/// the submission. A picked view was never declared: the title never saw
-/// such a store, another host copy of the same memory (a window, a texture)
-/// kept the old bytes, and the next refresh of a page the title wrote put
-/// the title's whole 64 KiB over the shader's results. With the switch, a
-/// list that runs a picking shader that can store declares the spans of
-/// the heap's unordered buffer views written.
-fn heap_writes() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_WRITES").is_some_and(|v| v == "1"))
-}
 pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
+/// Of those microseconds: looking at slots, the copies' spans and their
+/// refreshes, the texture side ([`State::heap_textures`]).
+pub(crate) static HEAP_PASS_MICROS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Slots looked at by those passes, and host copies brought up to date.
+pub(crate) static HEAP_BUFFER_VISITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Textures brought up to date for shaders that pick them by index
 /// ([`State::heap_textures`]), the bytes of their memory, and the slots
 /// still waiting.
@@ -1052,7 +1038,19 @@ impl State {
                 && !crate::pipeline::builder_quarantined(self.pipeline as This);
             // Title memory by address: what the shader finds it by.
             let memory = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
-                let Some(ready) = self.memory_ready(list, compute, writes) else {
+                // The structure builder off: what its structures' walkers
+                // would read is not a structure (`memory::empty`).
+                let unbuilt = t.walks && !crate::pipeline::builder_live() && !crate::memory::walks_unbuilt();
+                let ready = if unbuilt {
+                    let heap = match self.heaps[0] {
+                        0 => None,
+                        h => crate::descriptor::heap(h as This).host(),
+                    };
+                    heap.and_then(|heap| crate::memory::empty(list, heap))
+                } else {
+                    self.memory_ready(list, compute, writes)
+                };
+                let Some(ready) = ready else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     return false;
                 };
@@ -1105,7 +1103,7 @@ impl State {
                     if srv && slot == victory_shader::emit::SLOT_STRIDES {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
-                        match self.heap_buffers(list, writes) {
+                        match self.heap_buffers(list) {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
                             Some(gpu) => unsafe {
@@ -1194,6 +1192,29 @@ impl State {
                                 l.SetGraphicsRootUnorderedAccessView(param, m.faults);
                             }
                         }
+                    }
+                    continue;
+                }
+                if slot == victory_shader::emit::SLOT_HEAP_MARKS {
+                    // Ours: where shaders mark the heap slots of the buffer
+                    // views they pick by index and store through.
+                    let Some(marks) = crate::heap_marks::bind(list) else {
+                        once!("a shader that stores through buffers it picks by index, and no buffer for its marks: the draw is dropped");
+                        return false;
+                    };
+                    // SAFETY: an open list; the buffer lives as long as the
+                    // process and the list holds it.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRootUnorderedAccessView(param, marks);
+                        } else {
+                            l.SetGraphicsRootUnorderedAccessView(param, marks);
+                        }
+                    }
+                    // After the stage's root views: the pass that brings the
+                    // heap's buffer views up to date has run for this list.
+                    if writes {
+                        self.heap_buffer_writes(list);
                     }
                     continue;
                 }
@@ -1422,24 +1443,22 @@ impl State {
     /// submitted. Tables tell us which views a draw reads; nothing tells
     /// us which of the heap's a computed index names, so all of them are
     /// made ready, once per list.
-    /// What such a shader writes through a picked unordered access view
-    /// goes back to title memory only with [`heap_writes`] (see there).
+    /// What such a shader stores through a picked unordered access view
+    /// goes back to title memory by [`State::heap_buffer_writes`].
     /// A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
-    fn heap_buffers(&self, list: &HostList, writes: bool) -> Option<u64> {
-        let gpu = self.heap_buffers_ready(list)?;
-        if writes {
-            self.heap_buffer_writes(list);
-        }
-        Some(gpu)
+    fn heap_buffers(&self, list: &HostList) -> Option<u64> {
+        self.heap_buffers_ready(list)
     }
 
-    /// A shader that picks buffers by index and can store ran in `list`:
-    /// the unordered access views of the heap (as the last pass found them,
-    /// [`HEAP_UNORDERED`]) are declared written by the list, once per list,
-    /// so that what its shaders stored goes back into title memory after it
-    /// ran ([`heap_writes`]). Without the switch they are only counted and
-    /// logged.
+    /// A shader that stores through buffer views it picks by index ran in
+    /// `list` (it has the root view of marks, [`crate::heap_marks`]): the
+    /// ranges of the views shaders marked as stored through (as the frame's
+    /// pass found them, [`HEAP_MARKED`]) are declared written by the list,
+    /// once per list, so that what its shaders stored goes back into title
+    /// memory after it ran.
+    /// shortcut: every such list declares every marked view, whichever of
+    /// them its own shaders store through.
     fn heap_buffer_writes(&self, list: &HostList) {
         const ONCE: usize = usize::MAX - 0x5f;
         if !list.first_use(ONCE) {
@@ -1457,31 +1476,18 @@ impl State {
         let Some(host) = heap.host() else {
             return;
         };
-        let spans = HEAP_UNORDERED
+        let marked = HEAP_MARKED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .and_then(|m| m.get(&(std::ptr::from_ref(host) as usize)).cloned())
             .unwrap_or_default();
-        if spans.is_empty() {
-            return;
-        }
-        let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
         HEAP_WRITE_LISTS.fetch_add(1, Ordering::Relaxed);
-        HEAP_WRITE_BYTES.fetch_add(bytes, Ordering::Relaxed);
-        if !heap_writes() {
-            static ONCE_LOG: std::sync::Once = std::sync::Once::new();
-            ONCE_LOG.call_once(|| {
-                tracing::warn!(
-                    copies = spans.len(),
-                    mb = bytes >> 20,
-                    "a shader that picks buffers by index can store: what it writes through the heap's unordered views \
-                     stays in the host copies and never reaches title memory (VICTORY_HEAP_WRITES=1 copies it back)"
-                );
-            });
+        HEAP_WRITE_BYTES.fetch_add(marked.iter().map(|s| s.2 - s.1).sum(), Ordering::Relaxed);
+        if !crate::heap_marks::on() {
             return;
         }
-        for (shadow, from, to) in spans {
+        for (shadow, from, to) in marked {
             shadow.gpu_writes(list, from, to - from);
         }
     }
@@ -1536,36 +1542,44 @@ impl State {
         }
         let started = std::time::Instant::now();
         // Per host heap: the host copy and range each slot's buffer view
-        // reads, kept from pass to pass. Only the slots written since the
-        // last pass are looked at again (83,000 slots a pass otherwise, 0.1 s
-        // at best); all of them every 16 passes, because a view of a
-        // released resource goes stale without a write, and a slot written
-        // before its memory had a host copy is only made then.
-        type Ranges = std::collections::HashMap<u32, (std::sync::Arc<crate::shadow::Shadow>, u64, u64, bool)>;
-        static RANGES: std::sync::Mutex<Option<std::collections::HashMap<usize, (u64, Ranges)>>> =
+        // reads, kept from pass to pass. Only the slots marked since the
+        // last pass are looked at again (`crate::heap_pass`: written, their
+        // view's resource released, their record copied past the API, no
+        // host copy yet); 83,000 slots a pass otherwise, 0.1 s at best.
+        // `VICTORY_HEAP_PASS_FULL=1`: all of them every 16 passes, as before.
+        type Picked = crate::heap_pass::Picked<std::sync::Arc<crate::shadow::Shadow>>;
+        static RANGES: std::sync::Mutex<Option<std::collections::HashMap<usize, Picked>>> =
             std::sync::Mutex::new(None);
         let mut kept = RANGES.lock().unwrap_or_else(|e| e.into_inner());
-        let (passes, ranges) = kept
-            .get_or_insert_with(Default::default)
+        let heaps = kept.get_or_insert_with(Default::default);
+        // One list of freed table entries for all heaps: each heap's pass is told.
+        let forgotten = crate::descriptor::take_forgotten();
+        for picked in heaps.values_mut() {
+            picked.note_forgotten(forgotten.as_deref());
+        }
+        let ranges = heaps
             .entry(std::ptr::from_ref(host) as usize)
-            .or_insert_with(|| (0, Ranges::new()));
+            .or_insert_with(|| Picked::new(crate::heap_pass::full_pass()));
         let changed = host.buffer_changes();
-        let slots = if *passes % 16 == 0 {
-            ranges.clear();
-            host.buffer_slots()
-        } else {
-            changed
-        };
-        *passes += 1;
+        let record = |index: u32| heap.handle(index).map(crate::descriptor::record_at);
+        let slots = ranges.plan(
+            changed,
+            || host.buffer_slots(),
+            record,
+            crate::descriptor::record_entry,
+        );
         // Whether the device was there before the pass: a view that removes
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
         for (n, &index) in slots.iter().enumerate() {
-            ranges.remove(&index);
+            ranges.forget(index);
             let Some(handle) = heap.handle(index) else {
                 continue;
             };
+            // Read before the slot is made: a write after it is seen next pass.
+            let record = crate::descriptor::record_at(handle);
+            let entry = crate::descriptor::record_entry(record);
             let Some(view) = host.mirror(index, handle, true) else {
                 continue;
             };
@@ -1587,6 +1601,12 @@ impl State {
             // The copy the slot shows (`buffer_copy`), not the one the
             // view's range alone would find.
             let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(&view) else {
+                // A buffer view whose memory has no host copy (yet): tried
+                // again every 16 passes. (Other views: left out until
+                // written, as before.)
+                if crate::descriptor::host::buffer_range(&view).is_some_and(|(_, len)| len > 0) {
+                    ranges.orphan(index, record, entry);
+                }
                 continue;
             };
             #[cfg(feature = "diagnostics")]
@@ -1594,41 +1614,70 @@ impl State {
                 HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
             }
             let unordered = matches!(view, crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..));
-            ranges.insert(index, (shadow, address, address + len, unordered));
+            let key = std::sync::Arc::as_ptr(&shadow) as usize;
+            ranges.keep(index, key, &shadow, [address, address + len], record, entry, unordered);
         }
-        let views = ranges.len() as u32;
+        let views = ranges.views() as u32;
+        let looked = started.elapsed();
         // Per host copy, the span its picked views cover.
-        let mut spans: std::collections::HashMap<usize, (std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
-            std::collections::HashMap::new();
-        // And of those views that are unordered access ones: what a shader
-        // that stores may write ([`State::heap_buffer_writes`]).
-        let mut unordered: std::collections::HashMap<usize, (std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
-            std::collections::HashMap::new();
-        for (shadow, from, to, uav) in ranges.values() {
-            let key = std::sync::Arc::as_ptr(shadow) as usize;
-            let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
-            span.1 = span.1.min(*from);
-            span.2 = span.2.max(*to);
-            if *uav {
-                let span = unordered.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
-                span.1 = span.1.min(*from);
-                span.2 = span.2.max(*to);
-            }
-        }
+        let spans = ranges.spans();
         HEAP_SPANS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get_or_insert_with(Default::default)
-            .insert(std::ptr::from_ref(host) as usize, spans.values().cloned().collect());
-        let uav_views = ranges.values().filter(|r| r.3).count();
-        let uav_bytes: u64 = unordered.values().map(|s| s.2 - s.1).sum();
-        HEAP_UNORDERED
+            .insert(std::ptr::from_ref(host) as usize, spans.clone());
+        // Of the views, the unordered access ones and the bytes of their
+        // copies they span: only for the log below, when it is due (the
+        // first pass and every growth of the set by half).
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        let seen = LOGGED.load(Ordering::Relaxed);
+        let log = u64::from(views) > seen + seen / 2;
+        let (mut uav_views, mut uav_bytes) = (0usize, 0u64);
+        if log {
+            let mut unordered: std::collections::HashMap<usize, (u64, u64)> = std::collections::HashMap::new();
+            for (slot, _) in ranges.unordered().filter(|s| s.1) {
+                if let Some((shadow, from, to, _)) = ranges.view(slot) {
+                    uav_views += 1;
+                    let span = unordered.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert((from, to));
+                    span.0 = span.0.min(from);
+                    span.1 = span.1.max(to);
+                }
+            }
+            uav_bytes = unordered.values().map(|s| s.1 - s.0).sum();
+        }
+        // The views shaders store through, by the marks they left
+        // ([`crate::heap_marks`]): what [`State::heap_buffer_writes`]
+        // declares written, per host copy the fewest ranges. Every slot
+        // kept is asked about, whether or not this pass looked at it.
+        #[allow(clippy::type_complexity)]
+        let mut marked: std::collections::HashMap<usize, (std::sync::Arc<crate::shadow::Shadow>, Vec<(u64, u64)>)> =
+            std::collections::HashMap::new();
+        for slot in crate::heap_marks::take(frame, ranges.unordered()) {
+            if let Some((shadow, from, to, _)) = ranges.view(slot) {
+                marked
+                    .entry(std::sync::Arc::as_ptr(shadow) as usize)
+                    .or_insert_with(|| (shadow.clone(), Vec::new()))
+                    .1
+                    .push((from, to));
+            }
+        }
+        let marked: Vec<_> = marked
+            .into_values()
+            .flat_map(|(shadow, ranges)| {
+                crate::heap_marks::merged(ranges)
+                    .into_iter()
+                    .map(move |(from, to)| (shadow.clone(), from, to))
+            })
+            .collect();
+        HEAP_MARKED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get_or_insert_with(Default::default)
-            .insert(std::ptr::from_ref(host) as usize, unordered.into_values().collect());
+            .insert(std::ptr::from_ref(host) as usize, marked);
         drop(kept);
-        let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
+        HEAP_BUFFER_VISITS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
+        HEAP_BUFFER_VISITS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
         // Memory that is not write-watched is copied whole by every refresh.
         // It was once refreshed only every 120 frames (unmapped pages read
         // one by one cost 14 GB a frame in run 11, before they were
@@ -1639,7 +1688,7 @@ impl State {
         static WHOLE: std::sync::Mutex<Option<std::collections::HashMap<usize, u64>>> = std::sync::Mutex::new(None);
         let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
         let whole = whole.get_or_insert_with(Default::default);
-        for (shadow, from, to) in spans.values() {
+        for (shadow, from, to) in &spans {
             if shadow.unwatched() {
                 // By the copy's number: a copy made where one let go was
                 // (`shadow::let_go_idle`) has never been refreshed.
@@ -1661,13 +1710,16 @@ impl State {
             }
             shadow.refresh(list, *from, to - from);
         }
+        let refreshed = started.elapsed();
         self.heap_textures(list, heap, host);
+        let all = started.elapsed();
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
-        HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        HEAP_BUFFER_MICROS.fetch_add(all.as_micros() as u64, Ordering::Relaxed);
+        for (part, micros) in HEAP_PASS_MICROS.iter().zip([looked, refreshed - looked, all - refreshed]) {
+            part.fetch_add(micros.as_micros() as u64, Ordering::Relaxed);
+        }
         // The first pass and every growth of the set by half.
-        let seen = LOGGED.load(Ordering::Relaxed);
-        if u64::from(views) > seen + seen / 2 {
+        if log {
             LOGGED.store(u64::from(views), Ordering::Relaxed);
             tracing::info!(
                 slots = slots.len(),
@@ -1696,7 +1748,7 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.views_gpu()?;
-        self.heap_buffers(list, false)?;
+        self.heap_buffers(list)?;
         if let Some(buffer) = host.views_buffer() {
             list.keep(buffer);
         }
@@ -2540,7 +2592,7 @@ impl State {
             let draws: u32 = census.1.values().sum();
             if draws > 0 {
                 let mut rects: Vec<([i32; 4], u32)> = census.1.iter().map(|(r, n)| (*r, *n)).collect();
-                rects.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+                rects.sort_unstable_by_key(|r| std::cmp::Reverse(r.1));
                 let scissors: Vec<String> = rects
                     .iter()
                     .take(5)
@@ -2758,6 +2810,24 @@ impl State {
                 let index = first + k;
                 let used = entries.iter().find(|u| u.table_offset_dwords / 8 == k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
+                    // Bytes a flight in the air may write: copied on the card
+                    // from the host copy, behind the flight, instead of a
+                    // fill of upload memory that waits for it to land
+                    // (fxceless/victory-fork#522, `VICTORY_FILL_ON_CARD`).
+                    Some(View::Constant(address, size))
+                        if address != 0
+                            && crate::host::fill_on_card()
+                            && crate::host::late()
+                            && let size = crate::descriptor::constant_staging_bytes(size)
+                            && crate::host::flights_write(address as usize, address as usize + size as usize)
+                            && let Some(shadow) = crate::shadow::find(address, u64::from(size))
+                            && let Some(gpu) = {
+                                shadow.refresh(list, address, u64::from(size));
+                                list.card_constants(&shadow, address, u64::from(size))
+                            } =>
+                    {
+                        host.constant_at(index, gpu, size);
+                    }
                     Some(View::Constant(address, size)) if address != 0 => {
                         let size = crate::descriptor::constant_staging_bytes(size);
                         let Some((gpu, to)) = list.scratch(u64::from(size)) else {

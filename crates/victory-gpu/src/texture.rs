@@ -50,6 +50,12 @@ pub(crate) struct Staging {
     /// after `refresh` has already checked title memory for this submission.
     dirty: std::sync::atomic::AtomicBool,
     uploaded: std::sync::atomic::AtomicBool,
+    /// Whether a prelude recorded a copy out of the staging buffer that has
+    /// not been sent yet, and the fence of the last submission sent ahead
+    /// (not waited for) whose prelude copies out of it: a detile waits for
+    /// that one first ([`Staging::upload_sent`]).
+    upload_queued: std::sync::atomic::AtomicBool,
+    last_upload: std::sync::atomic::AtomicU64,
     /// When a list last recorded a use of it (`crate::host::moment`).
     used: std::sync::atomic::AtomicU64,
 }
@@ -82,6 +88,24 @@ impl Last {
         }
         self.hash = Some(hash);
         true
+    }
+
+    /// Whether a partly mapped texture is due a read: at most every 30
+    /// frames (reading around unmapped pages is slow, and the guard reports
+    /// sparse blocks it cannot protect as written even when unchanged).
+    fn partial_due(&self, frame: u64) -> bool {
+        self.partial.is_none_or(|at| frame.saturating_sub(at) >= 30)
+    }
+
+    /// Takes a read of a partly mapped texture: true when it is to be
+    /// detiled. An all-zero read (nothing mapped yet) is not uploaded, and
+    /// its hash is not kept either: kept, a later fully mapped texture of
+    /// zeros would compare equal to bytes the staging buffer never held.
+    fn accept_partial(&mut self, bytes: &[u8]) -> bool {
+        if bytes.iter().all(|&b| b == 0) {
+            return false;
+        }
+        self.rehash(blake3::hash(bytes))
     }
 }
 
@@ -643,6 +667,21 @@ impl Staging {
         first || dirty
     }
 
+    /// A prelude recorded a copy out of the staging buffer ([`Staging::take_upload`]).
+    pub(crate) fn upload_queued(&self) {
+        self.upload_queued.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The submission whose prelude copies out of the staging buffer is
+    /// sent: with `fence` (sent ahead, not waited for) a later detile waits
+    /// for it; without (waited for) nothing is left to wait for.
+    pub(crate) fn upload_sent(&self, fence: Option<u64>) {
+        use std::sync::atomic::Ordering::AcqRel;
+        if self.upload_queued.swap(false, AcqRel) {
+            self.last_upload.store(fence.unwrap_or(0), std::sync::atomic::Ordering::Release);
+        }
+    }
+
     /// Records the copy of every subresource from the staging buffer into
     /// `texture` (which must be in `D3D12_RESOURCE_STATE_COPY_DEST`).
     pub(crate) fn record_copy(
@@ -759,7 +798,7 @@ impl Staging {
             // unmapped pages is slow, and nothing tells us when pages
             // arrive): a mip that streams in shows up to 30 frames late.
             let frame = crate::frame::current();
-            if last.partial.is_some_and(|at| frame < at + 30) {
+            if !last.partial_due(frame) {
                 return 0;
             }
             last.partial = Some(frame);
@@ -767,11 +806,7 @@ impl Staging {
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                let hash = blake3::hash(read);
-                if !last.rehash(hash) {
-                    return false;
-                }
-                if read.iter().all(|&b| b == 0) {
+                if !last.accept_partial(read) {
                     return false;
                 }
                 self.detile(read);
@@ -784,6 +819,8 @@ impl Staging {
             let _ = changed;
             return size;
         }
+        // Fully mapped again: a later partial mapping starts a new poll.
+        last.partial = None;
         if through_copy() {
             return with_title(self.memory, size, |tiled| {
                 let hash = blake3::hash(tiled);
@@ -842,6 +879,15 @@ impl Staging {
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
+        // A submission sent ahead may still be copying out of the staging
+        // buffer: detiled over now, the texture would take part of the
+        // newer contents (PalmVIDev fc836695).
+        let fence = self.last_upload.swap(0, std::sync::atomic::Ordering::AcqRel);
+        if fence != 0
+            && let Some(host) = crate::host::host()
+        {
+            host.wait_for_staging(fence);
+        }
         self.dirty.store(true, std::sync::atomic::Ordering::Release);
         #[cfg(feature = "diagnostics")]
         if tiled.iter().all(|&b| b == 0) {
@@ -1167,6 +1213,8 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
         last: Mutex::default(),
         dirty: std::sync::atomic::AtomicBool::new(true),
         uploaded: std::sync::atomic::AtomicBool::new(false),
+        upload_queued: std::sync::atomic::AtomicBool::new(false),
+        last_upload: std::sync::atomic::AtomicU64::new(0),
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
     });
     map.insert(resource as usize, s.clone());
@@ -1234,7 +1282,45 @@ mod guard_tests {
 
 #[cfg(test)]
 mod title_memory_tests {
-    use super::with_title;
+    use super::{Last, with_title};
+
+    #[test]
+    fn repeated_sparse_guard_reports_do_not_bypass_partial_throttle() {
+        let mut last = Last::default();
+        let mut reads = Vec::new();
+        // Every submission reaching the sparse read path (several times a
+        // frame): one read per 30 frames.
+        for frame in 100..191 {
+            for _ in 0..32 {
+                if last.partial_due(frame) {
+                    reads.push(frame);
+                    last.partial = Some(frame);
+                }
+            }
+        }
+        assert_eq!(reads, [100, 130, 160, 190]);
+        // A fully mapped read clears the polling state.
+        last.partial = None;
+        assert!(last.partial_due(191));
+    }
+
+    #[test]
+    fn skipped_zero_partial_read_does_not_replace_staged_hash() {
+        let mut last = Last::default();
+        let data = [0x51; 64];
+        let zero = [0; 64];
+        assert!(!last.accept_partial(&zero));
+        assert_eq!(last.hash, None);
+        assert!(last.accept_partial(&data));
+        assert_eq!(last.hash, Some(blake3::hash(&data)));
+        assert!(!last.accept_partial(&zero));
+        assert_eq!(last.hash, Some(blake3::hash(&data)));
+        // A later fully mapped zero texture must not be skipped as equal
+        // to the nonzero contents still in staging.
+        assert_ne!(last.hash, Some(blake3::hash(&zero)));
+        assert!(!last.accept_partial(&data));
+        assert!(last.accept_partial(&[0xa2; 64]));
+    }
 
     /// Title memory whose tail is reserved and not committed reads through
     /// the copy as its bytes and then zeros, without a fault; so does
