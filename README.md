@@ -254,7 +254,8 @@ cargo build --profile diag -p victory --features diagnostics   # target\diag\vic
 | `VICTORY_D3D12_DRED=1` | on a GPU failure, the allocation hit and the commands in flight |
 | `VICTORY_PIPELINE_WAIT_MS=24` | reduce the per-frame wait for background pipeline creation from the default of 500 ms. A draw can be omitted until its pipeline is ready |
 | `VICTORY_SKIP_PIPELINES=<hash>,...` | omit draws and dispatches, including indirect ones, whose pipeline contains a listed 16-digit shader hash |
-| `VICTORY_GPU_TIMING=1` | with the above, each list of a submission run and timed on its own; slow lists logged with their slowest commands |
+| `VICTORY_GPU_TIMING=1` | each list of a submission run and timed on its own (no relay, so the frame rate is not the game's); every command's card time summed by pipeline, our own lists (card sync, preludes, card compare) by their waits; slow lists logged with their slowest commands. No `VICTORY_D3D12_DRED` needed (it costs card time of its own) |
+| `VICTORY_GPU_TIMING_RANK=10` | with the above, every that many seconds (0: never) all the sums as `gpu timing rank` lines; `powershell -File scriptsgpu_rank.ps1 <run folder>` ranks a window of them (default the last 120 s) |
 | `VICTORY_D3D12_WARP=1` | host device on the software adapter (slow; cannot reset the driver) |
 | `VICTORY_SHADER_LOOP_LIMIT=<n>` | with diagnostics, override the default loop caps (128 pixel, 256 vertex/mesh/compute) with `n` iterations per lane; a lower cap can avoid GPU timeouts but also cuts off genuine long loops; own shader cache entries |
 | `VICTORY_AUDIO_CAPTURE=<file.wav>` | records what the title plays (our process only) |

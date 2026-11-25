@@ -719,6 +719,18 @@ fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    /// The timing run's groups: the compare after the runs starts where
+    /// the last run's prelude and list end.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn timing_groups_end_after_the_last_run() {
+        assert_eq!(super::run_end(&[], &[]), 0);
+        // Run 0: prelude at 0, list at 1; run 1: list at 2.
+        assert_eq!(super::run_end(&[0, 2], &[true, false]), 3);
+        // Run 1 with a prelude too: prelude at 2, list at 3.
+        assert_eq!(super::run_end(&[0, 2], &[true, true]), 4);
+    }
+
     #[test]
     fn sparse_copies_preserve_islands_and_observe_remaps() {
         use windows_sys::Win32::System::Memory::*;
@@ -1446,6 +1458,27 @@ static MESH_GROUPS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
 fn timing() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| env_flag("VICTORY_GPU_TIMING"))
+}
+
+/// What a group of lists sent on its own in the timing run is: the
+/// `i`-th run's list (timed per command), a list of ours (timed by the
+/// wait, summed under the text), or everything at once (timing off).
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy)]
+enum Timed {
+    Run(usize),
+    Own(&'static str),
+    All,
+}
+
+/// Where the last run's lists end in a submission's `lists` (its prelude,
+/// if `preluded`, then its list); what follows is ours (the compare).
+#[cfg(feature = "diagnostics")]
+fn run_end(firsts: &[usize], preluded: &[bool]) -> usize {
+    match (firsts.last(), preluded.last()) {
+        (Some(&first), Some(&prelude)) => first + 1 + usize::from(prelude),
+        _ => 0,
+    }
 }
 
 /// Names a host object for the device-removed report, which names the
@@ -4693,10 +4726,17 @@ impl Host {
             settled += settling.elapsed();
         }
         let mut uploaded_staging = Vec::new();
+        // Which runs have a prelude ahead of their list (the timing run
+        // times the preludes on their own).
+        #[cfg(feature = "diagnostics")]
+        let mut preluded = Vec::with_capacity(runs.len());
         for list in runs {
             list.run_deferred(&mut batch);
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude(&mut uploaded_staging) {
+            let prelude = list.prelude(&mut uploaded_staging);
+            #[cfg(feature = "diagnostics")]
+            preluded.push(prelude.is_some());
+            if let Some(prelude) = prelude {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
@@ -4776,26 +4816,47 @@ impl Host {
             return Some((submitted, sent));
         }
         // Diagnostics: each list on its own, timed (`VICTORY_GPU_TIMING`).
+        // The title's lists are timed per command by their timestamps; our
+        // own lists (the card copies' upload and rehash sent ahead by
+        // `card_before`, each run's prelude, the compare after the lists)
+        // carry no timestamps and are timed by the wait for them, which
+        // includes a submission's round trip (the `own card sync` group
+        // is that round trip alone when the card copies sent nothing).
         #[cfg(feature = "diagnostics")]
-        let groups: Vec<&[Option<ID3D12CommandList>]> = if timing() {
-            firsts
-                .iter()
-                .zip(firsts.iter().skip(1).chain([&lists.len()]))
-                .map(|(&a, &b)| &lists[a..b])
-                .collect()
+        let groups: Vec<(Timed, &[Option<ID3D12CommandList>])> = if timing() {
+            let mut groups = Vec::with_capacity(2 * runs.len() + 2);
+            if card.is_some() {
+                groups.push((Timed::Own("own card sync"), &lists[..0]));
+            }
+            let ends = firsts.iter().skip(1).copied().chain([run_end(&firsts, &preluded)]);
+            for (i, (&a, b)) in firsts.iter().zip(ends).enumerate() {
+                if preluded[i] {
+                    groups.push((Timed::Own("own prelude"), &lists[a..a + 1]));
+                    groups.push((Timed::Run(i), &lists[a + 1..b]));
+                } else {
+                    groups.push((Timed::Run(i), &lists[a..b]));
+                }
+            }
+            let last = run_end(&firsts, &preluded);
+            if last < lists.len() {
+                groups.push((Timed::Own("own card compare"), &lists[last..]));
+            }
+            groups
         } else {
-            vec![&lists[..]]
+            vec![(Timed::All, &lists[..])]
         };
         #[cfg(not(feature = "diagnostics"))]
-        let groups = [&lists[..]];
+        let groups = [((), &lists[..])];
         submitting(2, runs.len());
-        for (i, group) in groups.iter().enumerate() {
+        for &(timed, group) in &groups {
             *submitted += 1;
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                self.queue.ExecuteCommandLists(group);
-                self.card_sent();
+                if !group.is_empty() {
+                    self.queue.ExecuteCommandLists(group);
+                    self.card_sent();
+                }
                 let waited = self
                     .queue
                     .Signal(&self.fence, *submitted)
@@ -4810,31 +4871,35 @@ impl Host {
                     Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
                 }
             }
-            // With timing on each group is one of `runs` (and the compare
-            // of copies in the card's memory, with the last): every
-            // command's time on the card goes to the sums by pipeline.
+            // With timing on each group is one of `runs` or one list of
+            // ours: every command's time on the card goes to the sums by
+            // pipeline, our lists' waits to sums of their own.
             #[cfg(feature = "diagnostics")]
-            if timing() {
-                // SAFETY: a plain query.
-                let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
-                for (ms, op) in runs[i].slowest(frequency, usize::MAX) {
-                    crate::copystat::command_took(&op, ms);
+            match timed {
+                Timed::Run(i) => {
+                    // SAFETY: a plain query.
+                    let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
+                    for (ms, op) in runs[i].slowest(frequency, usize::MAX) {
+                        crate::copystat::command_took(&op, ms);
+                    }
+                    // A submission of one list was never named here
+                    // (`groups.len() > 1` was the test): the two 50 ms
+                    // lists of the gameplay frame, each a submission of
+                    // its own, printed nothing.
+                    if started.elapsed() > std::time::Duration::from_millis(50) {
+                        let commands = runs[i].notes.lock().unwrap_or_else(|e| e.into_inner()).len();
+                        tracing::warn!(ms = started.elapsed().as_millis(), commands, "slow host list");
+                        for (ms, op) in runs[i].slowest(frequency, 6) {
+                            tracing::warn!("slow list command, {ms:.1} ms: {op}");
+                        }
+                    }
                 }
-            }
-            // A submission of one list was never named here (`groups.len()
-            // > 1` was the test): the two 50 ms lists of the gameplay
-            // frame, each a submission of its own, printed nothing.
-            #[cfg(feature = "diagnostics")]
-            if timing() && started.elapsed() > std::time::Duration::from_millis(50) {
-                // SAFETY: a plain query.
-                let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
-                let commands = runs[i].notes.lock().unwrap_or_else(|e| e.into_inner()).len();
-                tracing::warn!(ms = started.elapsed().as_millis(), commands, "slow host list");
-                for (ms, op) in runs[i].slowest(frequency, 6) {
-                    tracing::warn!("slow list command, {ms:.1} ms: {op}");
+                Timed::Own(what) => {
+                    crate::copystat::command_took(what, started.elapsed().as_secs_f64() * 1e3);
                 }
+                Timed::All => {}
             }
-            let _ = (i, started);
+            let _ = (timed, started);
         }
         let _ = &firsts;
         FINISHED.store(this_submission, Ordering::Release);
@@ -5623,9 +5688,15 @@ impl HostList {
         self.note(what, Some(range));
     }
 
+    /// The timing run (`VICTORY_GPU_TIMING`) notes and stamps every command
+    /// with or without device-removed data: the timestamps need the notes,
+    /// and device-removed data (a breadcrumb after every command, page
+    /// fault tracking) costs card time of its own and would skew what the
+    /// run measures. The marker commands are only for device-removed data.
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
-        if !dred_on() {
+        let dred = dred_on();
+        if !dred && !timing() {
             crate::capture::op(std::ptr::from_ref(self) as usize, what);
             return;
         }
@@ -5638,12 +5709,14 @@ impl HostList {
             }
             let what = what();
             crate::capture::op(std::ptr::from_ref(self) as usize, || what.clone());
-            let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
-            const UNICODE: u32 = 0;
-            // SAFETY: an open list; the marker is copied when recorded.
-            unsafe {
-                self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
-            };
+            if dred {
+                let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
+                const UNICODE: u32 = 0;
+                // SAFETY: an open list; the marker is copied when recorded.
+                unsafe {
+                    self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
+                };
+            }
             self.notes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

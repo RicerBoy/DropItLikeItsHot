@@ -187,6 +187,58 @@ pub(crate) fn command_took(op: &str, ms: f64) {
     e.2 = e.2.max(us);
 }
 
+/// The timing run's sums by what ran over a longer stretch than a line
+/// ([`rank`]): per key commands, microseconds and the longest one's; the
+/// frames and when the stretch began.
+static RANK: Mutex<Option<(HashMap<String, (u64, u64, u64)>, f64, std::time::Instant)>> = Mutex::new(None);
+
+/// Seconds between the timing run's rank dumps (`VICTORY_GPU_TIMING_RANK`,
+/// default 10; 0 for none).
+fn rank_seconds() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("VICTORY_GPU_TIMING_RANK").ok().and_then(|v| v.parse().ok()).unwrap_or(10))
+}
+
+/// Adds a line's sums by what ran (`by`, over `frames` frames) to the rank,
+/// and every [`rank_seconds`] logs all of it, not only the heaviest: one
+/// head line (`gpu timing rank: ...`) and one row per key with absolute
+/// totals (`gpu timing rank row: ...`), so that a window of a run (the
+/// bench's) can be summed exactly from the log (`scripts/gpu_rank.ps1`).
+/// The per-line top forty miss what is light in each second but runs in
+/// all of them, and are per frame of their line, which a sum over lines
+/// cannot weight.
+fn rank(by: &[(String, (u64, u64, u64))], frames: f64) {
+    let every = rank_seconds();
+    if every == 0 || by.is_empty() {
+        return;
+    }
+    let mut rank = RANK.lock().unwrap_or_else(|e| e.into_inner());
+    let (map, counted, since) = rank.get_or_insert_with(|| (HashMap::new(), 0.0, std::time::Instant::now()));
+    for (key, (n, us, longest)) in by {
+        let e = map.entry(key.clone()).or_insert((0, 0, 0));
+        e.0 += n;
+        e.1 += us;
+        e.2 = e.2.max(*longest);
+    }
+    *counted += frames;
+    if since.elapsed().as_secs() < every {
+        return;
+    }
+    let mut rows: Vec<_> = map.drain().collect();
+    rows.sort_by_key(|&(_, (_, us, _))| std::cmp::Reverse(us));
+    let total: u64 = rows.iter().map(|r| r.1.1).sum();
+    tracing::info!(
+        "gpu timing rank: {:.1} s, {:.0} frames, {} kinds, {total} us",
+        since.elapsed().as_secs_f64(),
+        *counted,
+        rows.len()
+    );
+    for (key, (n, us, longest)) in rows {
+        tracing::info!("gpu timing rank row: {us} us, {n} commands, longest {longest} us: {key}");
+    }
+    (*counted, *since) = (0.0, std::time::Instant::now());
+}
+
 /// What a command's note is summed under: its pipeline (`[compute ...]`,
 /// `[mesh ..., pixel ...]`) with the command's first word, or without a
 /// pipeline its first two words.
@@ -1208,6 +1260,7 @@ pub(crate) fn log(frames: f64) {
     let by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut by: Vec<_> = by.into_iter().flatten().collect();
     by.sort_by_key(|&(_, (_, us, _))| std::cmp::Reverse(us));
+    rank(&by, frames);
     // All of them together, and by their first word: the forty lines below
     // are the heaviest only (100 of 226 ms waited in run 102), and what the
     // commands do not account for is the layer's own lists (the card
