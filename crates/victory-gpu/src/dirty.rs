@@ -46,7 +46,10 @@ use victory_shader::emit::{
     DIRTY_BITS_AT, DIRTY_DROP, DIRTY_DWORDS, DIRTY_GROUP_PAGES, DIRTY_NONE, DIRTY_PAGE_SHIFT,
     DIRTY_PAGES, DIRTY_SUMMARY_AT,
 };
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_RESOURCE_STATE_COPY_SOURCE, ID3D12GraphicsCommandList, ID3D12Resource,
+};
 
 use crate::host::host;
 
@@ -87,9 +90,13 @@ pub(crate) fn entry(address: u64, len: u64, element: u32) -> [u32; 2] {
 /// it go nowhere.
 pub(crate) const DROP: [u32; 2] = [DIRTY_DROP, 0];
 
-/// A list's bitmap: the buffer, its mapping (dwords) and host GPU address.
+/// A list's bitmap: the shaders mark `card` (the card's memory: their
+/// loads and atomics stay off PCIe), the list's close copies it into
+/// `buffer` (a read back, mapped as `data`) and clears it ([`close`]);
+/// `gpu` is `card`'s address.
 pub(crate) struct Bitmap {
     buffer: ID3D12Resource,
+    card: ID3D12Resource,
     data: *mut u32,
     gpu: u64,
 }
@@ -101,16 +108,27 @@ unsafe impl Send for Bitmap {}
 impl Bitmap {
     fn new() -> Option<Bitmap> {
         let bytes = u64::from(DIRTY_DWORDS) * 4;
-        let (buffer, data) = host()?.shared_buffer(bytes)?;
-        crate::host::name(&buffer, || "dirty pages of a list".to_owned());
-        // SAFETY: our fresh mapping of `bytes` bytes; a live buffer.
+        let host = host()?;
+        // Without the clears' source no close could read the marks: no
+        // bitmap (the landings compare everything).
+        zeroes()?;
+        // Made zeroed, and cleared again by every close.
+        let card = host.uav_buffer(bytes)?;
+        let buffer = host.read_back_buffer(bytes)?;
+        crate::host::name(&card, || "dirty pages of a list".to_owned());
+        crate::host::name(&buffer, || "dirty pages of a list, read back".to_owned());
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a read back mapped for good (read only after the
+        // submissions that copy into it have finished); live buffers.
         let gpu = unsafe {
-            std::ptr::write_bytes(data, 0, bytes as usize);
-            buffer.GetGPUVirtualAddress()
+            buffer.Map(0, None, Some(&mut data)).ok()?;
+            std::ptr::write_bytes(data.cast::<u8>(), 0, bytes as usize);
+            card.GetGPUVirtualAddress()
         };
         BITMAPS.fetch_add(1, Ordering::Relaxed);
         Some(Bitmap {
             buffer,
+            card,
             data: data.cast(),
             gpu,
         })
@@ -235,7 +253,7 @@ pub(crate) fn bind(marks: &mut ListMarks) -> Option<(u64, Option<ID3D12Resource>
         let pooled = POOL.lock().unwrap_or_else(|e| e.into_inner()).pop();
         if let Some(b) = pooled.or_else(Bitmap::new) {
             let gpu = b.gpu;
-            let keep = b.buffer.clone();
+            let keep = b.card.clone();
             marks.bitmap = Some(b);
             marks.state = State::Bound;
             return Some((gpu, Some(keep)));
@@ -247,6 +265,58 @@ pub(crate) fn bind(marks: &mut ListMarks) -> Option<(u64, Option<ID3D12Resource>
         marks.state = State::Lost;
     }
     sink().map(|gpu| (gpu, None))
+}
+
+/// Records at the end of an open host list whose marks are `marks`: its
+/// bitmap's bits copied into the read back, then cleared on the card for
+/// the next run. Nothing if no marking shader was bound.
+pub(crate) fn close(marks: &ListMarks, list: &ID3D12GraphicsCommandList) {
+    let Some(b) = marks.bitmap.as_ref() else {
+        return;
+    };
+    // Every bitmap was made after them ([`Bitmap::new`]).
+    let Some(zero) = zeroes() else {
+        return;
+    };
+    let bytes = u64::from(DIRTY_DWORDS) * 4;
+    // SAFETY: an open list; live buffers of `bytes` bytes, the bitmap in
+    // the common state (shaders mark it through a root view) until the
+    // copy promotes it.
+    unsafe {
+        // What the list's shaders marked, first.
+        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            ..Default::default()
+        }]);
+        list.CopyBufferRegion(&b.buffer, 0, &b.card, 0, bytes);
+        list.ResourceBarrier(&[crate::host::transition(
+            &b.card,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )]);
+        list.CopyBufferRegion(&b.card, 0, zero, 0, bytes);
+    }
+}
+
+/// A zeroed buffer in the card's memory the size of a bitmap, the source
+/// of [`close`]'s clears.
+fn zeroes() -> Option<&'static ID3D12Resource> {
+    struct Zeroes(Option<ID3D12Resource>);
+    // SAFETY: D3D12 resources are free-threaded; never written.
+    unsafe impl Send for Zeroes {}
+    // SAFETY: as above.
+    unsafe impl Sync for Zeroes {}
+    static ZEROES: std::sync::OnceLock<Zeroes> = std::sync::OnceLock::new();
+    ZEROES
+        .get_or_init(|| {
+            let b = host().and_then(|h| h.uav_buffer(u64::from(DIRTY_DWORDS) * 4));
+            if let Some(b) = &b {
+                crate::host::name(b, || "zeroes for dirty bitmaps".to_owned());
+            }
+            Zeroes(b)
+        })
+        .0
+        .as_ref()
 }
 
 /// What a landing knows of its lists' marks ([`Landing::add`]).
@@ -579,5 +649,54 @@ mod tests {
             [],
             "another copy, nothing marked there"
         );
+    }
+
+    /// The bitmap is marked in the card's memory: the list's close copies
+    /// the marks into the read back and clears them for the bitmap's next
+    /// list.
+    #[test]
+    fn a_close_reads_the_card_marks_back_and_clears_them() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON;
+        let Some(host) = host() else { return };
+        let bytes = u64::from(DIRTY_DWORDS) * 4;
+        let mut w = words();
+        for n in [3, 4096, DIRTY_PAGES - 2] {
+            mark(&mut w, n);
+        }
+        let (upload, data) = host.upload_buffer(bytes).expect("upload buffer");
+        // SAFETY: a fresh mapping of `bytes` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(w.as_ptr(), data.cast::<u32>(), w.len()) };
+
+        let run = |marked: bool| {
+            let list = host.new_list().expect("list");
+            let (gpu, _keep) = bind(&mut list.dirty()).expect("bitmap");
+            if marked {
+                let card = list.dirty().bitmap.as_ref().expect("bound").card.clone();
+                // SAFETY: GetGPUVirtualAddress of a live buffer.
+                assert_eq!(gpu, unsafe { card.GetGPUVirtualAddress() });
+                // The shaders' marks, as a copy into the card's bitmap.
+                // SAFETY: an open list; live buffers of `bytes` bytes.
+                unsafe {
+                    list.list.CopyBufferRegion(&card, 0, &upload, 0, bytes);
+                    list.list.ResourceBarrier(&[crate::host::transition(
+                        &card,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_COMMON,
+                    )]);
+                }
+            }
+            list.close();
+            host.execute(&[&list]);
+            let mut landing = Landing::new();
+            landing.add(&mut list.dirty());
+            landing.done();
+            list.dirty().reset();
+            (landing.trusted, landing.pages)
+        };
+        assert_eq!(run(true), (true, vec![3, 4096, DIRTY_PAGES - 2]));
+        // The pooled bitmap again: cleared on the card by the close.
+        assert_eq!(run(false), (true, vec![]));
+        // SAFETY: plain device query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 }

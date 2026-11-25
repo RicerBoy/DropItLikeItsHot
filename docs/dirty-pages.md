@@ -23,7 +23,7 @@ Shaders say which pages they wrote, and the host compares only those.
 |---|---|---|
 | marks | translator, every store and atomic through an unordered buffer view of the view heap | the 64 KiB title pages of the access's first and last byte: one load if the page is marked already, else an atomic OR of its bit and one of its group's summary bit |
 | dirty table | per host view heap, upload buffer of 2^21 x 2 dwords (16 MiB) | per slot: the title page of the view's first byte; that byte's offset in its page (bits 0-15) and the view's bytes per element (16-31). `DIRTY_NONE`: unknown; `DIRTY_DROP`: not an unordered buffer view (stores go nowhere) |
-| bitmap | per host list, pooled, 256 KiB of system memory | dword 0: a store went through an unknown slot; 64 dwords of summary (a bit per 1024 pages); 2^21 page bits (title memory below 128 GiB; the last page is the overflow) |
+| bitmap | per host list, pooled, 256 KiB in the card's memory (the marks' loads and atomics stay off PCIe); the list's close copies it into a 256 KiB read back and clears it from a buffer of zeroes | dword 0: a store went through an unknown slot; 64 dwords of summary (a bit per 1024 pages); 2^21 page bits (title memory below 128 GiB; the last page is the overflow) |
 | declarations | `Step::GpuWrite`'s flag | what a stage's tables and heap picks declare while its shader is a marking one is *marked*; root views, title memory by address and our own work stay *unmarked* |
 | landing | `relay_hand_back` | of each declared range: the marked pages, plus whatever some list of the landing declared unmarked (compared whole); everything when the marks cannot be trusted |
 
@@ -70,3 +70,17 @@ declared written Y MB compared; B bitmaps`. Next to it, the existing `shader
 writes looked for on the CPU per frame` line shows the compare falling.
 `copying back` on the frame line is the thread's time. Watch `on the card`
 for the cost of the marks.
+
+## Measured (iteration 30, RTX 5080, `--bench 120 --warmup 150`)
+
+| run | bitmap | median ms | on the card | copying back | MB compared |
+|---|---|---|---|---|---|
+| ap30-def3 / def4 | off | 224.8 / 200.8 | 141.8 / 121.8 | 14.2 / 12.5 | 110 |
+| ap30-dirty1 | system memory | 287.5 | 213.5 | 7.1 | 19.4 |
+| ap30-dirtycard3 / 4 | card memory | 214.9 / 211.8 | 130.1 / 129.9 | 7.6 / 7.3 | 17.8 |
+
+Every landing trusted the marks (0 compared everything), ~1,800 pages
+marked per frame. In system memory the marks cost ~90 ms on the card;
+in the card's memory ~8 ms, about what the compare saves on the relay
+thread: neutral, so it stays off. It is the base for dropping the
+snapshots (104 MB per frame in preparing).
