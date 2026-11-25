@@ -700,7 +700,12 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
         // SAFETY: a buffer of the size the library asks for.
         return unsafe { library.Serialize(file.bytes_mut()) }.map_err(failed);
     }
-    let mut bytes = vec![0u8; size];
+    // Asked for, not assumed: the library is GBs, and a failed allocation
+    // ended the title mid-run ("memory allocation of 2771611464 bytes
+    // failed", #48 ap29-split3) where a skipped save costs nothing.
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size).map_err(|e| std::io::Error::new(std::io::ErrorKind::OutOfMemory, e))?;
+    bytes.resize(size, 0);
     // SAFETY: a buffer of the size the library asks for.
     unsafe { library.Serialize(&mut bytes) }.map_err(failed)?;
     std::fs::write(tmp, &bytes)
@@ -830,6 +835,19 @@ mod tests {
         // SAFETY: a plain query on a live library.
         assert!(unsafe { library.library.GetSerializedSize() } > 0);
         assert!(matches!(library._blob, Blob::None));
+    }
+
+    /// A save that can neither be mapped nor buffered is an error, not the
+    /// end of the process.
+    #[test]
+    fn a_save_too_big_for_memory_fails_and_the_run_goes_on() {
+        let Some(device) = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok()) else {
+            return; // no host GPU here
+        };
+        let library = open(&device, Blob::Held(b"not a pipeline library".repeat(16))).expect("an empty library");
+        let dir = tempfile::tempdir().unwrap();
+        // No file of that size can be made, nor a buffer.
+        assert!(serialise(&library.library, &dir.path().join("big.tmp"), isize::MAX as usize).is_err());
     }
 
     /// A mapped file reads as the file's bytes, a file written through a
