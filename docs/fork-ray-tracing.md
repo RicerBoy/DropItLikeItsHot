@@ -89,7 +89,8 @@ shaders and emulates the one instruction.
 - With `VICTORY_BVH_BUILDER=1` the builder still stays off in a real run: a few
   of its pipelines are refused by the host (they still ask for 64-lane waves on
   a 32-lane GPU) or do not translate.
-- Five shadow-mask trace programs do not translate yet.
+- Five shadow-mask trace programs (`CS_TraceShadowRays_*`) do not translate yet;
+  every refused program, ranked, is in docs/translator-refusals.md.
 - An access to a title page that has no host copy is lost (a read gives zero, a
   store is dropped).
 - Not publicly documented, and assumed: the instruction's rounding, the order
