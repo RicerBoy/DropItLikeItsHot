@@ -1376,23 +1376,27 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
     }
 }
 
-/// Whether more host copies of textures the title fills may be made for
-/// shaders that pick textures by index (`draw.rs` `heap_textures`): always
-/// up to [`texture_floor_bytes`] bytes of them, beyond that while the card's
-/// memory in use by this process is under nine tenths of the budget the system
-/// gives it (`VICTORY_TEXTURE_BUDGET_MB` sets a limit on those copies' bytes
-/// instead). Past the budget the system moves the card's memory into the PC's,
-/// which ended runs 20 and 24.
-#[cfg(windows)]
-pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
+/// Optional system commit headroom reserve in bytes (default `0`, off;
+/// `VICTORY_COMMIT_RESERVE_MB=<MB>`): when non-zero and available Windows
+/// commit drops below this while title-filled host textures exceed
+/// [`texture_floor_bytes`], [`room`] stops growing the texture cache and
+/// triggers oldest-slot eviction. Off by default because Windows expands
+/// `pagefile.sys` dynamically and oldest-slot eviction can drop live bindless
+/// UI/HUD textures.
+#[cfg(any(windows, test))]
+fn commit_reserve_bytes(override_mb: Option<u64>) -> u64 {
+    override_mb.unwrap_or(0) << 20
+}
+
+#[cfg(any(windows, test))]
+fn has_room(
+    filled: u64,
+    limit: Option<u64>,
+    memory: Option<[u64; 4]>,
+    avail_commit: Option<u64>,
+    commit_reserve: u64,
+) -> bool {
     const WITHOUT_BUDGET: u64 = 4 << 30;
-    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    let limit = *LIMIT.get_or_init(|| {
-        let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
-        mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
-    });
-    let filled = KINDS[1].load(Relaxed);
     if let Some(limit) = limit {
         return filled < limit;
     }
@@ -1400,10 +1404,46 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     if filled < floor {
         return true;
     }
+    if commit_reserve > 0
+        && let Some(avail) = avail_commit
+        && avail < commit_reserve
+    {
+        return false;
+    }
     match memory {
         Some([budget, used, ..]) => used < budget / 10 * 9,
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+/// Whether more host copies of textures the title fills may be made for
+/// shaders that pick textures by index (`draw.rs` `heap_textures`): always
+/// up to [`texture_floor_bytes`] bytes of them, beyond that while the card's
+/// memory in use by this process is under nine tenths of the budget the system
+/// gives it and Windows has at least `VICTORY_COMMIT_RESERVE_MB` (default
+/// 3072 MiB; `0` disables) of commit headroom left (`VICTORY_TEXTURE_BUDGET_MB`
+/// sets a limit on those copies' bytes instead). Past the budget the system
+/// moves the card's memory into the PC's, which ended runs 20 and 24.
+#[cfg(windows)]
+pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let limit = *LIMIT.get_or_init(|| {
+        let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
+        mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
+    });
+    static RESERVE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let reserve = *RESERVE.get_or_init(|| {
+        let mb = std::env::var("VICTORY_COMMIT_RESERVE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        commit_reserve_bytes(mb)
+    });
+    let filled = KINDS[1].load(Relaxed);
+    let avail_commit = (limit.is_none() && reserve > 0)
+        .then(crate::host::available_commit_bytes)
+        .flatten();
+    has_room(filled, limit, memory, avail_commit, reserve)
 }
 
 /// Lets go of the host copies of textures the title fills that nothing
@@ -1437,7 +1477,10 @@ pub(crate) fn let_go_idle() {
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
-    let idle_ms = crate::host::vram_idle_ms(crate::host::host().and_then(|h| h.video_memory()));
+    let idle_ms = crate::host::commit_pressure_idle_ms(
+        crate::host::vram_idle_ms(crate::host::host().and_then(|h| h.video_memory())),
+        crate::host::available_commit_bytes(),
+    );
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -1449,10 +1492,13 @@ pub(crate) fn let_go_idle() {
         let title_filled = fills(&r.desc) && !crate::texture::host_wrote(at);
         if !title_filled {
             // Render targets / depth / UAV textures hold GPU-rendered contents
-            // and are kept while their backing memory is live. Only evict a
-            // placed one once the title has unmapped its backing pages.
-            let unmapped_placed = r.host.placed.load(Relaxed)
-                && !crate::texture::committed(r.data().cast_const(), 1);
+            // and are kept while their backing memory is live. Only evict an
+            // address-backed or placed one once the title has unmapped its
+            // backing pages.
+            let address_backed =
+                r.host.placed.load(Relaxed) || matches!(r.backing, Backing::Address(_));
+            let unmapped_placed =
+                address_backed && !crate::texture::committed(r.data().cast_const(), 1);
             if !unmapped_placed {
                 continue;
             }
@@ -1466,6 +1512,10 @@ pub(crate) fn let_go_idle() {
                     && twin.as_ref().is_none_or(|t| {
                         std::sync::Arc::strong_count(t) == 1
                             && crate::host::references(&t.colour.texture) == 1
+                            && t.plane.as_ref().is_none_or(|p| {
+                                std::sync::Arc::strong_count(p) == 1
+                                    && crate::host::references(&p.texture) == 1
+                            })
                     })
             });
             if idle {
@@ -3654,5 +3704,26 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(release(queue), 0);
         assert_eq!(release(heap), 0);
         assert_eq!(release(results), 0);
+    }
+
+    #[test]
+    fn room_respects_commit_headroom_above_floor() {
+        use super::{commit_reserve_bytes, has_room};
+        const GIB: u64 = 1 << 30;
+        let vram_16g = Some([15 * GIB, 9 * GIB, 0, 0]);
+        assert_eq!(commit_reserve_bytes(None), 0);
+        let reserve = commit_reserve_bytes(Some(3072));
+        assert_eq!(reserve, 3 * GIB);
+        // Below floor (2 GiB): always allowed even when commit headroom is low.
+        assert!(has_room(GIB, None, vram_16g, Some(GIB), reserve));
+        // Above floor with comfortable commit headroom and VRAM < 90%: allowed.
+        assert!(has_room(4 * GIB, None, vram_16g, Some(5 * GIB), reserve));
+        // Above floor with commit headroom below reserve: blocked even when VRAM < 90%.
+        assert!(!has_room(4 * GIB, None, vram_16g, Some(2 * GIB), reserve));
+        // Reserve disabled (0, default): falls back to VRAM budget check.
+        assert!(has_room(4 * GIB, None, vram_16g, Some(GIB), commit_reserve_bytes(None)));
+        // Explicit VICTORY_TEXTURE_BUDGET_MB overrides commit reserve.
+        assert!(has_room(4 * GIB, Some(6 * GIB), vram_16g, Some(GIB), reserve));
+        assert!(!has_room(6 * GIB, Some(6 * GIB), vram_16g, Some(10 * GIB), reserve));
     }
 }
