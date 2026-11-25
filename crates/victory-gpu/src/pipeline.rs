@@ -124,6 +124,9 @@ impl Shader {
     }
 }
 
+#[cfg(windows)]
+pub(crate) use host::depth_bounds_test;
+
 /// A translated shader and the console resources its code reads.
 #[cfg(windows)]
 pub(crate) struct Translated {
