@@ -47,6 +47,8 @@ pub mod queue;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
+pub mod rt;
+#[cfg(windows)]
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
@@ -64,6 +66,8 @@ mod watch;
 #[derive(Debug, Clone, Copy)]
 pub struct GpuInfo {
     pub mesh_shaders: bool,
+    /// The host's DXR tier (0 none, 10 tier 1.0, 11 tier 1.1).
+    pub raytracing_tier: i32,
 }
 
 #[cfg(windows)]
@@ -71,6 +75,7 @@ pub fn gpu_info() -> Option<GpuInfo> {
     let h = host::host()?;
     Some(GpuInfo {
         mesh_shaders: h.mesh_shaders(),
+        raytracing_tier: h.raytracing_tier(),
     })
 }
 

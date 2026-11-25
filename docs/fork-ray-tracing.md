@@ -1,5 +1,9 @@
 # Ray tracing in this fork: what the title does and what has been built
 
+Owner rule (2026-11-24): ray tracing runs on the RT cores (DXR) or it is
+off; the emulation below is the tests' reference only. The hardware path:
+[rt-hardware-path.md](rt-hardware-path.md).
+
 Status, 2026-11-25: **nothing is lit by ray tracing yet.** Most of the
 machinery translates and is unit-tested; it has not yet run end to end in the
 game. Everything here is off by default.

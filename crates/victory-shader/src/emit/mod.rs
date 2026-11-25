@@ -93,6 +93,7 @@ mod lower;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
+mod rayquery;
 mod rect;
 mod sampler;
 mod shader;
@@ -119,6 +120,7 @@ pub use lower::{host_max_wave, set_host_max_wave};
 pub fn translation_limits() -> [u32; 2] {
     [lower::host_max_wave(), shader::view_heap_limit()]
 }
+pub use rayquery::{State as RayQueryState, VectorState as RayQueryVector, committed, nearest_hit, nearest_hit_cs, ray_flags};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
