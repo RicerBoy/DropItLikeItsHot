@@ -161,6 +161,10 @@ impl Shader {
                 // (named by its hash for `VICTORY_WAVE_DEEP_SKIPS_NOT`/`_ONLY` and
                 // `VICTORY_WAVE_WHY`'s lines: `victory_shader::emit::for_program`)
                 let done = victory_shader::emit::for_program(&self.hash, || translate(&self.container));
+                // The ScarlettPort forms (#33) this translation took (none when the
+                // cache had it): `scarlett=` below, to pick programs for
+                // `VICTORY_SCARLETT_FORMS_NOT`/`_ONLY`.
+                let scarlett = victory_shader::emit::scarlett::names(victory_shader::emit::take_scarlett_used());
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
@@ -177,6 +181,14 @@ impl Shader {
                     KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 match &done {
+                    Ok(t) if !scarlett.is_empty() => tracing::info!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        user_data = t.host.user_data.len(),
+                        samplers = t.host.samplers.len(),
+                        %scarlett,
+                        "shader translated"
+                    ),
                     Ok(t) => tracing::info!(
                         stage = self.stage,
                         hash = %self.hash,

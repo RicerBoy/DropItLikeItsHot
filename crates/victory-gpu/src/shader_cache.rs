@@ -169,32 +169,52 @@ fn options() -> Vec<(&'static str, Option<String>)> {
         "VICTORY_REF_VS",
         "VICTORY_REF_PS",
         "VICTORY_DXIL_VALIDATE",
-        // The forms ported from ScarlettPort (#33), and the per-program
-        // deep-skips lists (`victory_shader::emit::deep_skips_allowed`): a
-        // list changes the key of every program, not just the listed ones.
-        "VICTORY_SCARLETT_FORMS",
-        "VICTORY_WAVE_DEEP_SKIPS_NOT",
-        "VICTORY_WAVE_DEEP_SKIPS_ONLY",
+        // (Not here: the forms ported from ScarlettPort, `VICTORY_SCARLETT_FORMS`
+        // and its `_NOT`/`_ONLY` lists (#33), and the deep-skips lists: each
+        // program's own decisions are in its key, [`current_key`].)
     ]
     .into_iter()
     .map(|name| (name, std::env::var(name).ok()))
     .collect()
 }
 
-/// Full cache key of a translation context for these host limits ([`lookup`], [`is_cached`]).
+/// Full cache key of a translation context for these host limits ([`lookup`], [`is_cached`]),
+/// for the program being translated on this thread ([`as_program`]): with its own
+/// decisions (`victory_shader::emit::program_choices`: deep skips, the ScarlettPort
+/// families), so that a per-program list translates again only the programs it changes.
 fn current_key(limits: [u32; 2]) -> [u8; 32] {
-    target_key(build(), limits, &options())
+    let context = target_key(build(), limits, &options());
+    let choices = victory_shader::emit::program_choices();
+    *blake3::Hasher::new()
+        .update(&context)
+        .update(b"program-choices")
+        .update(&choices)
+        .finalize()
+        .as_bytes()
+}
+
+/// Runs `f` as the translation of `container` (as the title passes it, or as the
+/// warm-up finds it): named by the hash the log names it by for the per-program
+/// switches, unless the caller named it already (`victory_shader::emit::for_program`).
+fn as_program<T>(container: &[u8], f: impl FnOnce() -> T) -> T {
+    if victory_shader::emit::current_program().is_some() {
+        return f();
+    }
+    let hash = blake3::hash(container).to_hex()[..16].to_owned();
+    victory_shader::emit::for_program(&hash, f)
 }
 
 /// Whether the translation of `container` (or its refusal) is in the cache already
 /// (nothing is read or translated: the entry's file is looked for).
 pub(crate) fn is_cached(container: &[u8]) -> bool {
     CACHE.get().is_some_and(|cache| {
-        has_entry(
-            cache,
-            &current_key(victory_shader::emit::translation_limits()),
-            canonical_container(container),
-        )
+        as_program(container, || {
+            has_entry(
+                cache,
+                &current_key(victory_shader::emit::translation_limits()),
+                canonical_container(container),
+            )
+        })
     })
 }
 
@@ -498,7 +518,11 @@ type Translation = Result<HostShader, String>;
 /// (and storing) it on a miss. The limits are read again after translating: an
 /// adapter probe that changes them meanwhile keys the entry anew.
 fn lookup(cache: &Cache, container: &[u8]) -> (Translation, CacheStatus) {
-    let container = canonical_container(container);
+    as_program(container, || lookup_program(cache, canonical_container(container)))
+}
+
+/// [`lookup`] of the canonical `container`, inside its program ([`as_program`]).
+fn lookup_program(cache: &Cache, container: &[u8]) -> (Translation, CacheStatus) {
     let limits = victory_shader::emit::translation_limits;
     for _ in 0..2 {
         let expected = limits();

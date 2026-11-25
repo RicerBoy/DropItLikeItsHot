@@ -1166,7 +1166,7 @@ impl State {
                     if srv && slot == victory_shader::emit::SLOT_WORDS {
                         // Ours: the console descriptor dwords by view heap
                         // slot, for descriptors read as numbers
-                        // (`VICTORY_SCARLETT_FORMS=1`).
+                        // (the `words` family of `VICTORY_SCARLETT_FORMS`, #33).
                         match self.heap_words(list) {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
@@ -1177,7 +1177,12 @@ impl State {
                                     l.SetGraphicsRootShaderResourceView(param, gpu);
                                 }
                             },
-                            None => once!("a shader reads descriptor dwords from a view heap that is not set"),
+                            // A root SRV left unset reads a wild address:
+                            // without the table the draw does not run.
+                            None => {
+                                once!("a shader reads descriptor dwords from a view heap that is not set (or has no table): the draw is dropped");
+                                return false;
+                            }
                         }
                         continue;
                     }

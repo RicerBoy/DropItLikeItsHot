@@ -1244,7 +1244,7 @@ impl HostHeap {
                 Some((buffer, gpu, data as usize))
             })
             .flatten();
-        let words = (!sampler && victory_shader::emit::scarlett_forms())
+        let words = (!sampler && victory_shader::emit::scarlett_family_on(victory_shader::emit::scarlett::WORDS))
             .then(|| {
                 let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * u64::from(WORDS) * 4;
                 let (buffer, data) = host.upload_buffer(bytes)?;
@@ -1439,7 +1439,7 @@ impl HostHeap {
     }
 
     /// The GPU address and buffer of the table of console descriptor
-    /// dwords by title slot (view heaps, `VICTORY_SCARLETT_FORMS=1`).
+    /// dwords by title slot (view heaps, the `words` family of `VICTORY_SCARLETT_FORMS`).
     pub(crate) fn words_table(&self) -> Option<(u64, &ID3D12Resource)> {
         self.words.as_ref().map(|s| (s.1, &s.0))
     }

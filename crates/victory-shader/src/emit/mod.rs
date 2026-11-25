@@ -217,50 +217,227 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
     parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
 }
 
-/// `VICTORY_SCARLETT_FORMS=1`: the translation forms ported from ScarlettPort
+/// `VICTORY_SCARLETT_FORMS`: the translation forms ported from ScarlettPort
 /// (ZigZagBoi1/ScarlettPort, `runtime/victory`, #33). Off by default, and then
-/// every program translates exactly as before; on, more programs translate:
-/// - a merged ES-GS stage's geometry half as a host geometry shader
+/// every program translates exactly as before. `1` (or `all`) turns every
+/// family on; a list of family names turns those on (`uniform,lod`); a list
+/// whose first name begins with `-` turns all but those on (`-uniform,-rows`).
+/// The families ([`scarlett`]'s constants, by name):
+/// - `gs`: a merged ES-GS stage's geometry half as a host geometry shader
 ///   (`crate::merged`, `io::Geometry`) and its export half as its vertex
 ///   variant ([`export_half`]);
-/// - view-heap descriptors read as numbers, from the host's descriptor-words
-///   table ([`SLOT_WORDS`], [`words`]; not in a program with a ray-tracing
-///   node test);
-/// - wave64 forms on 32-lane hosts: values proved alike in all lanes of a
-///   wave through loops, LDS reads and the wave number (`lane_uniform`), a
-///   lane bit every running lane shares (`same_bit_where`), a lane mask as
-///   the number the scalar code computes (`mask_as_number`), the f16 wave sum
-///   of the lanes that run (`half_sum_here`), lane masks over an edge no lane
-///   takes;
-/// - whole-wave sections whose tails the branches share ([`ir::with_section_tails`]);
-/// - primitive-ordered pixel shading read as no overlap, the junk half of an
-///   f16 interpolation's first half, a sampler picked by control flow among a
-///   static one and the heap, `calculateLOD` of arrays, one interpolation
-///   mode per signature row.
+/// - `words`: view-heap descriptors read as numbers, from the host's
+///   descriptor-words table ([`SLOT_WORDS`], [`words`]; not in a program with
+///   a ray-tracing node test); the GPU side makes the table only with it;
+/// - `uniform`: values proved alike in all lanes of a wave through loops, LDS
+///   reads and the wave number (`lane_uniform_waves`; this one changes the
+///   translation of wave64 programs that translated without it);
+/// - `samebit`: a lane bit every running lane shares (`same_bit_where`);
+/// - `masknum`: a lane mask as the number the scalar code computes
+///   (`mask_as_number`);
+/// - `halfsum`: the f16 wave sum of the lanes that run (`half_sum_here`);
+/// - `edge`: lane masks over an edge no lane takes;
+/// - `tails`: whole-wave sections whose tails the branches share
+///   ([`ir::with_section_tails`]);
+/// - `pops`: primitive-ordered pixel shading read as no overlap;
+/// - `half`: the junk half of an f16 interpolation's first half;
+/// - `sampler`: a sampler picked by control flow among a static one and the heap;
+/// - `lod`: `calculateLOD` of arrays (changes programs that translated without it);
+/// - `rows`: one interpolation mode per signature row (changes the
+///   signatures of vertex, mesh and pixel programs that translated without it).
 ///
-/// Part of the translation: the shader cache keys on it (`victory-gpu`).
-pub fn scarlett_forms() -> bool {
-    #[cfg(test)]
-    if let Some(on) = TEST_SCARLETT_FORMS.get() {
-        return on;
+/// Per program, by the hash the log names it by ([`for_program`]):
+/// `VICTORY_SCARLETT_FORMS_NOT=<hash>,...` keeps the listed programs out of
+/// every family, `VICTORY_SCARLETT_FORMS_ONLY=<hash>,...` keeps every program
+/// not listed out. What a translation took is in [`take_scarlett_used`].
+///
+/// Part of the translation: the shader cache keys each program on the
+/// families it gets ([`program_choices`]).
+pub mod scarlett {
+    pub const GS: u16 = 1 << 0;
+    pub const WORDS: u16 = 1 << 1;
+    pub const UNIFORM: u16 = 1 << 2;
+    pub const SAMEBIT: u16 = 1 << 3;
+    pub const MASKNUM: u16 = 1 << 4;
+    pub const HALFSUM: u16 = 1 << 5;
+    pub const EDGE: u16 = 1 << 6;
+    pub const TAILS: u16 = 1 << 7;
+    pub const POPS: u16 = 1 << 8;
+    pub const HALF: u16 = 1 << 9;
+    pub const SAMPLER: u16 = 1 << 10;
+    pub const LOD: u16 = 1 << 11;
+    pub const ROWS: u16 = 1 << 12;
+    pub const ALL: u16 = (1 << 13) - 1;
+    /// Each family's name in `VICTORY_SCARLETT_FORMS` and in the logs.
+    pub const NAMES: [(&str, u16); 13] = [
+        ("gs", GS),
+        ("words", WORDS),
+        ("uniform", UNIFORM),
+        ("samebit", SAMEBIT),
+        ("masknum", MASKNUM),
+        ("halfsum", HALFSUM),
+        ("edge", EDGE),
+        ("tails", TAILS),
+        ("pops", POPS),
+        ("half", HALF),
+        ("sampler", SAMPLER),
+        ("lod", LOD),
+        ("rows", ROWS),
+    ];
+
+    /// The names of the families in `mask`, joined by commas (empty for none).
+    pub fn names(mask: u16) -> String {
+        NAMES
+            .iter()
+            .filter(|(_, bit)| mask & bit != 0)
+            .map(|(name, _)| *name)
+            .collect::<Vec<_>>()
+            .join(",")
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_scarlett_forms(std::env::var("VICTORY_SCARLETT_FORMS").ok().as_deref()))
 }
 
-/// `VICTORY_SCARLETT_FORMS`'s value: on for `1`. In unit tests on unless it
-/// is `0`, so the tests cover the forms (run them with `=0` for the default).
-fn parse_scarlett_forms(value: Option<&str>) -> bool {
-    match value.map(str::trim) {
-        Some("1") => true,
-        Some("0") => false,
-        _ => cfg!(test),
+/// The families `VICTORY_SCARLETT_FORMS` turns on for every program (see
+/// [`scarlett`]), before the per-program lists.
+pub fn scarlett_families() -> u16 {
+    #[cfg(test)]
+    if let Some(on) = TEST_SCARLETT_FORMS.get() {
+        return if on { scarlett::ALL } else { 0 };
     }
+    static ON: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = std::env::var("VICTORY_SCARLETT_FORMS").ok();
+        let (mask, unknown) = parse_scarlett_forms(value.as_deref());
+        if !unknown.is_empty() {
+            eprintln!(
+                "VICTORY_SCARLETT_FORMS: no family named {unknown:?} (known: {})",
+                scarlett::names(scarlett::ALL)
+            );
+        }
+        mask
+    })
+}
+
+/// The hash of the program being translated on this thread, as
+/// [`for_program`] named it.
+pub fn current_program() -> Option<String> {
+    per_program::current()
+}
+
+/// Whether any family is on for any program (`VICTORY_SCARLETT_FORMS`).
+pub fn scarlett_forms() -> bool {
+    scarlett_families() != 0
+}
+
+/// Whether family `family` is on for some program: what the GPU side makes
+/// for it (the descriptor-words table for [`scarlett::WORDS`]).
+pub fn scarlett_family_on(family: u16) -> bool {
+    scarlett_families() & family != 0
+}
+
+/// The families on for the program being translated on this thread: the
+/// global ones, unless the per-program lists keep it out.
+pub(crate) fn scarlett_program_families() -> u16 {
+    let global = scarlett_families();
+    if global == 0 || !per_program::scarlett_allowed(per_program::current().as_deref()) {
+        return 0;
+    }
+    global
+}
+
+/// Whether family `family` is on for the program being translated (no
+/// note of its use: [`scarlett_form`] takes it).
+pub(crate) fn scarlett_enabled(family: u16) -> bool {
+    scarlett_program_families() & family != 0
+}
+
+/// Whether family `family` is on for the program being translated; when it
+/// is, the program is noted as taking it ([`take_scarlett_used`]). Callers
+/// ask where the form is about to be taken, after their other conditions.
+pub(crate) fn scarlett_form(family: u16) -> bool {
+    let on = scarlett_enabled(family);
+    if on {
+        scarlett_took(family);
+    }
+    on
+}
+
+/// Notes that the program being translated took `family` (where the form's
+/// use shows only after the check).
+pub(crate) fn scarlett_took(family: u16) {
+    SCARLETT_USED.set(SCARLETT_USED.get() | family);
+}
+
+/// The families the translations on this thread took since the last call
+/// (or since [`for_program`] began), failed attempts included, and clears
+/// them. A translation served from the cache takes none.
+pub fn take_scarlett_used() -> u16 {
+    SCARLETT_USED.replace(0)
+}
+
+thread_local! {
+    /// The families taken on this thread ([`scarlett_form`]).
+    static SCARLETT_USED: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
+}
+
+/// The per-program choices that change what the translation of the program
+/// being translated on this thread makes ([`for_program`]): whether the
+/// deep-skips form is allowed, and the ScarlettPort families it gets. Part
+/// of its shader cache key, so that a per-program list translates again only
+/// the programs whose choices it changes.
+pub fn program_choices() -> [u8; 3] {
+    let deep = deep_skips_allowed(per_program::current().as_deref());
+    let [lo, hi] = scarlett_program_families().to_le_bytes();
+    [u8::from(deep), lo, hi]
+}
+
+/// `VICTORY_SCARLETT_FORMS`'s value: the families it turns on, and the names
+/// it holds that are no family's. In unit tests all are on when it is unset,
+/// so the tests cover the forms (run them with `=0` for the default). Pure,
+/// for testing.
+fn parse_scarlett_forms(value: Option<&str>) -> (u16, Vec<String>) {
+    let all = scarlett::ALL;
+    let value = match value.map(str::trim) {
+        None | Some("") => return (if cfg!(test) { all } else { 0 }, Vec::new()),
+        Some(v) => v.to_ascii_lowercase(),
+    };
+    match value.as_str() {
+        "0" | "off" | "none" => return (0, Vec::new()),
+        "1" | "on" | "all" => return (all, Vec::new()),
+        _ => {}
+    }
+    let names: Vec<&str> = value
+        .split(|c: char| c == ',' || c == ';' || c == '+' || c.is_whitespace())
+        .filter(|n| !n.is_empty())
+        .collect();
+    let mut mask = if names.first().is_some_and(|n| n.starts_with('-')) { all } else { 0 };
+    let mut unknown = Vec::new();
+    for name in names {
+        let (off, bare) = match name.strip_prefix('-') {
+            Some(bare) => (true, bare),
+            None => (false, name),
+        };
+        let bit = match bare {
+            "all" => all,
+            _ => match scarlett::NAMES.iter().find(|(n, _)| *n == bare) {
+                Some(&(_, bit)) => bit,
+                None => {
+                    unknown.push(bare.to_owned());
+                    continue;
+                }
+            },
+        };
+        if off {
+            mask &= !bit;
+        } else {
+            mask |= bit;
+        }
+    }
+    (mask, unknown)
 }
 
 #[cfg(test)]
 thread_local! {
-    /// A test's choice for [`scarlett_forms`], for its thread only.
+    /// A test's choice for [`scarlett_families`] (all or none), for its thread only.
     pub(crate) static TEST_SCARLETT_FORMS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
@@ -473,22 +650,33 @@ fn main_program(c: &Container) -> Result<NativeProgram, ShaderError> {
         .part(FourCC::DXIL)
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
     // (a geometry program, the half of a merged ES-GS stage after the
-    // handover: [`scarlett_forms`])
-    let geometry = scarlett_forms();
-    crate::native_programs(dxil.data)?
-        .into_iter()
-        .find(|p| {
-            matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms)
-                || geometry && p.stage == HwStage::Gs
-        })
-        .ok_or(ShaderError::Unsupported {
-            offset: 0,
-            what: if geometry {
-                "a container without a vertex, pixel, compute, mesh or geometry program"
-            } else {
-                "a container without a vertex, pixel, compute or mesh program"
-            },
-        })
+    // handover: [`scarlett::GS`])
+    // Only where the container has no other: one that holds a vertex, pixel,
+    // compute or mesh program translates that one, as without the forms.
+    let geometry = scarlett_enabled(scarlett::GS);
+    let programs = crate::native_programs(dxil.data)?;
+    let main = programs
+        .iter()
+        .position(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms));
+    let found = match main {
+        Some(i) => Some(i),
+        None if geometry => {
+            let gs = programs.iter().position(|p| p.stage == HwStage::Gs);
+            if gs.is_some() {
+                scarlett_took(scarlett::GS);
+            }
+            gs
+        }
+        None => None,
+    };
+    found.and_then(|i| programs.into_iter().nth(i)).ok_or(ShaderError::Unsupported {
+        offset: 0,
+        what: if geometry {
+            "a container without a vertex, pixel, compute, mesh or geometry program"
+        } else {
+            "a container without a vertex, pixel, compute or mesh program"
+        },
+    })
 }
 
 /// Emits a program whose earlier stages already ran.
@@ -549,13 +737,13 @@ fn emit_once(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
-    if native.stage == HwStage::Es && scarlett_forms() {
+    if native.stage == HwStage::Es && scarlett_form(scarlett::GS) {
         return export_half(c, io);
     }
     let original = emit_program(c, native, p, st, io, res);
     // Whole-wave sections whose ends the branches share, copied into each branch
     // ([`ir::with_section_tails`]): the whole of what follows, on that program.
-    let tails = (scarlett_forms() && matches!(&original, Err(ShaderError::Unsupported { .. })))
+    let tails = (matches!(&original, Err(ShaderError::Unsupported { .. })) && scarlett_form(scarlett::TAILS))
         .then(|| ir::with_section_tails(p))
         .flatten();
     let original = match tails {
@@ -1222,6 +1410,10 @@ mod tests {
     use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
+    use super::{
+        TEST_SCARLETT_FORMS, for_program, parse_scarlett_forms, program_choices, scarlett, scarlett_enabled,
+        scarlett_form, scarlett_took, take_scarlett_used,
+    };
 
     #[test]
     fn the_clean_up_switch_parses_or_runs_every_pass() {
@@ -1232,6 +1424,56 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), all);
+    }
+
+    #[test]
+    fn the_scarlett_forms_switch_names_families() {
+        use super::scarlett::*;
+        let none: Vec<String> = Vec::new();
+        // (unset: all in unit tests, none in a build)
+        assert_eq!(parse_scarlett_forms(None), (ALL, none.clone()));
+        for off in ["0", " off ", "NONE"] {
+            assert_eq!(parse_scarlett_forms(Some(off)), (0, none.clone()), "{off:?}");
+        }
+        for on in ["1", "all", "On"] {
+            assert_eq!(parse_scarlett_forms(Some(on)), (ALL, none.clone()), "{on:?}");
+        }
+        assert_eq!(parse_scarlett_forms(Some("uniform,lod")), (UNIFORM | LOD, none.clone()));
+        assert_eq!(parse_scarlett_forms(Some(" Words ; rows ")), (WORDS | ROWS, none.clone()));
+        assert_eq!(parse_scarlett_forms(Some("-uniform,-rows")), (ALL & !(UNIFORM | ROWS), none.clone()));
+        assert_eq!(parse_scarlett_forms(Some("all,-gs")), (ALL & !GS, none.clone()));
+        assert_eq!(parse_scarlett_forms(Some("edge,nope")), (EDGE, vec!["nope".to_owned()]));
+        // Every family has its own bit and name, and together they are all.
+        let mut seen = 0;
+        for (name, bit) in NAMES {
+            assert_eq!(bit.count_ones(), 1, "{name}");
+            assert_eq!(seen & bit, 0, "{name}");
+            assert_eq!(parse_scarlett_forms(Some(name)).0, bit, "{name}");
+            seen |= bit;
+        }
+        assert_eq!(seen, ALL);
+        assert_eq!(names(UNIFORM | GS), "gs,uniform");
+        assert_eq!(names(0), "");
+    }
+
+    #[test]
+    fn a_translation_notes_the_scarlett_forms_it_takes() {
+        let was = TEST_SCARLETT_FORMS.replace(Some(true));
+        let _ = take_scarlett_used();
+        assert!(scarlett_form(scarlett::LOD));
+        assert!(scarlett_enabled(scarlett::UNIFORM), "asking alone notes nothing");
+        assert_eq!(take_scarlett_used(), scarlett::LOD);
+        assert_eq!(take_scarlett_used(), 0, "taken");
+        scarlett_took(scarlett::ROWS);
+        // A program's translation starts with nothing noted.
+        assert_eq!(for_program("0123456789abcdef", take_scarlett_used), 0);
+        TEST_SCARLETT_FORMS.set(Some(false));
+        assert!(!scarlett_form(scarlett::LOD));
+        assert_eq!(take_scarlett_used(), 0);
+        assert_eq!(program_choices()[1..], [0, 0]);
+        TEST_SCARLETT_FORMS.set(Some(true));
+        assert_eq!(program_choices()[1..], scarlett::ALL.to_le_bytes());
+        TEST_SCARLETT_FORMS.set(was);
     }
 
     #[test]

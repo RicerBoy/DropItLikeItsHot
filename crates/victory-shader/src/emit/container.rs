@@ -195,7 +195,9 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
 /// they differ (an input read per vertex is constant, while the title's
 /// unread row-mate stays linear). A float takes any mode, an integer only
 /// constant; rows with two modes among used elements stay as they are.
-pub(crate) fn settle_row_modes(elements: &mut [SigElement]) {
+/// Whether it changed any.
+pub(crate) fn settle_row_modes(elements: &mut [SigElement]) -> bool {
+    let mut changed = false;
     for i in 0..elements.len() {
         let (row, mode) = (elements[i].row, elements[i].interp);
         if row.is_none() || elements[i].usage == 0 || mode == 0 {
@@ -210,9 +212,11 @@ pub(crate) fn settle_row_modes(elements: &mut [SigElement]) {
                 && (mode == 1 || e.comp == 9)
             {
                 e.interp = mode;
+                changed = true;
             }
         }
     }
+    changed
 }
 
 /// The most a mesh shader's outputs may take, in bytes (D3D12).

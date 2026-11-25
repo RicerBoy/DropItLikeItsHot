@@ -602,9 +602,12 @@ impl Shader {
         for e in self.inputs.iter_mut().chain(&mut self.outputs) {
             *e = e.host();
         }
-        if super::scarlett_forms() {
-            container::settle_row_modes(&mut self.inputs);
-            container::settle_row_modes(&mut self.outputs);
+        if super::scarlett_enabled(super::scarlett::ROWS) {
+            let inputs = container::settle_row_modes(&mut self.inputs);
+            let outputs = container::settle_row_modes(&mut self.outputs);
+            if inputs || outputs {
+                super::scarlett_took(super::scarlett::ROWS);
+            }
         }
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);

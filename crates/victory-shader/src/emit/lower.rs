@@ -1834,8 +1834,13 @@ impl<'a> Lower<'a> {
                         StageIo::Cs(cs) => Some(cs.threads),
                         _ => None,
                     };
-                    if super::scarlett_forms() {
-                        lane_uniform_waves(p, x.st, all, threads)
+                    if super::scarlett_enabled(super::scarlett::UNIFORM) {
+                        let waves = lane_uniform_waves(p, x.st, all, threads);
+                        // (noted only where it proves more than the plain form)
+                        if waves != lane_uniform(p, x.st, all, threads) {
+                            super::scarlett_took(super::scarlett::UNIFORM);
+                        }
+                        waves
                     } else {
                         lane_uniform(p, x.st, all, threads)
                     }
@@ -2645,7 +2650,7 @@ impl<'a> Lower<'a> {
                     // sets up, whose bit 31 says an earlier wave overlaps this one's pixels.
                     // shortcut: 0, no overlap, so the program skips its wait for the earlier
                     // waves; overlapping pixels of one draw are not ordered on the host.
-                    None if super::scarlett_forms() && self.pops() => Val::I32(self.s.m.i32(0)),
+                    None if self.pops() && super::scarlett_form(super::scarlett::POPS) => Val::I32(self.s.m.i32(0)),
                     None => Val::Missing("a hardware SGPR input"),
                 },
                 Reg::Scc => Val::Missing("SCC on entry"),
@@ -2857,7 +2862,7 @@ impl<'a> Lower<'a> {
                 return match self.mask_dword(v) {
                     // Not the ballot of lanes that are here: the number the scalar code
                     // computes, from the numbers of what it reads.
-                    Err(MASK_ELSEWHERE) if super::scarlett_forms() => self
+                    Err(MASK_ELSEWHERE) if super::scarlett_form(super::scarlett::MASKNUM) => self
                         .mask_as_number(v, &mut Vec::new())
                         .map(Val::I32)
                         .map_err(|_| MASK_ELSEWHERE),
@@ -3603,7 +3608,7 @@ impl<'a> Lower<'a> {
             }
             // The newest wave of the POPS queue that has left: 0, every earlier one is
             // ([`Lower::pops`]).
-            Operand::Const(POPS_EXITING) if super::scarlett_forms() => Ok(self.s.m.i32(0)),
+            Operand::Const(POPS_EXITING) if super::scarlett_form(super::scarlett::POPS) => Ok(self.s.m.i32(0)),
             Operand::Const(c) => crate::resource::inline(c)
                 .map(|x| self.s.m.i32(x))
                 .ok_or("a special operand (vccz, execz, scc, lds_direct)"),
@@ -4232,8 +4237,9 @@ impl<'a> Lower<'a> {
             // Every lane that runs there has the same bit (a compare of values all lanes
             // share, ANDed with EXEC): the lanes of this host wave answer for the console's.
             if let Some(b) = made
-                && super::scarlett_forms()
+                && super::scarlett_enabled(super::scarlett::SAMEBIT)
                 && self.same_bit_where(m, b)
+                && super::scarlett_form(super::scarlett::SAMEBIT)
             {
                 return Ok(some);
             }
@@ -6315,7 +6321,7 @@ impl<'a> Lower<'a> {
             // address, to walk the memory behind it, and ray tracing runs on
             // the host's RT cores or not at all (#27, #28); it keeps its
             // refusal.
-            if super::scarlett_forms() && self.in_view_heap(site) && self.x.res.bvh.is_empty() {
+            if self.in_view_heap(site) && self.x.res.bvh.is_empty() && super::scarlett_form(super::scarlett::WORDS) {
                 for k in 0..count {
                     let reg = Reg::S(code + k as u8);
                     if inst.write(reg).is_some_and(|v| self.is_read(v)) {
@@ -6513,12 +6519,12 @@ impl<'a> Lower<'a> {
                 Some(&(_, x)) => self.write(inst, Reg::S(code + k as u8), x, None),
                 // The fields the host view has no value for (addresses,
                 // formats), as the descriptor-words table holds them.
-                None if super::scarlett_forms()
-                    && self.in_view_heap(site)
+                None if self.in_view_heap(site)
                     && self.x.res.bvh.is_empty()
                     && inst
                         .write(Reg::S(code + k as u8))
-                        .is_some_and(|v| self.is_read(v)) =>
+                        .is_some_and(|v| self.is_read(v))
+                    && super::scarlett_form(super::scarlett::WORDS) =>
                 {
                     let x = self.table_word(site, k)?;
                     self.write(inst, Reg::S(code + k as u8), x, None);
@@ -7044,8 +7050,8 @@ impl<'a> Lower<'a> {
             }
             Source::Phi { block, args }
                 if sampler
-                    && super::scarlett_forms()
-                    && args.iter().any(|a| matches!(a, Source::Constant(_))) =>
+                    && args.iter().any(|a| matches!(a, Source::Constant(_)))
+                    && super::scarlett_form(super::scarlett::SAMPLER) =>
             {
                 let (index, constants) = self.sampler_phi(*block, args)?;
                 let mut others = Vec::new();
@@ -9509,7 +9515,7 @@ impl<'a> Lower<'a> {
                 // slice is not part of the coordinates here: the host's
                 // `calculateLOD` wants it undef (a 2D array's third
                 // coordinate, a 1D array's second and third).
-                let forms = super::scarlett_forms();
+                let forms = matches!(kind, 6 | 7) && super::scarlett_form(super::scarlett::LOD);
                 let (x0, x1, x2) = match kind {
                     6 if forms => (cs[0], fu, fu),
                     7 if forms => (cs[0], cs[1], fu),
@@ -11184,11 +11190,11 @@ impl<'a> Lower<'a> {
                     // around code every arriving lane runs, a scalar register loaded inside and
                     // read after the join as a number): no thread brings it, so it is no number.
                     (Some(Val::Missing(_)) | None, false)
-                        if super::scarlett_forms()
-                            && self.read_phis.contains(&phi.value)
+                        if self.read_phis.contains(&phi.value)
                             && self.mask_data == MaskData::Console
                             && (st.masks.contains_key(&arg) || st.highs.contains_key(&arg))
-                            && no_lane_takes(st, q, b) =>
+                            && no_lane_takes(st, q, b)
+                            && super::scarlett_form(super::scarlett::EDGE) =>
                     {
                         self.s.m.i32(0)
                     }
