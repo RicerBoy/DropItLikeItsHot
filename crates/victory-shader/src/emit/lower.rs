@@ -32,6 +32,19 @@ use scarlett::{lane_uniform_waves, no_lane_takes};
 
 type Why = &'static str;
 
+/// Where in a buffer view a store or atomic operation writes, for its page
+/// marks ([`Lower::mark_store`]).
+#[derive(Debug, Clone, Copy)]
+enum Marked {
+    /// From this byte of the view, so many bytes.
+    Bytes(V, u32),
+    /// This element of a typed view (the element's size is the view's).
+    Element(V),
+    /// Element `index` of a structured view with the program's stride
+    /// `stride`, plus `off`, so many bytes.
+    Structured(V, V, u32, u32),
+}
+
 /// How an interpolation evaluates an input channel.
 #[derive(Debug, Clone, Copy)]
 enum Eval {
@@ -191,6 +204,9 @@ fn half_shift(width: u32) -> u32 {
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
+    /// Stores through the view heap's buffer views mark their pages
+    /// ([`super::dirty_marks`], [`Lower::mark_store`]).
+    dirty: bool,
     bad: &'a HashMap<Value, Why>,
     lane_fail: HashMap<Value, Why>,
     vals: HashMap<Value, Val>,
@@ -1768,6 +1784,7 @@ impl<'a> Lower<'a> {
             s,
             x,
             bad,
+            dirty: super::dirty_marks(),
             lane_fail: HashMap::new(),
             vals: HashMap::new(),
             floats: HashMap::new(),
@@ -4485,6 +4502,148 @@ impl<'a> Lower<'a> {
             _ => return Err("a result without a register"),
         }
         Ok(())
+    }
+
+    /// Marks the 64 KiB title pages that a store or atomic operation
+    /// through the buffer view `h` writes, in the lanes running the code
+    /// here (module notes, [`super::SLOT_DIRTY`]): `at` says where in the
+    /// view. Nothing without [`super::dirty_marks`] or for a handle that is
+    /// not one of the view heap's unordered buffer views (root views, title
+    /// memory by address: the host declares those as it always has).
+    fn mark_store(&mut self, h: V, at: Marked) {
+        use super::shader::{DIRTY_DROP, DIRTY_NONE, DIRTY_PAGE_SHIFT, DIRTY_PAGES, SLOT_DIRTY, SLOT_STRIDES_COUNT};
+        if !self.dirty {
+            return;
+        }
+        let Some(&index) = self.s.view_index.get(&h) else {
+            return;
+        };
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        // The slot's entry, inside the table whatever the index.
+        let last = k(self, SLOT_STRIDES_COUNT - 1);
+        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+        let k3 = k(self, 3);
+        let byte = self.s.m.bin(c, Bin::Shl, slot, k3);
+        let table = self.s.root_srv_handle(SLOT_DIRTY);
+        let (iu, mask, align) = (self.s.m.undef(i32t), self.s.m.i8(3), k(self, 4));
+        let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[table, byte, iu, mask, align]);
+        let page = self.s.m.extract(c, r, 0);
+        let page = self.as_int(page);
+        let packed = self.s.m.extract(c, r, 1);
+        let packed = self.as_int(packed);
+        let low = k(self, 0xFFFF);
+        let phase = self.s.m.bin(c, Bin::And, packed, low);
+        // The view's bytes per element (at least one).
+        let k16 = k(self, 16);
+        let stride = self.s.m.bin(c, Bin::LShr, packed, k16);
+        let one = k(self, 1);
+        let stride = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[stride, one]);
+        // Where it writes (offsets in the view, and the bytes after the
+        // first), with whether to mark it: the second only where it differs.
+        let mut places: Vec<(V, V, Option<V>)> = Vec::new();
+        match at {
+            Marked::Bytes(offset, bytes) => places.push((offset, k(self, bytes.max(1) - 1), None)),
+            Marked::Element(element) => {
+                // A typed view: the element's bytes are the view's.
+                let offset = self.s.m.bin(c, Bin::Mul, element, stride);
+                places.push((offset, self.s.m.bin(c, Bin::Sub, stride, one), None));
+            }
+            Marked::Structured(index, off, used, bytes) => {
+                // By the program's stride and by the view's: the host's
+                // structured view counts in its own, which should be the same.
+                let span = k(self, bytes.max(1) - 1);
+                let used = k(self, used);
+                let row = self.s.m.bin(c, Bin::Mul, index, used);
+                let offset = self.s.m.bin(c, Bin::Add, row, off);
+                let row = self.s.m.bin(c, Bin::Mul, index, stride);
+                let other = self.s.m.bin(c, Bin::Add, row, off);
+                let differs = self.s.m.cmp(c, pred::NE, other, offset);
+                places.push((offset, span, None));
+                places.push((other, span, Some(differs)));
+            }
+        }
+        let (shift, cap) = (k(self, DIRTY_PAGE_SHIFT), k(self, DIRTY_PAGES - 1));
+        let mut marks = Vec::new();
+        for (offset, span, when) in places {
+            let first = self.s.m.bin(c, Bin::Add, phase, offset);
+            let end = self.s.m.bin(c, Bin::Add, first, span);
+            let mut pages = Vec::new();
+            for x in [first, end] {
+                let n = self.s.m.bin(c, Bin::LShr, x, shift);
+                let n = self.s.m.bin(c, Bin::Add, page, n);
+                // UMin: pages past the bitmap land in its last.
+                pages.push(self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[n, cap]));
+            }
+            let other = self.s.m.cmp(c, pred::NE, pages[1], pages[0]);
+            marks.push((pages[0], pages[1], other, when));
+        }
+        let (none, drop) = (k(self, DIRTY_NONE), k(self, DIRTY_DROP));
+        let unknown = self.s.m.cmp(c, pred::EQ, page, none);
+        let known = self.s.m.cmp(c, pred::IULT, page, drop);
+        let bitmap = self.s.root_uav_handle(SLOT_DIRTY);
+        // A slot the host knows nothing about: it compares everything.
+        let at = self.begin_guarded(Some(unknown));
+        let zero = k(self, 0);
+        self.atomic_or(bitmap, zero, one);
+        self.end_guarded(at, &[]);
+        let at = self.begin_guarded(Some(known));
+        for (first, last, other, when) in marks {
+            let place = self.begin_guarded(when);
+            self.mark_page(bitmap, first);
+            let second = self.begin_guarded(Some(other));
+            self.mark_page(bitmap, last);
+            self.end_guarded(second, &[]);
+            self.end_guarded(place, &[]);
+        }
+        self.end_guarded(at, &[]);
+    }
+
+    /// Sets page `n`'s bit in the dirty bitmap `bitmap`, and its group's in
+    /// the summary, unless the page's bit is set already ([`Lower::mark_store`]).
+    fn mark_page(&mut self, bitmap: V, n: V) {
+        use super::shader::{DIRTY_BITS_AT, DIRTY_GROUP_PAGES, DIRTY_SUMMARY_AT};
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (k2, k5, k31, one, zero) = (k(self, 2), k(self, 5), k(self, 31), k(self, 1), k(self, 0));
+        let word = self.s.m.bin(c, Bin::LShr, n, k5);
+        let bits_at = k(self, DIRTY_BITS_AT);
+        let word = self.s.m.bin(c, Bin::Add, word, bits_at);
+        let word = self.s.m.bin(c, Bin::Shl, word, k2);
+        let low = self.s.m.bin(c, Bin::And, n, k31);
+        let bit = self.s.m.bin(c, Bin::Shl, one, low);
+        // Most stores find their page marked: a load, not an atomic.
+        let (iu, mask, align) = (self.s.m.undef(i32t), self.s.m.i8(1), k(self, 4));
+        let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[bitmap, word, iu, mask, align]);
+        let old = self.s.m.extract(c, r, 0);
+        let old = self.as_int(old);
+        let set = self.s.m.bin(c, Bin::And, old, bit);
+        let clear = self.s.m.cmp(c, pred::EQ, set, zero);
+        let at = self.begin_guarded(Some(clear));
+        self.atomic_or(bitmap, word, bit);
+        let c = self.cur;
+        let group = k(self, DIRTY_GROUP_PAGES.trailing_zeros());
+        let group = self.s.m.bin(c, Bin::LShr, n, group);
+        let gword = self.s.m.bin(c, Bin::LShr, group, k5);
+        let summary_at = k(self, DIRTY_SUMMARY_AT);
+        let gword = self.s.m.bin(c, Bin::Add, gword, summary_at);
+        let gword = self.s.m.bin(c, Bin::Shl, gword, k2);
+        let glow = self.s.m.bin(c, Bin::And, group, k31);
+        let gbit = self.s.m.bin(c, Bin::Shl, one, glow);
+        self.atomic_or(bitmap, gword, gbit);
+        self.end_guarded(at, &[]);
+    }
+
+    /// An atomic OR of `value` into the dword at byte `at` of the raw
+    /// buffer `h`, its result unused.
+    fn atomic_or(&mut self, h: V, at: V, value: V) {
+        let i32t = self.s.t.i32;
+        let iu = self.s.m.undef(i32t);
+        // Operation 2 is OR.
+        let or = self.s.m.i32(2);
+        self.s.op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, or, at, iu, iu, value]);
     }
 
     /// Starts code only the lanes where `guard` holds run (a store under a
@@ -10229,17 +10388,20 @@ impl<'a> Lower<'a> {
                 }
                 self.end_guarded(second, &[]);
             }
+            // The dword it is in, and for 16 bits the next one too.
+            self.mark_store(h, Marked::Bytes(aligned, if bits == 16 { 8 } else { 4 }));
             self.end_guarded(at, &[]);
             return Ok(());
         }
         if let Some(op) = atomic {
             let d = data.as_ref().ok_or("buffer atomic data")?;
             let vals = self.vgprs(inst, d, if op == u32::MAX { 2 } else { 1 })?;
-            let (h, coords) = match index {
+            // (Where in the view it writes, for its page marks.)
+            let (h, coords, marked) = match index {
                 // A raw buffer (stride 1) read by index: the index is the byte.
                 Some(index) if used.is_some_and(|u| u.stride == 1) => {
                     let byte = self.s.m.bin(c, Bin::Add, index, off);
-                    (self.handle(site, src, false, (11 | u, 0))?, [byte, iu, iu])
+                    (self.handle(site, src, false, (11 | u, 0))?, [byte, iu, iu], Marked::Bytes(byte, 4))
                 }
                 Some(index) => {
                     let stride = used.map_or(0, |u| u.stride);
@@ -10247,9 +10409,9 @@ impl<'a> Lower<'a> {
                         return Err("a structured buffer of unknown stride");
                     }
                     let h = self.handle(site, src, false, (12 | u, stride))?;
-                    (h, [index, off, iu])
+                    (h, [index, off, iu], Marked::Structured(index, off, stride, 4))
                 }
-                None => (self.handle(site, src, false, (11 | u, 0))?, [off, iu, iu]),
+                None => (self.handle(site, src, false, (11 | u, 0))?, [off, iu, iu], Marked::Bytes(off, 4)),
             };
             let Operand::Vector { reg, .. } = *d else {
                 return Err("buffer atomic data");
@@ -10281,6 +10443,7 @@ impl<'a> Lower<'a> {
                 self.s
                     .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args)
             };
+            self.mark_store(h, marked);
             let r = self.end_guarded(at, &[(r, old)])[0];
             if returns {
                 self.write(inst, Reg::V(reg), r, None);
@@ -10310,6 +10473,8 @@ impl<'a> Lower<'a> {
                 vals = wide;
             }
             let mut args = Vec::new();
+            // Where in the view it writes, for its page marks.
+            let marked;
             let (op, name) = if typed {
                 // shortcut: typed stores are taken to write all four channels
                 // of a float format.
@@ -10317,18 +10482,22 @@ impl<'a> Lower<'a> {
                     return Err("a typed buffer store of some channels or at an offset");
                 }
                 args.push(self.handle(site, src, false, (10 | u, 0x409))?);
-                args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
+                let element = index.unwrap_or(self.s.m.i32(0));
+                args.extend([element, iu]);
                 for x in vals {
                     args.push(self.as_float(x));
                 }
+                marked = Marked::Element(element);
                 (69, "bufferStore.f32")
             } else {
+                let bytes = 4 * count;
                 match index {
                     // A raw buffer (stride 1) written by index: the index is the byte.
                     Some(index) if used.is_some_and(|u| u.stride == 1) => {
                         let byte = self.s.m.bin(c, Bin::Add, index, off);
                         args.push(self.handle(site, src, false, (11 | u, 0))?);
                         args.extend([byte, iu]);
+                        marked = Marked::Bytes(byte, bytes);
                     }
                     Some(index) => {
                         let stride = used.map_or(0, |u| u.stride);
@@ -10337,10 +10506,12 @@ impl<'a> Lower<'a> {
                         }
                         args.push(self.handle(site, src, false, (12 | u, stride))?);
                         args.extend([index, off]);
+                        marked = Marked::Structured(index, off, stride, bytes);
                     }
                     None => {
                         args.push(self.handle(site, src, false, (11 | u, 0))?);
                         args.extend([off, iu]);
+                        marked = Marked::Bytes(off, bytes);
                     }
                 }
                 args.extend(&vals);
@@ -10354,6 +10525,7 @@ impl<'a> Lower<'a> {
             let at = self.begin_guarded(guard);
             let void = self.s.t.void;
             self.s.op(self.cur, name, Attr::NoUnwind, void, op, &args);
+            self.mark_store(args[0], marked);
             self.end_guarded(at, &[]);
             return Ok(());
         }

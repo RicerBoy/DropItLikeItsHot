@@ -144,6 +144,11 @@ pub(crate) struct HostHeap {
     /// `SLOT_STRIDES_COUNT` slots of eight dwords (64 MiB), its GPU address
     /// and its mapping. None without the switch: no translation reads it.
     words: Option<(ID3D12Resource, u64, usize)>,
+    /// View heaps, with `VICTORY_DIRTY_BITMAP=1`: the dirty table
+    /// (`victory_shader::emit::SLOT_DIRTY`, `crate::dirty`), two dwords per
+    /// slot below `SLOT_STRIDES_COUNT` (the last stays unknown): an upload
+    /// buffer of 16 MiB, its GPU address and its mapping.
+    dirty: Option<(ID3D12Resource, u64, usize)>,
     pub(crate) buffers: BufferViews<std::sync::Arc<crate::shadow::Shadow>>,
     /// Title slots holding a view of a texture the title may fill itself (a
     /// placed texture, a texture object), with the frame from which they
@@ -1257,6 +1262,20 @@ impl HostHeap {
                 Some((buffer, gpu, data as usize))
             })
             .flatten();
+        let dirty = (!sampler && crate::dirty::on())
+            .then(|| {
+                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 8;
+                let (buffer, data) = host.upload_buffer(bytes)?;
+                // SAFETY: the buffer's whole mapping; a live buffer. Every
+                // slot unknown until a view is made there.
+                let gpu = unsafe {
+                    std::ptr::write_bytes(data, 0xFF, bytes as usize);
+                    buffer.GetGPUVirtualAddress()
+                };
+                crate::host::name(&buffer, || "dirty table by view heap slot".to_owned());
+                Some((buffer, gpu, data as usize))
+            })
+            .flatten();
         let h = HostHeap {
             heap,
             cpu,
@@ -1272,6 +1291,7 @@ impl HostHeap {
             strides,
             views,
             words,
+            dirty,
             buffers: BufferViews::new(),
             textures: Mutex::default(),
             tabled: (0..if sampler { 0 } else { count })
@@ -1442,6 +1462,30 @@ impl HostHeap {
     /// dwords by title slot (view heaps, the `words` family of `VICTORY_SCARLETT_FORMS`).
     pub(crate) fn words_table(&self) -> Option<(u64, &ID3D12Resource)> {
         self.words.as_ref().map(|s| (s.1, &s.0))
+    }
+
+    /// The dirty table's GPU address and buffer (`crate::dirty`), for
+    /// shaders that mark the pages they store to.
+    pub(crate) fn dirty_table(&self) -> Option<(u64, &ID3D12Resource)> {
+        self.dirty.as_ref().map(|s| (s.1, &s.0))
+    }
+
+    /// Slot `index`'s dirty table entry is `entry` ([`crate::dirty::entry`],
+    /// [`crate::dirty::DROP`]); the last slot of the table stays unknown.
+    fn set_dirty(&self, index: u32, entry: [u32; 2]) {
+        if let Some((_, _, data)) = &self.dirty
+            && index < victory_shader::emit::SLOT_STRIDES_COUNT - 1
+        {
+            // SAFETY: two dwords inside the mapping; shaders read it while
+            // we write: the page last, so that a half-written entry is
+            // never another view's page with this one's offset (the page
+            // was made unknown first, `HostHeap::cpu`).
+            unsafe {
+                let at = (*data as *mut u32).add(2 * index as usize);
+                at.add(1).write_volatile(entry[1]);
+                at.write_volatile(entry[0]);
+            }
+        }
     }
 
     /// Up to `max` title slots whose texture view is due at `frame`, each
@@ -1815,6 +1859,7 @@ impl HostHeap {
             Some(view) => null_for(&view, self.cpu(index)),
             None => null_view(self.cpu(index)),
         }
+        self.set_dirty(index, crate::dirty::DROP);
         self.keep(index, None);
     }
 
@@ -2062,6 +2107,7 @@ impl HostHeap {
         if kept.is_none() {
             null_for(view, self.cpu(index));
         }
+        self.set_dirty(index, dirty_entry(view, kept.is_some()));
         self.keep(index, kept.flatten());
     }
 
@@ -2071,6 +2117,7 @@ impl HostHeap {
             self.null_sampler(index);
         } else {
             null_view(self.cpu(index));
+            self.set_dirty(index, crate::dirty::DROP);
         }
         self.keep(index, None);
     }
@@ -2112,6 +2159,7 @@ impl HostHeap {
             host.device
                 .CreateShaderResourceView(buffer, Some(&desc), self.cpu(index))
         };
+        self.set_dirty(index, crate::dirty::DROP);
         self.keep(index, Some(buffer.clone()));
     }
 
@@ -2119,6 +2167,7 @@ impl HostHeap {
     /// zeros.
     pub(crate) fn null_raw_at(&self, index: u32) {
         null_buffer_view(self.cpu(index));
+        self.set_dirty(index, crate::dirty::DROP);
         self.keep(index, None);
     }
 
@@ -2179,6 +2228,7 @@ impl HostHeap {
                 self.cpu(index),
             )
         };
+        self.set_dirty(index, crate::dirty::DROP);
     }
 
     /// The shader-visible handle of slot `index`.
@@ -2206,7 +2256,17 @@ impl HostHeap {
         };
     }
 
+    /// The CPU handle of slot `index`, which the caller is about to write:
+    /// its dirty table entry is unknown until the caller says what it made
+    /// ([`HostHeap::set_dirty`]), so a store through the slot never marks
+    /// the page of the view it held before.
     fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        if let Some((_, _, data)) = &self.dirty
+            && index < victory_shader::emit::SLOT_STRIDES_COUNT
+        {
+            // SAFETY: a dword inside the mapping.
+            unsafe { (*data as *mut u32).add(2 * index as usize).write_volatile(victory_shader::emit::DIRTY_NONE) };
+        }
         D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: self.cpu + index as usize * self.step as usize,
         }
@@ -2291,6 +2351,9 @@ impl HostHeap {
             };
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.cpu(index));
+            }
+            if !self.sampler {
+                self.set_dirty(index, dirty_entry(&view, kept.is_some()));
             }
             self.keep(index, kept.flatten());
         }
@@ -2392,6 +2455,23 @@ fn element_size(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
 
 /// The title memory a buffer shader or unordered access view reads: its
 /// address and length.
+/// The dirty table entry (`crate::dirty::entry`) of a slot holding `view`,
+/// `made` if the host made it (else the slot is null): an unordered buffer
+/// view's first byte, as [`buffer_range`] says (where the shader's offsets
+/// into the view count from), with its bytes per element; for anything
+/// else stores go nowhere.
+fn dirty_entry(view: &View, made: bool) -> [u32; 2] {
+    let unordered_buffer = match view {
+        View::Unordered(r, _, Some(_)) => crate::resource::host_resource(*r as crate::object::This).is_none(),
+        View::Placed(true, resource, _) => resource[0] == 1,
+        _ => false,
+    };
+    match (made && unordered_buffer).then(|| buffer_range(view)).flatten() {
+        Some((address, len)) => crate::dirty::entry(address, len, view_stride(view).unwrap_or(4)),
+        None => crate::dirty::DROP,
+    }
+}
+
 pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
     let (base, words): (u64, &[u32; 10]) = match view {
         View::Shader(r, Some(desc)) => (

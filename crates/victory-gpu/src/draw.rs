@@ -66,6 +66,11 @@ thread_local! {
     /// While a stage's tables are walked (`State::tables`): whether that
     /// stage's shader can store to buffers (`Translated::stores`).
     static STORES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// While a stage's tables and picked views are declared: whether its
+    /// shader marks the pages it stores to through the view heap's buffer
+    /// views (`crate::dirty`, `VICTORY_DIRTY_BITMAP=1`), so what it writes
+    /// through them is declared marked.
+    static MARKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// While `State::early_textures` runs the texture pass: the
     /// milliseconds and the bytes that run may take, in place of the
     /// pass's own per frame.
@@ -1089,7 +1094,11 @@ impl State {
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
+            // Every title shader translated in this process marks its
+            // stores through the heap's views when the switch is on.
+            MARKED.set(crate::dirty::on());
             let made = self.tables(list, &t.used, &t.host.root_indexed_views, compute);
+            MARKED.set(false);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -1159,6 +1168,26 @@ impl State {
                                 } else {
                                     l.SetGraphicsRootShaderResourceView(param, m.directory);
                                 }
+                            }
+                        }
+                        continue;
+                    }
+                    if srv && slot == victory_shader::emit::SLOT_DIRTY {
+                        // Ours: the bound view heap's dirty table
+                        // (`crate::dirty`), or one of unknown slots.
+                        match self.heap_dirty_table(list) {
+                            // SAFETY: an open list; the table lives as long
+                            // as the heap (or the process) the list holds.
+                            Some(gpu) => unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                                }
+                            },
+                            None => {
+                                once!("a shader marks the pages it stores to and no dirty table could be made: the draw is dropped");
+                                return false;
                             }
                         }
                         continue;
@@ -1266,6 +1295,30 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                if slot == victory_shader::emit::SLOT_DIRTY {
+                    // Ours: the list's dirty bitmap (`crate::dirty`).
+                    let bound = {
+                        let mut marks = list.dirty();
+                        crate::dirty::bind(&mut marks)
+                    };
+                    let Some((gpu, keep)) = bound else {
+                        once!("a shader marks the pages it stores to and no dirty bitmap could be made: the draw is dropped");
+                        return false;
+                    };
+                    if let Some(buffer) = keep {
+                        list.keep(&buffer);
+                    }
+                    // SAFETY: an open list; the bitmap lives until the list
+                    // is reset (or, a sink, as long as the process).
+                    unsafe {
+                        if compute {
+                            l.SetComputeRootUnorderedAccessView(param, gpu);
+                        } else {
+                            l.SetGraphicsRootUnorderedAccessView(param, gpu);
+                        }
+                    }
+                    continue;
+                }
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
                     if let Some(m) = &memory {
@@ -1300,7 +1353,9 @@ impl State {
                     // After the stage's root views: the pass that brings the
                     // heap's buffer views up to date has run for this list.
                     if writes {
+                        MARKED.set(crate::dirty::on());
                         self.heap_buffer_writes(list);
+                        MARKED.set(false);
                     }
                     continue;
                 }
@@ -1522,6 +1577,28 @@ impl State {
         true
     }
 
+    /// For a shader that marks the pages it stores to (`crate::dirty`): the
+    /// GPU address of the bound view heap's dirty table, or with no view
+    /// heap (or no table) one whose every slot is unknown, so its stores
+    /// make the landing compare everything.
+    fn heap_dirty_table(&self, list: &HostList) -> Option<u64> {
+        let table = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())
+            .and_then(|heap| heap.host())
+            .and_then(|host| host.dirty_table().map(|(gpu, buffer)| (gpu, buffer.clone())));
+        let (gpu, buffer) = table.or_else(crate::dirty::unknown_table)?;
+        // One key per list, as for the table of strides.
+        const ONCE: usize = usize::MAX - 0x70;
+        if list.first_use(ONCE) {
+            list.keep(&buffer);
+        }
+        Some(gpu)
+    }
+
     /// The GPU address of the bound view heap's table of console
     /// descriptor dwords (`victory_shader::emit::SLOT_WORDS`), which `list`
     /// then holds. (ScarlettPort's descriptor-words table.)
@@ -1594,7 +1671,7 @@ impl State {
             return;
         }
         for (shadow, from, to) in marked {
-            shadow.gpu_writes(list, from, to - from);
+            shadow.gpu_writes_by(list, from, to - from, MARKED.get());
         }
     }
 
@@ -3741,7 +3818,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // A shader that cannot store to buffers leaves the range as
             // the title has it: nothing to find afterwards.
             if STORES.get() || !write_skip() {
-                shadow.gpu_writes(list, address, len);
+                shadow.gpu_writes_by(list, address, len, MARKED.get());
             } else {
                 #[cfg(feature = "diagnostics")]
                 {
