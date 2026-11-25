@@ -3519,6 +3519,25 @@ impl Landings {
 }
 
 #[cfg(test)]
+mod caption_tests {
+    /// The added figures come after the ones the harness's stall watchdog
+    /// reads (`VIctory N fps M ms/frame`), and the process's figures are
+    /// real numbers.
+    #[test]
+    fn caption_figures_follow_the_frame_rate_and_are_real() {
+        assert_eq!(
+            super::caption_figures(150.0, 200.0, 4_000_000, 2.0, 8, 3 << 30),
+            " | card wait 75% cpu 25% ram 3072 MB"
+        );
+        assert_eq!(super::caption_figures(0.0, 0.0, 0, 0.0, 0, 0), " | card wait 0% cpu 0% ram 0 MB");
+        let caption = format!(" | VIctory 5 fps 200.0 ms/frame 1500 draws/frame{}", super::caption_figures(1.0, 2.0, 0, 1.0, 1, 0));
+        assert!(caption.contains("VIctory 5 fps 200.0 ms/frame"), "{caption}");
+        assert!(super::process_cpu_us().is_some());
+        assert!(super::process_working_set().is_some_and(|bytes| bytes > 0));
+    }
+}
+
+#[cfg(test)]
 mod landings_tests {
     use super::{CARD_COPY, HOST_COPY, Landings, READ_BACK};
 
@@ -7262,6 +7281,60 @@ struct Meter {
     logged: std::time::Instant,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
+    /// With [`caption_stats`]: the process's CPU time at the last report
+    /// (microseconds).
+    cpu_us: u64,
+}
+
+/// `VICTORY_CAPTION_STATS=1` (off by default): the caption also shows the
+/// share of the frame spent waiting for the card, the process's share of
+/// the machine's CPU and its working set, after the figures it always
+/// shows (`VIctory N fps M ms/frame D draws/frame`, which the harness's
+/// stall watchdog reads). From ZSlayerHQ/victory-world-runtime 99f8834,
+/// without its running-time clock: that clock changed the caption every
+/// second while no frame was presented, so a frozen caption no longer
+/// meant a stall. Like the rest of the caption, the figures change only
+/// when a frame is presented.
+fn caption_stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CAPTION_STATS").is_some_and(|v| v == "1"))
+}
+
+/// The process's CPU time in microseconds, kernel and user.
+fn process_cpu_us() -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    // SAFETY: plain C structs, zero is a valid value for each.
+    let mut times = unsafe { std::mem::zeroed::<[FILETIME; 4]>() };
+    let [creation, exit, kernel, user] = &mut times;
+    // SAFETY: the current-process pseudo handle and four writable FILETIMEs.
+    if unsafe { GetProcessTimes(GetCurrentProcess(), creation, exit, kernel, user) } == 0 {
+        return None;
+    }
+    let ticks = |f: &FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+    Some((ticks(kernel) + ticks(user)) / 10)
+}
+
+/// The process's working set in bytes.
+fn process_working_set() -> Option<u64> {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: a plain C struct, zero is a valid value.
+    let mut counters = unsafe { std::mem::zeroed::<PROCESS_MEMORY_COUNTERS>() };
+    counters.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    // SAFETY: the current-process pseudo handle and a counter of the size passed.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    (ok != 0).then_some(counters.WorkingSetSize as u64)
+}
+
+/// The figures [`caption_stats`] adds: `wait_ms` of a frame of `frame_ms`
+/// spent waiting for the card, `cpu_us` of process CPU time over `wall_s`
+/// seconds on `cores` logical processors, `ram` bytes of working set.
+fn caption_figures(wait_ms: f64, frame_ms: f64, cpu_us: u64, wall_s: f64, cores: usize, ram: u64) -> String {
+    let wait = if frame_ms > 0.0 { wait_ms / frame_ms * 100.0 } else { 0.0 };
+    let cpu = if wall_s > 0.0 { cpu_us as f64 / 1e6 / wall_s / cores.max(1) as f64 * 100.0 } else { 0.0 };
+    let ram = ram as f64 / f64::from(1u32 << 20);
+    format!(" | card wait {wait:.0}% cpu {cpu:.0}% ram {ram:.0} MB")
 }
 
 impl Meter {
@@ -7275,6 +7348,7 @@ impl Meter {
             drawn: crate::draw::drawn(),
             logged: now,
             caption: None,
+            cpu_us: if caption_stats() { process_cpu_us().unwrap_or(0) } else { 0 },
         }
     }
 
@@ -7302,6 +7376,12 @@ impl Meter {
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
+        });
+        let stats = caption_stats().then(|| {
+            let now = process_cpu_us().unwrap_or(self.cpu_us);
+            let used = now.saturating_sub(std::mem::replace(&mut self.cpu_us, now));
+            let cores = std::thread::available_parallelism().map_or(1, usize::from);
+            caption_figures(gpu, ms, used, elapsed.as_secs_f64(), cores, process_working_set().unwrap_or(0))
         });
         let [copy_ms, copy_mb, texture_ms, texture_mb] = [0, 1, 2, 3].map(|i| {
             let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
@@ -7501,7 +7581,8 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        let mut text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        text += stats.as_deref().unwrap_or_default();
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
