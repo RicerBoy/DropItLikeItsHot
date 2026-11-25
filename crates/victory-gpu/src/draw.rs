@@ -1568,6 +1568,16 @@ impl State {
         } else {
             (per_frame, span)
         };
+        // When VRAM is full, still scan briefly to release streamed-out slots
+        // and evict idle ones, but cap cleanup time so the pass cannot spin
+        // for the full upload budget (250 ms) uploading 0 textures.
+        let span = heap_texture_span(span, room);
+        if !room {
+            HEAP_TEXTURES_EVICTED.fetch_add(
+                host.texture_slots_evict(now.saturating_sub(4000), 256) as u64,
+                Ordering::Relaxed,
+            );
+        }
         let began = std::time::Instant::now();
         for (index, write) in due {
             if SPENT.load(Ordering::Relaxed) >= per_frame || began.elapsed() > span {
@@ -1584,8 +1594,10 @@ impl State {
             // every 120 frames, changed or not; and asked by its first
             // page alone, one whose first page is the one missing counted
             // as not there.)
+            let mut placed_checked = false;
             let mut partly = None;
             if let Some(View::Placed(false, resource, desc)) = heap.handle(index).and_then(crate::descriptor::view) {
+                placed_checked = true;
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let len = crate::resource::placed_bytes(&resource).unwrap_or(1);
                 let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
@@ -1620,18 +1632,8 @@ impl State {
                 continue;
             }
             // From here on a host texture is made: not without room. The
-            // slot stays due.
+            // slot stays due (idle eviction already ran upfront for `!room`).
             if !room {
-                if refused == 0 {
-                    // Slots keep the copies of what they showed, so the
-                    // card stayed full for the rest of the run (uploads
-                    // stopped at 14 GB with 4,500 slots due): the oldest
-                    // made give theirs up, but not the last seconds'.
-                    HEAP_TEXTURES_EVICTED.fetch_add(
-                        host.texture_slots_evict(now.saturating_sub(4000), 256) as u64,
-                        Ordering::Relaxed,
-                    );
-                }
                 refused += 1;
                 if refused > 256 {
                     break;
@@ -1671,7 +1673,13 @@ impl State {
                 crate::host::log_removal_context();
                 return;
             }
-            let (bytes, whole) = crate::texture::staged(resource).unwrap_or((0, true));
+            let (bytes, whole) = if placed_checked {
+                // `mapped_bytes` already checked every 64 KiB block for placed
+                // textures; avoid re-walking every 4 KiB page via `staged()`.
+                (crate::texture::staged_bytes(resource).unwrap_or(0), partly.is_none())
+            } else {
+                crate::texture::staged(resource).unwrap_or((0, true))
+            };
             // Not all of it there: looked at again next frame, and from
             // then on as a slot with nothing new (a placed texture: until
             // more of it is mapped; a texture object at an address the
@@ -2856,6 +2864,16 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     }
 }
 
+/// Per-pass time budget for [`State::heap_textures`]: full upload budget when
+/// VRAM has room, capped to 8 ms for streamed-out cleanup when VRAM is full.
+fn heap_texture_span(span: std::time::Duration, room: bool) -> std::time::Duration {
+    if room {
+        span
+    } else {
+        span.min(std::time::Duration::from_millis(8))
+    }
+}
+
 /// Per-frame texture staging byte budget scaled from the adapter's local VRAM
 /// budget (`None` keeps the 192 MiB 12 GiB baseline).
 fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
@@ -2871,7 +2889,15 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod staging_budget_tests {
-    use super::staging_budget_per_frame;
+    use super::{heap_texture_span, staging_budget_per_frame};
+
+    #[test]
+    fn heap_texture_span_caps_cleanup_when_vram_full() {
+        use std::time::Duration;
+        assert_eq!(heap_texture_span(Duration::from_millis(250), true), Duration::from_millis(250));
+        assert_eq!(heap_texture_span(Duration::from_millis(250), false), Duration::from_millis(8));
+        assert_eq!(heap_texture_span(Duration::from_millis(4), false), Duration::from_millis(4));
+    }
 
     #[test]
     fn staging_budget_scales_with_vram_budget() {

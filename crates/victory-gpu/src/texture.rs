@@ -898,6 +898,13 @@ pub(crate) fn is_staged(resource: This) -> bool {
     map.as_ref().is_some_and(|map| map.contains_key(&(resource as usize)))
 }
 
+/// The bytes of a title texture's memory, if the texture has been staged for
+/// upload (without walking its pages).
+pub(crate) fn staged_bytes(resource: This) -> Option<u64> {
+    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    map.as_ref()?.get(&(resource as usize)).map(|s| s.layout.size)
+}
+
 /// The bytes of a title texture's memory, and whether all of it is mapped,
 /// if the texture has been staged for upload.
 pub(crate) fn staged(resource: This) -> Option<(u64, bool)> {
@@ -1534,6 +1541,27 @@ mod title_memory_tests {
         // SAFETY: as above.
         unsafe { mem.write_bytes(0x44, size) };
         assert_eq!(read_texel_byte(host, resource, host_tex, false), 0x44);
+        let release = crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(
+            resource, 0x10,
+        );
+        assert_eq!(release(resource), 0);
+    }
+
+    #[test]
+    fn staged_bytes_matches_staged_and_clears_on_unstage() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let (resource, _mem, _size, host_tex) = make_test_texture();
+        assert_eq!(super::staged_bytes(resource), None);
+        let list = host.new_list().expect("host list");
+        super::upload(&list, resource, host_tex);
+        let (expected, _) = super::staged(resource).expect("staged texture");
+        assert_eq!(super::staged_bytes(resource), Some(expected));
+        super::unstage(resource);
+        assert_eq!(super::staged_bytes(resource), None);
+        list.close();
+        drop(list);
         let release = crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(
             resource, 0x10,
         );
