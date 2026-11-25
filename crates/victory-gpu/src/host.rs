@@ -3447,6 +3447,12 @@ fn in_place_written(back: &[Declared]) {
         join_ranges(&mut spans, declared.iter().copied());
         for (from, to) in spans {
             crate::watch::card_wrote(from, to - from);
+            // In the page pool (over a committed section): the same pages
+            // shown at other addresses were written too (these runs hold
+            // the range's own pages as well; noting them again is harmless).
+            for (at, len) in crate::inplace::aliases(from, to - from) {
+                crate::watch::card_wrote(at, len);
+            }
         }
     }
 }

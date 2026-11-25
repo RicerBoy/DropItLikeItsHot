@@ -3228,7 +3228,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // (`crate::inplace::place_for`): the buffer is the title's own
         // memory. Not the big ones `cards` puts in the card's memory: those
         // are read too often to stay in the PC's.
-        let big = cards() && size >= card_limits().0;
+        // `VICTORY_INPLACE=3` takes those too.
+        let big = cards() && size >= card_limits().0 && crate::inplace::level() < 3;
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
             shadow.used.store(crate::host::moment(), Ordering::Relaxed);
