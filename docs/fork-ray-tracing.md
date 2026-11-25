@@ -4,6 +4,16 @@ Status, 2026-11-25: **nothing is lit by ray tracing yet.** Most of the
 machinery translates and is unit-tested; it has not yet run end to end in the
 game. Everything here is off by default.
 
+**Ray tracing is off by default (#27).** Rule: on the host, ray tracing runs on
+its own ray-tracing hardware (DXR) or not at all. With it off, the node test
+reads nothing and returns a miss by the node pointer's kind alone (four absent
+children for a box node, the triangle miss for any other), so the title's
+traversal ends at the root and every ray misses. The emulated test below is the
+unit tests' reference; `VICTORY_RT_EMULATE=1` brings it back in a run only to
+compare with the old behaviour (it is in the shader cache key). The builder
+(`VICTORY_BVH_BUILDER=1`) is kept for capturing its inputs for a host
+structure, not as a way to play.
+
 ## What the title does
 
 The title's indirect light (probes, bounce, reflections) and the

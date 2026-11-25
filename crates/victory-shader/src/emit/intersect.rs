@@ -39,6 +39,33 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`emulated`], for its thread only (the tests
+    /// emulate unless they say otherwise).
+    pub(in crate::emit) static TEST_EMULATED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(true) };
+}
+
+/// Whether the node test is emulated (the code below) or ray tracing is
+/// off: every node is missed, without reading it. Off is the default: on
+/// the host ray tracing runs on its own ray-tracing hardware or not at all
+/// (#27), and an emulated test in the game walks structures that were
+/// never built (the builder is off) through pages that read zeros.
+/// `VICTORY_RT_EMULATE=1` emulates, for comparing with the old behaviour
+/// only; it is in the shader cache key.
+fn emulated() -> bool {
+    #[cfg(test)]
+    {
+        TEST_EMULATED.get()
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_RT_EMULATE").is_some_and(|v| v == "1"))
+    }
+}
+
 /// Where the instruction's node is.
 #[derive(Clone, Copy)]
 enum NodeAt {
@@ -116,6 +143,14 @@ impl<'a> Lower<'a> {
             return Err("a ray-tracing structure that returns triangle ids");
         }
         let guard = self.guard(b, i)?;
+        if !emulated() {
+            let v = inst.read(Reg::V(regs[0])).ok_or("an unread operand")?;
+            let pointer = self.i32_of(v)?;
+            for (k, r) in self.bvh_off(pointer).into_iter().enumerate() {
+                self.write(inst, Reg::V(dst + k as u8), r, guard);
+            }
+            return Ok(());
+        }
         let mut x = Vec::with_capacity(regs.len());
         for &r in &regs {
             let v = inst.read(Reg::V(r)).ok_or("an unread operand")?;
@@ -219,6 +254,23 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(dst + k as u8), r, guard);
         }
         Ok(())
+    }
+
+    /// Ray tracing off ([`emulated`]): what the instruction returns for a
+    /// node the ray misses, by the pointer's kind alone: four absent
+    /// children for a box node (kinds 4 and 5), [`bvh::MISS`] for any
+    /// other. The title's traversal then ends at the root, and every ray
+    /// misses.
+    fn bvh_off(&mut self, pointer: V) -> [V; 4] {
+        let c = self.cur;
+        let (k4, k6) = (self.s.m.i32(4), self.s.m.i32(6));
+        let pair = self.s.m.bin(c, Bin::And, pointer, k6);
+        let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
+        let none = self.s.m.i32(bvh::NONE);
+        bvh::MISS.map(|f| {
+            let miss = self.s.m.i32(f.to_bits());
+            self.s.m.select(c, is_box, none, miss)
+        })
     }
 
     /// Title memory at `low`/`high` for a node's bytes: the raw view of the

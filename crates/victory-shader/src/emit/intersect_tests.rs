@@ -15,7 +15,7 @@
 //! through the directory, which is only checked to lower and validate.
 
 use super::host::{Dispatch, Host, Root, Stride, View};
-use super::lower::intersect::TEST_MEMORY;
+use super::lower::intersect::{TEST_EMULATED, TEST_MEMORY};
 use super::{HostShader, lower, validator};
 use crate::bvh::{self, Ray, tests as nodes};
 use crate::native::{
@@ -464,6 +464,9 @@ fn buffer(scene: &Scene, batch: &[Case], base: u64) -> Vec<u32> {
 
 fn expected(scene: &Scene, case: &Case, sort: bool) -> [u32; 4] {
     match case {
+        // Ray tracing off: a miss by the pointer's kind, whatever the node.
+        Some((_, 4 | 5, _)) if !TEST_EMULATED.get() => [bvh::NONE; 4],
+        Some(_) if !TEST_EMULATED.get() => bvh::MISS.map(f32::to_bits),
         Some((n, kind, ray)) => bvh::intersect(&scene.node(*n), *kind, ray, sort),
         None => BEFORE,
     }
@@ -496,6 +499,8 @@ fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
     // The reference must see a bit of everything, or the comparison
     // proves little.
     let all: Vec<&Case> = batches.iter().flatten().collect();
+    let off = !TEST_EMULATED.get();
+    TEST_EMULATED.set(true);
     let results: Vec<[u32; 4]> = all.iter().map(|c| expected(&scene, c, sort)).collect();
     let boxes = |hits: usize| {
         all.iter()
@@ -528,6 +533,7 @@ fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
             .any(|c| expected(&scene, c, true) != expected(&scene, c, false)),
         "no case tells sorted from unsorted"
     );
+    TEST_EMULATED.set(!off);
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -627,6 +633,39 @@ fn the_32_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
         (structure >> 40) as u32 | bvh::BOX_SORT,
     );
     run(false, descriptor, 0, true);
+}
+
+/// Ray tracing off for this thread until dropped.
+struct Off;
+
+impl Off {
+    fn on() -> Self {
+        TEST_EMULATED.set(false);
+        Self
+    }
+}
+
+impl Drop for Off {
+    fn drop(&mut self) {
+        TEST_EMULATED.set(true);
+    }
+}
+
+#[test]
+fn with_ray_tracing_off_every_node_is_missed_without_reading_title_memory() {
+    let _off = Off::on();
+    for wide in [true, false] {
+        // No look into title memory: neither the directory nor the list of
+        // pages without a copy is asked for.
+        let (shader, _) = build(wide, WHOLE).expect("lowers with ray tracing off");
+        assert!(!shader.root_srvs.contains(&super::SLOT_MEMORY));
+        assert!(!shader.root_uavs.contains(&super::SLOT_FAULTS));
+    }
+    // On the card: boxes return four absent children, the rest a triangle
+    // miss, and masked-out threads keep their registers.
+    let _memory = Memory::at(BASE);
+    run(true, WHOLE, BASE + u64::from(NODES), true);
+    run(false, Descriptor::Table, u64::from(NODES), true);
 }
 
 #[test]
