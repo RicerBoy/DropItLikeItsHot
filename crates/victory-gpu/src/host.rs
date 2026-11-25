@@ -1803,12 +1803,13 @@ static CARD_PASSES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atom
 
 /// Whether what shaders wrote to copies in the card's memory is merged
 /// into title memory on several threads (`VICTORY_WIDE_MERGE=1`; off by
-/// default). The pieces the card's compare found differing come down in
-/// one fetch and were then merged one after the other on the thread that
-/// settles: about 630 pieces and 40 MB a frame (run 104), each compared
-/// with the copy's CPU side byte by byte and put into title memory through
-/// the kernel. A piece is its own bytes of its copy and of title memory,
-/// so eight threads take an eighth of them each.
+/// default), in both [`Host::card_back`] and [`Host::relay_card_back`].
+/// The pieces the card's compare found differing come down in one fetch and
+/// were then merged one after the other on the thread that settles or
+/// lands: about 630 pieces and 40 MB a frame (run 104), each compared with
+/// the copy's CPU side byte by byte and put into title memory. A piece is
+/// its own bytes of its copy and of title memory, so eight threads take an
+/// eighth of them each.
 fn wide_merge() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_MERGE").is_some_and(|v| v == "1"))
@@ -3991,14 +3992,50 @@ impl Host {
             CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
             CARD_STATS[6].fetch_add(us, Ordering::Relaxed);
         }
-        let mut title = Vec::new();
-        let mut written = 0;
-        for (shadow, lo, hi, at) in &pieces {
-            // SAFETY: the mapping of the fetched bytes, `total` of them;
-            // the copy into it has run.
-            let gpu = unsafe { std::slice::from_raw_parts((data + *at as usize) as *const u8, hi - lo) };
-            written += shadow.card_merge_relay(*lo, gpu, after, &mut title);
-        }
+        let written = if wide_merge() && pieces.len() >= 8 {
+            // Every piece in `pieces` is deduplicated by `(copy, lo, hi)` on
+            // 64 KiB piece boundaries, so pieces are strictly disjoint in both
+            // the host copy and title memory; `card_merge_relay` takes a shared
+            // read lock against `merge_under_writes`.
+            let total_written = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let each = pieces.len().div_ceil(8);
+            let jobs: Vec<Box<dyn FnOnce() + Send>> = pieces
+                .chunks(each)
+                .map(|chunk| {
+                    let chunk: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)> = chunk
+                        .iter()
+                        .map(|(shadow, lo, hi, at)| (shadow.clone(), *lo, *hi, *at))
+                        .collect();
+                    let total_written = total_written.clone();
+                    Box::new(move || {
+                        let mut title = Vec::new();
+                        let mut chunk_written = 0;
+                        for (shadow, lo, hi, at) in chunk {
+                            // SAFETY: `data` maps `total` fetched bytes whose
+                            // copy has run, and `wide_run` joins before this
+                            // function returns or reuses the fetch buffer.
+                            let gpu = unsafe {
+                                std::slice::from_raw_parts((data + at as usize) as *const u8, hi - lo)
+                            };
+                            chunk_written += shadow.card_merge_relay(lo, gpu, after, &mut title);
+                        }
+                        total_written.fetch_add(chunk_written, Ordering::Relaxed);
+                    }) as Box<dyn FnOnce() + Send>
+                })
+                .collect();
+            crate::shadow::wide_run(jobs);
+            total_written.load(Ordering::Relaxed)
+        } else {
+            let mut title = Vec::new();
+            let mut written = 0;
+            for (shadow, lo, hi, at) in &pieces {
+                // SAFETY: the mapping of the fetched bytes, `total` of them;
+                // the copy into it has run.
+                let gpu = unsafe { std::slice::from_raw_parts((data + *at as usize) as *const u8, hi - lo) };
+                written += shadow.card_merge_relay(*lo, gpu, after, &mut title);
+            }
+            written
+        };
         COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
         // Sends up to `after` are of no use to any later merge.
         crate::shadow::relay_fetched(after);
