@@ -142,11 +142,11 @@ struct Part {
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
-/// Runs `f` with the host list and draw state of a title list, if there
-/// is a host GPU.
+/// Runs `f` with the host list and draw state of a title list, creating or
+/// taking a pooled host list lazily on first recording command.
 #[cfg(windows)]
 fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
-    let Some(list) = host_list(this) else { return };
+    let Some(list) = record_list(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
@@ -187,7 +187,8 @@ pub(crate) fn tables_done(lists: &[This]) {
     }
 }
 
-/// The host list behind a title list, if there is a host GPU.
+/// The host list behind a title list if one has already been created (does
+/// not allocate a host command allocator/list).
 #[cfg(windows)]
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
@@ -195,6 +196,22 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     }
     // SAFETY: the title passes one of our lists.
     unsafe { (*this.cast::<List>()).host.as_ref() }
+}
+
+/// The host list behind a title list for recording, lazily pulling from the
+/// idle pool (or creating one) on first use so idle/never-used title lists do
+/// not hold D3D12 command allocators.
+#[cfg(windows)]
+fn record_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes one of our lists, recorded by one thread at a time.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    if list.host.is_none() {
+        list.host = fresh_list();
+    }
+    list.host.as_ref()
 }
 
 /// The host side of a submitted list, taken from it: a queue that waits
@@ -343,6 +360,7 @@ fn cut(this: This, wait: ValueWait) {
     // thread at a time and is not submitted while it records.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     let Some(current) = list.host.as_ref() else {
+        list.gate.push(wait);
         return;
     };
     if current.untouched() {
@@ -426,17 +444,19 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
-            continue;
+        let host = match list.host.take() {
+            Some(host) => host,
+            None if list.earlier.is_empty() && list.gate.is_empty() => continue,
+            None => {
+                let Some(empty) = fresh_list() else {
+                    continue;
+                };
+                empty.close();
+                empty
+            }
         };
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
@@ -498,17 +518,11 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let (host, uploads, state) = unsafe {
-            let Some(host) = (*list).host.replace(fresh) else {
+            let Some(host) = (*list).host.take() else {
                 continue;
             };
             let uploads =
@@ -611,13 +625,7 @@ fn new_list(
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
-            Err(e) => {
-                tracing::warn!(error = %e, "no host command list");
-                None
-            }
-        }),
+        host: None,
         #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();
@@ -690,12 +698,14 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        if let Some(host) = list.host.as_ref() {
+            host.reset();
+        }
+        list.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset(pipeline);
     }
-    #[cfg(windows)]
-    with_state(this, |host, state| {
-        host.reset();
-        state.reset(pipeline);
-    });
     #[cfg(not(windows))]
     let _ = (this, pipeline);
     S_OK
@@ -783,7 +793,7 @@ const UAV_BARRIER: Barrier = Barrier {
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
-    if let Some(list) = host_list(this)
+    if let Some(list) = record_list(this)
         && !barriers.is_null()
     {
         // SAFETY: the title passes `count` barriers.
@@ -899,7 +909,7 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     #[cfg(windows)]
-    if let Some(list) = host_list(this)
+    if let Some(list) = record_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
     {
@@ -927,7 +937,7 @@ fn unlike(dst: This, src: This) -> bool {
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     #[cfg(windows)]
     {
-        let Some(list) = host_list(this) else {
+        let Some(list) = record_list(this) else {
             return;
         };
         if let (Some(to), Some(from)) = (
@@ -996,7 +1006,7 @@ extern "system" fn copy_texture_region(
         const FOOTPRINT: u32 = 1;
         // SAFETY: the title passes both locations (null is tolerated).
         let (Some(list), Some(&dst), Some(&src)) =
-            (host_list(this), unsafe { dst.as_ref() }, unsafe {
+            (record_list(this), unsafe { dst.as_ref() }, unsafe {
                 src.as_ref()
             })
         else {
@@ -1211,7 +1221,7 @@ extern "system" fn resolve(
     format: u32,
 ) {
     #[cfg(windows)]
-    if let Some(list) = host_list(this)
+    if let Some(list) = record_list(this)
         && let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
             crate::resource::host_resource(src),
@@ -1286,7 +1296,7 @@ extern "system" fn clear_rtv(
 ) {
     #[cfg(windows)]
     {
-        let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
+        let (Some(list), Some(record)) = (record_list(this), crate::descriptor::rtv_record(handle))
         else {
             return;
         };
@@ -1337,7 +1347,7 @@ extern "system" fn clear_dsv(
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
-        let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
+        let (Some(list), Some(record)) = (record_list(this), crate::descriptor::dsv_record(handle))
         else {
             return;
         };
@@ -1374,7 +1384,7 @@ extern "system" fn clear_dsv(
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     #[cfg(windows)]
-    if let Some(list) = host_list(this)
+    if let Some(list) = record_list(this)
         && dst != 0
         && src != 0
     {
@@ -1424,7 +1434,7 @@ fn mark(this: This, heap: This, kind: u32, index: u32, begin: bool) {
     const BINARY: u32 = 1;
     #[cfg(windows)]
     if matches!(kind, OCCLUSION | BINARY)
-        && let Some(list) = host_list(this)
+        && let Some(list) = record_list(this)
         && let Some((host, query)) = crate::query::host(heap)
     {
         // SAFETY: an open list and the query type the heap was made with.
@@ -1471,7 +1481,7 @@ pub(crate) extern "system" fn resolve_queries(
             .is_some_and(|end| end <= size);
     #[cfg(windows)]
     if measured
-        && let Some(list) = host_list(this)
+        && let Some(list) = record_list(this)
         && let Some((host, query)) = crate::query::host(heap)
         && let Some(readback) =
             crate::host::host().and_then(|h| h.readback_buffer(u64::from(count.max(1)) * 8))
@@ -2092,7 +2102,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     }
     #[cfg(windows)]
     if count > 0
-        && let Some(list) = host_list(this)
+        && let Some(list) = record_list(this)
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         // SAFETY: the same layout; no resource named.
@@ -2186,7 +2196,7 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
         return;
     }
     #[cfg(windows)]
-    if let Some(list) = host_list(this) {
+    if let Some(list) = record_list(this) {
         list.defer_write(address as *mut u8, what, bytes);
         return;
     }
@@ -2374,6 +2384,43 @@ mod tests {
         assert_eq!(idle_most(Some(31 * GIB), 16), (256, 512 * MIB));
         assert_eq!(idle_most(Some(32 * GIB), 16), (256, 512 * MIB));
         assert_eq!(idle_most(Some(64 * GIB), 32), (256, 512 * MIB));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn host_list_is_created_lazily_and_detached_cleanly() {
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(
+            create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator),
+            S_OK
+        );
+        let mut list = null;
+        assert_eq!(
+            create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list),
+            S_OK
+        );
+        // Creating, resetting, and closing without recording must not allocate a HostList.
+        assert!(host_list(list).is_none());
+        assert_eq!(reset(list, allocator, null), S_OK);
+        assert!(host_list(list).is_none());
+        assert_eq!(close(list), S_OK);
+        assert!(host_list(list).is_none());
+        assert!(detach(&[list]).0.is_empty());
+        // Recording a command lazily attaches a HostList, and detach clears it again.
+        if crate::host::host().is_some() {
+            barrier_groups(list, 1, null.cast());
+            assert!(host_list(list).is_some());
+            assert_eq!(close(list), S_OK);
+            let (detached, order) = detach(&[list]);
+            assert_eq!(detached.len(), 1);
+            assert_eq!(order, vec![0]);
+            assert!(host_list(list).is_none());
+            recycle(detached, &order);
+        }
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(list), 0);
+        assert_eq!(release(allocator), 0);
     }
 }
 

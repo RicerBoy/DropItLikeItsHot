@@ -113,13 +113,44 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
 
 /// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
 pub(crate) fn available_physical_ram() -> Option<u64> {
+    memory_status().map(|(phys, _)| phys)
+}
+
+/// Available Windows commit headroom (`ullAvailPageFile`) in bytes, from
+/// `GlobalMemoryStatusEx`.
+pub(crate) fn available_commit_bytes() -> Option<u64> {
+    memory_status().map(|(_, commit)| commit)
+}
+
+/// Minimum of available physical RAM and available Windows commit headroom:
+/// a 32 GB PC with 16 GB VRAM can exhaust commit while physical RAM still
+/// looks free (WDDM backs `DEFAULT` textures in private commit).
+pub(crate) fn available_memory_headroom() -> Option<u64> {
+    memory_status().map(|(phys, commit)| phys.min(commit))
+}
+
+fn memory_status() -> Option<(u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
     let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPhys)
+    ok.then_some((m.ullAvailPhys, m.ullAvailPageFile))
+}
+
+/// Tightens `vram_ms` when Windows commit headroom is low, so idle VRAM
+/// textures (which each hold ~1.2x private commit under WDDM) are released
+/// before commit exhaustion even on 16+ GB GPUs.
+pub(crate) fn commit_pressure_idle_ms(vram_ms: u64, avail_commit: Option<u64>) -> u64 {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MODERATE_MS: u64 = 2_500;
+    const HIGH_MS: u64 = 1_000;
+    match avail_commit {
+        Some(avail) if avail < 2 * GIB => vram_ms.min(HIGH_MS),
+        Some(avail) if avail < 4 * GIB => vram_ms.min(MODERATE_MS),
+        _ => vram_ms,
+    }
 }
 
 /// Effective idle timeout (in milliseconds) for VRAM-backed host textures,
@@ -207,6 +238,7 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+    sweep_slab_leases();
 }
 
 /// Drops `object` once every submission running now has finished: at once
@@ -939,9 +971,6 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
-    /// The list that runs those transitions just before this one, made
-    /// when the list first has such transitions ([`lazy_prelude`]).
-    prelude: OnceLock<Option<Prelude>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: Mutex<std::collections::BTreeSet<String>>,
     /// The work its indirect executions may still do (`indirect`): a
@@ -970,15 +999,38 @@ pub(crate) struct HostList {
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 
-/// Whether a host list's prelude is made when the list first needs one. A
-/// prelude runs the texture transitions and twin copies a list needs before
-/// it; lists that name no texture never have one, and every host list was
-/// made with one all the same: twice the host objects per list, for the
-/// title's 630 lists and for every list made anew.
-/// `VICTORY_LAZY_PRELUDE=0`: made with the list, as before.
-fn lazy_prelude() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_PRELUDE").is_none_or(|v| v != "0"))
+/// A pooled prelude, handed out per submission and returned once its GPU
+/// submission completes (instead of permanently binding one prelude allocator
+/// to each of hundreds of title `HostList`s).
+struct PooledPrelude(Prelude);
+
+// SAFETY: D3D12 command allocators and lists are free-threaded; each pooled
+// prelude is exclusively owned while recording or in flight on the GPU.
+unsafe impl Send for PooledPrelude {}
+
+static PRELUDES: Mutex<Vec<PooledPrelude>> = Mutex::new(Vec::new());
+
+/// Takes an idle prelude from the pool, or creates one if empty.
+fn take_prelude() -> Option<PooledPrelude> {
+    if let Some(p) = PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+        return Some(p);
+    }
+    host().and_then(|h| h.make_prelude()).map(PooledPrelude)
+}
+
+/// Returns completed preludes to the pool, capped at 64 so allocator commit
+/// stays bounded.
+fn give_back_preludes(preludes: Vec<PooledPrelude>) {
+    const MAX_PRELUDES: usize = 64;
+    if preludes.is_empty() {
+        return;
+    }
+    let mut pool = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
+    for prelude in preludes {
+        if pool.len() < MAX_PRELUDES {
+            pool.push(prelude);
+        }
+    }
 }
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
@@ -2329,6 +2381,7 @@ struct Sent {
     /// Its number among the submissions started.
     number: u64,
     card: Option<CardPlan>,
+    preludes: Vec<PooledPrelude>,
     back: Vec<Declared>,
     /// Title memory ranges written by its texture read-backs on landing.
     backs: Vec<(usize, usize)>,
@@ -2346,6 +2399,7 @@ struct Flight {
     lists: Vec<crate::list::Detached>,
     order: Vec<usize>,
     card: Option<CardPlan>,
+    preludes: Vec<PooledPrelude>,
     back: Vec<Declared>,
     backs: Vec<(usize, usize)>,
 }
@@ -3210,7 +3264,11 @@ mod late_tests {
         let list1 = host.new_list().expect("host list 1");
         crate::texture::upload(&list1, resource, tex);
         let mut uploaded1 = Vec::new();
-        assert!(list1.prelude(&mut uploaded1).is_some());
+        let prelude1 = list1.prelude(&mut uploaded1);
+        assert!(prelude1.is_some());
+        if let Some((_, pooled)) = prelude1 {
+            super::give_back_preludes(vec![pooled]);
+        }
         assert_eq!(uploaded1.len(), 1);
         uploaded1[0].mark_in_flight(10);
         assert!(super::staging_in_flight_at(&[&list1], 9));
@@ -3541,10 +3599,6 @@ impl Host {
                 None,
             )?;
             name(&list, || list_name(&list));
-            let prelude = OnceLock::new();
-            if !lazy_prelude() {
-                let _ = prelude.set(self.make_prelude());
-            }
             Ok(HostList {
                 allocator,
                 list,
@@ -3552,7 +3606,6 @@ impl Host {
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
-                prelude,
                 pipelines: Mutex::default(),
                 budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
@@ -4208,6 +4261,7 @@ impl Host {
                     if let Some(card) = flight.card {
                         self.card_done(card);
                     }
+                    give_back_preludes(flight.preludes);
                     landed.push((flight.lists, flight.order));
                 }
                 Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
@@ -4478,6 +4532,7 @@ impl Host {
                 lists,
                 order,
                 card: sent.card,
+                preludes: sent.preludes,
                 back: sent.back,
                 backs: sent.backs,
             }));
@@ -4539,6 +4594,7 @@ impl Host {
                 lists: Vec::new(),
                 order: Vec::new(),
                 card: sent.card,
+                preludes: sent.preludes,
                 back: sent.back,
                 backs: sent.backs,
             }));
@@ -4690,6 +4746,7 @@ impl Host {
                         if let Some(card) = flight.card {
                             self.card_done(card);
                         }
+                        give_back_preludes(flight.preludes);
                         landed.push((flight.lists, flight.order));
                     }
                     Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
@@ -4824,6 +4881,7 @@ impl Host {
             settled += settling.elapsed();
         }
         let mut uploaded_staging = Vec::new();
+        let mut preludes: Vec<PooledPrelude> = Vec::new();
         // Which runs have a prelude ahead of their list (the timing run
         // times the preludes on their own).
         #[cfg(feature = "diagnostics")]
@@ -4834,8 +4892,9 @@ impl Host {
             let prelude = list.prelude(&mut uploaded_staging);
             #[cfg(feature = "diagnostics")]
             preluded.push(prelude.is_some());
-            if let Some(prelude) = prelude {
-                lists.push(Some(prelude));
+            if let Some((cmd, pooled)) = prelude {
+                lists.push(Some(cmd));
+                preludes.push(pooled);
             }
             lists.push(list.list.cast().ok());
         }
@@ -4906,6 +4965,7 @@ impl Host {
             let sent = Sent {
                 number: this_submission,
                 card,
+                preludes,
                 back,
                 backs,
                 writes,
@@ -5047,6 +5107,7 @@ impl Host {
         if let Some(card) = card {
             self.card_done(card);
         }
+        give_back_preludes(preludes);
         #[cfg(feature = "diagnostics")]
         if !back.is_empty() {
             crate::copystat::add(crate::copystat::C::BackSubmissions, 1);
@@ -5635,7 +5696,7 @@ impl HostList {
     fn prelude(
         &self,
         uploaded: &mut Vec<std::sync::Arc<crate::texture::Staging>>,
-    ) -> Option<ID3D12CommandList> {
+    ) -> Option<(ID3D12CommandList, PooledPrelude)> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -5741,15 +5802,12 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
-        let Some((allocator, list)) = self
-            .prelude
-            .get_or_init(|| host().and_then(|h| h.make_prelude()))
-            .as_ref()
-        else {
+        let Some(pooled) = take_prelude() else {
             fail(format_args!("no host list for a state prelude"));
         };
-        // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live.
+        let (allocator, list) = &pooled.0;
+        // SAFETY: the prelude was returned after its previous submission
+        // completed; the textures are live.
         let recorded = unsafe {
             allocator.Reset().and_then(|()| {
                 list.Reset(allocator, None)?;
@@ -5772,7 +5830,7 @@ impl HostList {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
         uploaded.extend(uploads.into_iter().map(|(_, staging)| staging));
-        list.cast().ok()
+        list.cast().ok().map(|cmd| (cmd, pooled))
     }
 
     /// Notes what the command about to be recorded does, as a marker
@@ -7485,6 +7543,149 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
         .fold(state, |s, &(_, _, bits)| s & !bits)
 }
 
+/// Allocation granularity for placed small shared buffers (64 KiB, matching
+/// `D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
+const SHARED_SLAB_BLOCK: u64 = 64 << 10;
+/// Blocks per shared buffer `ID3D12Heap` slab (256 × 64 KiB = 16 MiB).
+const SHARED_SLAB_BLOCKS: usize = 256;
+/// Largest shared buffer suballocated into 16 MiB slabs (2 MiB).
+const SHARED_SLAB_MAX_SIZE: u64 = 2 << 20;
+
+fn shared_slabs_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHARED_SLABS").is_none_or(|v| v != "0"))
+}
+
+fn shared_buffer_desc(size: u64) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    }
+}
+
+/// 256-bit occupancy bitmap for one 16 MiB shared buffer slab.
+#[derive(Default)]
+struct SlabBitmap {
+    bits: [u64; 4],
+}
+
+impl SlabBitmap {
+    fn is_used(&self, bit: usize) -> bool {
+        (self.bits[bit / 64] >> (bit % 64)) & 1 != 0
+    }
+
+    fn set(&mut self, bit: usize, used: bool) {
+        let mask = 1u64 << (bit % 64);
+        if used {
+            self.bits[bit / 64] |= mask;
+        } else {
+            self.bits[bit / 64] &= !mask;
+        }
+    }
+
+    fn alloc(&mut self, blocks: usize) -> Option<usize> {
+        if blocks == 0 || blocks > SHARED_SLAB_BLOCKS {
+            return None;
+        }
+        let mut run = 0usize;
+        let mut start = 0usize;
+        for i in 0..SHARED_SLAB_BLOCKS {
+            if self.is_used(i) {
+                run = 0;
+            } else {
+                if run == 0 {
+                    start = i;
+                }
+                run += 1;
+                if run == blocks {
+                    for b in start..start + blocks {
+                        self.set(b, true);
+                    }
+                    return Some(start);
+                }
+            }
+        }
+        None
+    }
+
+    fn free(&mut self, start: usize, blocks: usize) {
+        for b in start..start.saturating_add(blocks).min(SHARED_SLAB_BLOCKS) {
+            self.set(b, false);
+        }
+    }
+}
+
+struct SharedSlab {
+    heap: ID3D12Heap,
+    bitmap: Mutex<SlabBitmap>,
+}
+
+// SAFETY: `ID3D12Heap` is free-threaded; block allocations are serialized by `bitmap`.
+unsafe impl Send for SharedSlab {}
+// SAFETY: as above.
+unsafe impl Sync for SharedSlab {}
+
+/// Keeps a placed `shared_buffer`'s backing 16 MiB `ID3D12Heap` alive and its
+/// 64 KiB block range reserved until the placed `ID3D12Resource` is destroyed.
+pub(crate) struct SlabLease {
+    slab: std::sync::Arc<SharedSlab>,
+    start: u16,
+    blocks: u16,
+}
+
+impl Drop for SlabLease {
+    fn drop(&mut self) {
+        self.slab
+            .bitmap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .free(usize::from(self.start), usize::from(self.blocks));
+    }
+}
+
+static SHARED_SLABS: Mutex<Vec<std::sync::Weak<SharedSlab>>> = Mutex::new(Vec::new());
+
+/// Placed `ID3D12Resource`s whose owning `Shadow` dropped while an external
+/// COM reference (e.g. a descriptor slot in `HostHeap::kept`) was still alive.
+/// Field order guarantees `res` drops BEFORE `_lease` once `references(&res) == 1`.
+struct PendingLease {
+    res: ID3D12Resource,
+    _lease: SlabLease,
+}
+
+// SAFETY: `ID3D12Resource` and `SlabLease` are free-threaded.
+unsafe impl Send for PendingLease {}
+
+static PENDING_LEASES: Mutex<Vec<PendingLease>> = Mutex::new(Vec::new());
+
+/// Defers releasing `lease` until `res` has no external COM references left.
+pub(crate) fn defer_slab_lease(res: ID3D12Resource, lease: SlabLease) {
+    PENDING_LEASES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(PendingLease { res, _lease: lease });
+}
+
+/// Drops any deferred slab leases whose placed `ID3D12Resource` is no longer
+/// referenced outside `PENDING_LEASES`.
+fn sweep_slab_leases() {
+    let mut guard = PENDING_LEASES.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_empty() {
+        return;
+    }
+    guard.retain(|entry| references(&entry.res) > 1);
+}
+
 impl Host {
     /// The card's memory as the system accounts it to this process, in
     /// bytes: the budget and the use of the card's own memory, then of the
@@ -7511,6 +7712,124 @@ impl Host {
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.shared_buffer_committed(size)
+    }
+
+    /// Like [`shared_buffer`], but suballocates buffers up to 2 MiB as placed
+    /// resources inside shared 16 MiB `ID3D12Heap` slabs (64 KiB granularity)
+    /// to eliminate NVIDIA's ~256 KiB per-committed-resource padding across
+    /// thousands of small title buffers (~700 MB commit saved in the world).
+    /// `VICTORY_SHARED_SLABS=0` falls back to committed resources.
+    pub(crate) fn shared_buffer_placed(
+        &self,
+        size: u64,
+    ) -> Option<(ID3D12Resource, *mut u8, Option<SlabLease>)> {
+        let size = size.max(1);
+        if shared_slabs_enabled()
+            && size <= SHARED_SLAB_MAX_SIZE
+            && let Some(placed) = self.alloc_in_shared_slab(size)
+        {
+            MADE[2].fetch_add(1, Ordering::Relaxed);
+            MADE[3].fetch_add(size, Ordering::Relaxed);
+            return Some(placed);
+        }
+        self.shared_buffer_committed(size)
+            .map(|(buf, data)| (buf, data, None))
+    }
+
+    fn alloc_in_shared_slab(
+        &self,
+        size: u64,
+    ) -> Option<(ID3D12Resource, *mut u8, Option<SlabLease>)> {
+        let blocks = size.div_ceil(SHARED_SLAB_BLOCK) as usize;
+        if blocks == 0 || blocks > SHARED_SLAB_BLOCKS {
+            return None;
+        }
+        let desc = shared_buffer_desc(size);
+        let (slab, start) = {
+            let mut slabs = SHARED_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut found = None;
+            slabs.retain(|w| {
+                let Some(slab) = w.upgrade() else {
+                    return false;
+                };
+                if found.is_none() {
+                    let start = slab
+                        .bitmap
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .alloc(blocks);
+                    if let Some(start) = start {
+                        found = Some((slab, start));
+                    }
+                }
+                true
+            });
+            match found {
+                Some(pair) => pair,
+                None => {
+                    let heap_desc = D3D12_HEAP_DESC {
+                        SizeInBytes: (SHARED_SLAB_BLOCKS as u64) * SHARED_SLAB_BLOCK,
+                        Properties: D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_CUSTOM,
+                            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                            ..Default::default()
+                        },
+                        Alignment: SHARED_SLAB_BLOCK,
+                        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                    };
+                    let mut heap: Option<ID3D12Heap> = None;
+                    // SAFETY: plain creation of a CPU-accessible buffer heap.
+                    let made = unsafe { self.device.CreateHeap(&heap_desc, &mut heap) };
+                    let heap = made.ok().and(heap)?;
+                    name(&heap, || "VIctory shared buffer slab (16 MiB)".into());
+                    let mut bitmap = SlabBitmap::default();
+                    let start = bitmap.alloc(blocks)?;
+                    let slab = std::sync::Arc::new(SharedSlab {
+                        heap,
+                        bitmap: Mutex::new(bitmap),
+                    });
+                    slabs.push(std::sync::Arc::downgrade(&slab));
+                    (slab, start)
+                }
+            }
+        };
+        let lease = SlabLease {
+            slab: slab.clone(),
+            start: start as u16,
+            blocks: blocks as u16,
+        };
+        let offset = (start as u64) * SHARED_SLAB_BLOCK;
+        let mut buffer: Option<ID3D12Resource> = None;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: `offset` is 64 KiB aligned and `[offset, offset + size)` is
+        // exclusively leased inside `slab.heap` for the lifetime of `lease`.
+        let made = unsafe {
+            self.device
+                .CreatePlacedResource(
+                    &slab.heap,
+                    offset,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut buffer,
+                )
+                .and_then(|()| {
+                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                    b.Map(0, None, Some(&mut data))
+                })
+        };
+        match made {
+            Ok(()) => Some((buffer?, data.cast(), Some(lease))),
+            Err(_) => {
+                // Dropping `lease` frees the bitmap range automatically.
+                None
+            }
+        }
+    }
+
+    fn shared_buffer_committed(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -7519,20 +7838,7 @@ impl Host {
             MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
             ..Default::default()
         };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: size.max(1),
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            ..Default::default()
-        };
+        let desc = shared_buffer_desc(size);
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
@@ -8041,6 +8347,68 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+
+    #[test]
+    fn commit_pressure_idle_ms_tightens_under_low_commit() {
+        use super::commit_pressure_idle_ms;
+        let gib = 1024 * 1024 * 1024;
+        assert_eq!(commit_pressure_idle_ms(5_000, None), 5_000);
+        assert_eq!(commit_pressure_idle_ms(5_000, Some(8 * gib)), 5_000);
+        assert_eq!(commit_pressure_idle_ms(5_000, Some(4 * gib)), 5_000);
+        assert_eq!(commit_pressure_idle_ms(5_000, Some(4 * gib - 1)), 2_500);
+        assert_eq!(commit_pressure_idle_ms(5_000, Some(2 * gib)), 2_500);
+        assert_eq!(commit_pressure_idle_ms(5_000, Some(2 * gib - 1)), 1_000);
+        assert_eq!(commit_pressure_idle_ms(1_000, Some(3 * gib)), 1_000);
+    }
+
+    #[test]
+    fn slab_bitmap_allocates_merges_and_reuses_runs() {
+        use super::{SHARED_SLAB_BLOCKS, SlabBitmap};
+        let mut bm = SlabBitmap::default();
+        assert_eq!(bm.alloc(1), Some(0));
+        assert_eq!(bm.alloc(3), Some(1));
+        assert_eq!(bm.alloc(64), Some(4));
+        // Free the middle 3-block run and verify exact-fit reuse.
+        bm.free(1, 3);
+        assert_eq!(bm.alloc(2), Some(1));
+        assert_eq!(bm.alloc(1), Some(3));
+        // Fill remaining blocks up to SHARED_SLAB_BLOCKS (256).
+        let rem = SHARED_SLAB_BLOCKS - 68;
+        assert_eq!(bm.alloc(rem), Some(68));
+        assert_eq!(bm.alloc(1), None);
+        // Free a cross-word run (62..66) and allocate it back.
+        bm.free(62, 4);
+        assert_eq!(bm.alloc(5), None);
+        assert_eq!(bm.alloc(4), Some(62));
+    }
+
+    #[test]
+    fn shared_buffer_placed_maps_distinct_disjoint_slices_on_gpu() {
+        let Some(host) = super::host() else { return };
+        let (b1, p1, l1) = host.shared_buffer_placed(64 << 10).expect("placed 1");
+        let (b2, p2, l2) = host.shared_buffer_placed(128 << 10).expect("placed 2");
+        if super::shared_slabs_enabled() {
+            assert!(l1.is_some());
+            assert!(l2.is_some());
+        }
+        // SAFETY: both placed resources are mapped for their full lengths.
+        unsafe {
+            assert_ne!(b1.GetGPUVirtualAddress(), b2.GetGPUVirtualAddress());
+            std::ptr::write_bytes(p1, 0x3a, 64 << 10);
+            std::ptr::write_bytes(p2, 0xc5, 128 << 10);
+            assert_eq!(*p1, 0x3a);
+            assert_eq!(*p1.add((64 << 10) - 1), 0x3a);
+            assert_eq!(*p2, 0xc5);
+            assert_eq!(*p2.add((128 << 10) - 1), 0xc5);
+        }
+        // Drop resources BEFORE leases (same drop order as `Shadow`).
+        drop(b1);
+        drop(l1);
+        drop(b2);
+        drop(l2);
+        // SAFETY: plain device query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 
     #[test]

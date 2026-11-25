@@ -83,13 +83,14 @@ unsafe impl Sync for Staging {}
 
 static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
 
-/// The buffer a texture the host writes is copied through into the texture
-/// of a view the title placed in its memory in another format
-/// ([`alias`]): every level of every layer as each of the two formats lays
-/// it out for a copy (the same bytes: the texels are as wide), the written
-/// texture's layout first.
+/// The footprints a texture the host writes is copied through into the texture
+/// of a view the title placed in its memory in another format ([`alias`]):
+/// every level of every layer as each of the two formats lays it out for a
+/// copy (the same bytes: the texels are as wide), the written texture's
+/// layout first. All alias copies share one lazily grown device-local buffer
+/// ([`ALIAS_BUFFER`]) since every `HostList` runs serially on `Host::queue`.
 struct Through {
-    buffer: ID3D12Resource,
+    bytes: u64,
     parts: Vec<(
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -99,13 +100,46 @@ struct Through {
 /// The most levels times layers [`alias`] copies (a cube of nine levels).
 const ALIAS_PARTS: u32 = 54;
 
-// SAFETY: a device-local buffer only lists record copies with.
+// SAFETY: plain footprint metadata with no thread-affine handles.
 unsafe impl Send for Through {}
 // SAFETY: as above.
 unsafe impl Sync for Through {}
 
-/// The copy buffers of [`alias`], by the placed view's texture.
+/// The copy footprints of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
+
+/// Shared device-local scratch buffer used by [`alias`] copies, grown lazily
+/// to the largest single alias copy footprint seen so far.
+struct SharedAlias {
+    buffer: ID3D12Resource,
+    bytes: u64,
+}
+
+// SAFETY: a device-local buffer only lists on the single direct queue copy through.
+unsafe impl Send for SharedAlias {}
+
+static ALIAS_BUFFER: Mutex<Option<SharedAlias>> = Mutex::new(None);
+
+/// Returns a shared device-local buffer of at least `bytes` for [`alias`].
+fn alias_buffer(host: &crate::host::Host, bytes: u64) -> Option<ID3D12Resource> {
+    let mut guard = ALIAS_BUFFER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(shared) = guard.as_ref()
+        && shared.bytes >= bytes
+    {
+        return Some(shared.buffer.clone());
+    }
+    let buffer = host.uav_buffer(bytes)?;
+    crate::host::name(&buffer, || format!("alias copy shared scratch ({bytes} B)"));
+    let old = guard.replace(SharedAlias {
+        buffer: buffer.clone(),
+        bytes,
+    });
+    drop(guard);
+    if let Some(old) = old {
+        crate::host::retire(old.buffer);
+    }
+    Some(buffer)
+}
 
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
@@ -185,15 +219,6 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
                     return false;
                 }
-                let Some(buffer) = host.uav_buffer(bytes[0]) else {
-                    return false;
-                };
-                crate::host::name(&buffer, || {
-                    format!(
-                        "alias copy {}x{} f{} to f{}",
-                        of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
-                    )
-                });
                 tracing::info!(
                     view = ?placed,
                     texture = ?source,
@@ -206,13 +231,16 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 );
                 let [of_written, of_read] = rows;
                 let through = Arc::new(Through {
-                    buffer,
+                    bytes: bytes[0],
                     parts: of_written.into_iter().zip(of_read).collect(),
                 });
                 map.insert(placed as usize, through.clone());
                 through
             }
         }
+    };
+    let Some(buffer) = alias_buffer(host, through.bytes) else {
+        return false;
     };
     let first = list.first_use(placed as usize);
     // The source's first use in the list records nothing (its prelude
@@ -243,7 +271,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     };
     let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: as above.
-        pResource: unsafe { std::mem::transmute_copy(&through.buffer) },
+        pResource: unsafe { std::mem::transmute_copy(&buffer) },
         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
             PlacedFootprint: *row,
@@ -260,21 +288,21 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // the footprints and rests in the common state between copies.
     unsafe {
         list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
+            .ResourceBarrier(&[crate::host::transition(&buffer, common, written)]);
         for (index, (of_written, _)) in through.parts.iter().enumerate() {
             list.list
                 .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
         }
         list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
+            .ResourceBarrier(&[crate::host::transition(&buffer, written, read)]);
         for (index, (_, of_read)) in through.parts.iter().enumerate() {
             list.list
                 .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
         }
         list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
+            .ResourceBarrier(&[crate::host::transition(&buffer, read, common)]);
     }
-    list.keep(&through.buffer);
+    list.keep(&buffer);
     // A draw that also writes the source (a view of it handled before
     // this one) needs it in that state again; the next read of the alias
     // then copies once more, as it must after a write.
@@ -437,7 +465,7 @@ pub(crate) fn let_go_idle() {
     if map.is_empty() {
         return;
     }
-    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let idle_ms = crate::host::ram_idle_ms(crate::host::available_memory_headroom());
     // A list that recorded an upload or a check holds the staging until it
     // is reset: one only the table holds is named by no list, recorded or
     // running.

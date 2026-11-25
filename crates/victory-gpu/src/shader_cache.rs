@@ -760,6 +760,7 @@ mod tests {
                     "VICTORY_WAVE_DEEP_SKIPS",
                     "VICTORY_WAVE_OWN_BITS",
                     "VICTORY_F16_NEAREST",
+                    "VICTORY_RT_EMULATE",
                 ]
                 .map(|name| (name, std::env::var_os(name))),
                 victory_shader::emit::shader_opt(),

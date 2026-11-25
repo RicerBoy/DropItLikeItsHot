@@ -1318,6 +1318,18 @@ impl HostHeap {
         true
     }
 
+    /// The memory of the buffer view at title slot `index` is not mapped any
+    /// more: make the host slot null and release its held buffer reference so
+    /// idle host copies and windows can be evicted.
+    pub(crate) fn buffer_slot_gone(&self, index: u32) -> bool {
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        if made.get(index as usize).is_none_or(|&key| key == 0) {
+            return false;
+        }
+        self.unmake(&mut made, index);
+        true
+    }
+
     /// Makes host slot `index` null again, as it is before its view is
     /// made: a null view of the kind it held.
     fn unmake(&self, made: &mut [u64], index: u32) {
@@ -1489,15 +1501,32 @@ impl HostHeap {
     }
 
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
-    /// returned).
+    /// returned), clearing their kept resource references so freed dynamic
+    /// slots do not pin idle host textures or buffer copies.
     ///
     /// [`dynamic`]: HostHeap::dynamic
     pub(crate) fn release(&self, first: u32, n: u32) {
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
+        let end = at.saturating_add(n).min(self.dynamic) as usize;
+        if (at as usize) < end {
+            // Clear kept COM references while these slots are still marked
+            // taken in `self.next`, so no concurrent `dynamic()` allocation can
+            // reuse them before we finish, and retire outside the lock.
+            let released: Vec<ID3D12Resource> = {
+                let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+                let from = first as usize;
+                let to = (self.count as usize + end).min(kept.len());
+                kept.get_mut(from..to)
+                    .map(|slice| slice.iter_mut().filter_map(Option::take).collect())
+                    .unwrap_or_default()
+            };
+            if !released.is_empty() {
+                crate::host::retire(released);
+            }
+        }
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
         if let Some(slots) = guard.1.get_mut(at as usize..end) {
             let given = slots.iter().filter(|taken| **taken).count() as u32;
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
@@ -3480,5 +3509,19 @@ mod tests {
         assert_eq!(got, pattern);
         // SAFETY: plain device query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    #[test]
+    fn release_clears_kept_refs_for_dynamic_slots() {
+        let Some(host) = crate::host::host() else { return };
+        let Some(heap) = HostHeap::new(false, 64) else { return };
+        let Some((buffer, _)) = host.shared_buffer(64 << 10) else { return };
+        let before = crate::host::references(&buffer);
+        let first = heap.dynamic(4).expect("dynamic slots");
+        heap.raw_at(first, &buffer, 0, 64 << 10);
+        heap.raw_uav_at(first + 1, &buffer, 0, 64 << 10);
+        assert_eq!(crate::host::references(&buffer), before + 2);
+        heap.release(first, 4);
+        assert_eq!(crate::host::references(&buffer), before);
     }
 }

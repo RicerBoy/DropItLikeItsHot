@@ -77,6 +77,11 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// Lease into a shared 16 MiB `ID3D12Heap` slab when `buffer` (or
+    /// `card.staging`) was created via `Host::shared_buffer_placed`. Declared
+    /// AFTER `buffer` and `card` so Rust drops the placed `ID3D12Resource`
+    /// before releasing the slab range and heap.
+    slab: Option<crate::host::SlabLease>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -1660,6 +1665,18 @@ impl Drop for Shadow {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
             }
         }
+        // If an external COM ref (e.g. a descriptor slot) still holds the
+        // placed resource, keep the slab lease alive until that ref drops.
+        // Otherwise leave `self.slab` in place so Rust drops `buffer`/`card`
+        // BEFORE releasing the slab blocks and heap.
+        if self.slab.is_some() {
+            let res = self.card.as_ref().map_or(&self.buffer, |c| &c.staging);
+            if crate::host::references(res) > 1
+                && let Some(lease) = self.slab.take()
+            {
+                crate::host::defer_slab_lease(res.clone(), lease);
+            }
+        }
     }
 }
 
@@ -1820,7 +1837,11 @@ pub(crate) fn let_go_idle() {
     // The memory-status query (`GlobalMemoryStatusEx`) only once something
     // could go: not at all while both tables are empty or all held.
     let idle_ms_cell = std::cell::OnceCell::new();
-    let idle_ms = || *idle_ms_cell.get_or_init(|| crate::host::ram_idle_ms(crate::host::available_physical_ram()));
+    let idle_ms = || {
+        *idle_ms_cell.get_or_init(|| {
+            crate::host::ram_idle_ms(crate::host::available_memory_headroom())
+        })
+    };
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -2027,6 +2048,7 @@ impl Shadow {
             card: None,
             window: false,
             place: None,
+            slab: None,
         }
     }
 
@@ -3198,10 +3220,12 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // are read too often to stay in the PC's.
         let big = cards() && size >= card_limits().0;
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
-            return entry.shadow.clone();
+            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
+            shadow.used.store(crate::host::moment(), Ordering::Relaxed);
+            entry.shadow = Some(shadow.clone());
+            return Some(shadow);
         }
-        let (buffer, data) = host()?.shared_buffer(size)?;
+        let (buffer, data, slab) = host()?.shared_buffer_placed(size)?;
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
         // memory, and the one just made is the CPU's side.
@@ -3242,11 +3266,15 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
         shadow.card = card;
+        shadow.slab = slab;
         let shadow = Arc::new(shadow);
         if shadow.card.is_some() {
             CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
         }
         entry.shadow = Some(shadow);
+    }
+    if let Some(s) = &entry.shadow {
+        s.used.store(crate::host::moment(), Ordering::Relaxed);
     }
     entry.shadow.clone()
 }
@@ -3423,7 +3451,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
-    let (buffer, data) = host()?.shared_buffer(len)?;
+    let (buffer, data, slab) = host()?.shared_buffer_placed(len)?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the one just made is the CPU's side.
@@ -3452,6 +3480,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.card = card;
+    shadow.slab = slab;
     let shadow = Arc::new(shadow);
     if shadow.card.is_some() {
         CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));

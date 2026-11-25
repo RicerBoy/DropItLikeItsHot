@@ -1420,11 +1420,23 @@ impl State {
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+        let mut regions = RegionCache::default();
         for (n, &index) in slots.iter().enumerate() {
             ranges.remove(&index);
             let Some(handle) = heap.handle(index) else {
                 continue;
             };
+            // Streamed-out / unmapped buffer views must not keep 4 MiB shadow
+            // windows or registered buffer copies pinned in `HostHeap::kept`
+            // and `BufferViews::by_slot` (mirrors `heap_textures` unmapped check).
+            if let Some(view) = crate::descriptor::view(handle)
+                && let Some((address, len)) = crate::descriptor::host::buffer_range(&view)
+                && len > 0
+                && !regions.any_committed(address, len, query_virtual_region)
+            {
+                host.buffer_slot_gone(index);
+                continue;
+            }
             let Some(view) = host.mirror(index, handle, true) else {
                 continue;
             };
@@ -3210,5 +3222,104 @@ mod root_signature_tests {
 
         state.set_root_signature(true, std::ptr::null());
         assert!(state.compute.is_empty());
+    }
+}
+
+/// Caches OS virtual-memory region query results `(region_end, committed)` by
+/// `region_base` for one `State::heap_buffers` pass, so checking tens of
+/// thousands of buffer views in the descriptor heap performs only O(unique
+/// OS regions) `VirtualQuery` calls.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct RegionCache {
+    regions: std::collections::BTreeMap<u64, (u64, bool)>,
+}
+
+#[cfg(any(windows, test))]
+impl RegionCache {
+    /// Returns `true` if any byte in `[address, address + len)` lies in a
+    /// committed region according to `query`.
+    fn any_committed<F>(&mut self, address: u64, len: u64, mut query: F) -> bool
+    where
+        F: FnMut(u64) -> Option<(u64, u64, bool)>,
+    {
+        if len == 0 {
+            return false;
+        }
+        let end = address.saturating_add(len);
+        let mut at = address;
+        while at < end {
+            let (region_end, committed) = if let Some((&base, &(r_end, comm))) =
+                self.regions.range(..=at).next_back()
+                && at >= base
+                && at < r_end
+            {
+                (r_end, comm)
+            } else {
+                let Some((base, r_end, comm)) = query(at) else {
+                    return false;
+                };
+                if r_end <= at {
+                    return comm;
+                }
+                self.regions.insert(base, (r_end, comm));
+                (r_end, comm)
+            };
+            if committed {
+                return true;
+            }
+            at = region_end;
+        }
+        false
+    }
+}
+
+#[cfg(windows)]
+fn query_virtual_region(address: u64) -> Option<(u64, u64, bool)> {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: plain data filled in by `VirtualQuery`.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: valid out pointer of the right size.
+    if unsafe { VirtualQuery(address as *const _, &mut info, size_of_val(&info)) } == 0 {
+        return None;
+    }
+    let base = info.BaseAddress as u64;
+    let end = base.saturating_add(info.RegionSize as u64);
+    Some((base, end, info.State == MEM_COMMIT))
+}
+
+#[cfg(test)]
+mod region_cache_tests {
+    use super::RegionCache;
+
+    #[test]
+    fn region_cache_reuses_intervals_and_spans_region_boundaries() {
+        let layout = [
+            (0x1000u64, 0x5000u64, false),
+            (0x5000u64, 0x9000u64, true),
+            (0x9000u64, 0x1_0000u64, false),
+        ];
+        let calls = std::cell::Cell::new(0usize);
+        let mut query = |addr: u64| {
+            calls.set(calls.get() + 1);
+            layout.iter().copied().find(|&(b, e, _)| addr >= b && addr < e)
+        };
+        let mut cache = RegionCache::default();
+        // Inside unmapped region: 1 syscall, cached for subsequent queries.
+        assert!(!cache.any_committed(0x1000, 0x2000, &mut query));
+        assert!(!cache.any_committed(0x2000, 0x2000, &mut query));
+        assert_eq!(calls.get(), 1);
+        // Spans from unmapped into committed region: finds committed on 2nd query.
+        assert!(cache.any_committed(0x4000, 0x2000, &mut query));
+        assert_eq!(calls.get(), 2);
+        // Entirely inside committed region: 0 new syscalls.
+        assert!(cache.any_committed(0x6000, 0x1000, &mut query));
+        assert_eq!(calls.get(), 2);
+        // Past committed into trailing unmapped region.
+        assert!(!cache.any_committed(0xa000, 0x2000, &mut query));
+        assert_eq!(calls.get(), 3);
+        // Zero-length range never queries.
+        assert!(!cache.any_committed(0x6000, 0, &mut query));
+        assert_eq!(calls.get(), 3);
     }
 }
