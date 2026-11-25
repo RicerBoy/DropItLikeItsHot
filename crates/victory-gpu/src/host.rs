@@ -2029,6 +2029,10 @@ struct Deferred {
     backs: Vec<(ID3D12Resource, usize, [usize; 3], usize, u64)>,
     /// Whether a step zeroes the indirect-work budget.
     budget_zeroed: bool,
+    /// Work once the list has run (diagnostics: what read-back buffers
+    /// hold, `HostList::defer_after`).
+    #[cfg(feature = "diagnostics")]
+    after: Vec<Box<dyn Fn() + Send>>,
 }
 
 impl Deferred {
@@ -2059,6 +2063,8 @@ impl Deferred {
         self.resolves.clear();
         self.backs.clear();
         self.budget_zeroed = false;
+        #[cfg(feature = "diagnostics")]
+        self.after.clear();
     }
 }
 
@@ -3551,6 +3557,10 @@ mod landings_tests {
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
     let deferred = list.deferred();
+    #[cfg(feature = "diagnostics")]
+    for work in &deferred.after {
+        work();
+    }
     for (buffer, at, [row, rows, pitch], source, recorded) in &deferred.backs {
         let mut landed = false;
         let mut data = std::ptr::null_mut();
@@ -6267,6 +6277,13 @@ impl HostList {
     ) {
         let recorded = crate::frame::current();
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch], source as usize, recorded));
+    }
+
+    /// Runs `work` once the list has run, with its read-backs
+    /// (diagnostics: logging what a read-back buffer of ours holds).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn defer_after(&self, work: impl Fn() + Send + 'static) {
+        self.deferred().after.push(Box::new(work));
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
