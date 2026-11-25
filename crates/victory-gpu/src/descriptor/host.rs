@@ -11,6 +11,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::{VIEW_TAG, View, view_at};
+use victory_shader::emit::words::{ImageType, Shape, WORDS, console_words};
 use crate::host::host;
 
 pub(crate) struct BufferRanges<T> {
@@ -113,6 +114,13 @@ pub(crate) struct HostHeap {
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
     /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
+    /// View heaps, with `VICTORY_SCARLETT_FORMS=1`: the console descriptor
+    /// dwords of the view at each title slot ([`victory_shader::emit::words`]),
+    /// for shaders that read a descriptor's dwords as numbers
+    /// (`victory_shader::emit::SLOT_WORDS`): an upload buffer of
+    /// `SLOT_STRIDES_COUNT` slots of eight dwords (64 MiB), its GPU address
+    /// and its mapping. None without the switch: no translation reads it.
+    words: Option<(ID3D12Resource, u64, usize)>,
     pub(crate) buffers: BufferViews<std::sync::Arc<crate::shadow::Shadow>>,
     /// Title slots holding a view of a texture the title may fill itself (a
     /// placed texture, a texture object), with the frame from which they
@@ -561,6 +569,256 @@ fn view_stride(view: &View) -> Option<u32> {
     })
 }
 
+/// The console descriptor a translated shader would read for the title's
+/// `view`, for the descriptor-words table ([`HostHeap::words`]): a buffer
+/// view's title address, stride field and records; an image view's first
+/// level's size, layers or depth and levels, from the title's resource
+/// description, and its memory's address. Samplers and nothing: none.
+fn view_shape(view: Option<&View>) -> Shape {
+    let Some(view) = view else {
+        return Shape::None;
+    };
+    let (unordered, words) = match view {
+        &View::Constant(address, size) => {
+            return Shape::Buffer {
+                address,
+                stride: 0,
+                records: size,
+            };
+        }
+        View::Sampler(_) | View::ConsoleSampler(_) => return Shape::None,
+        View::Placed(unordered, _, desc) => (*unordered, desc[..10].try_into().ok()),
+        View::Shader(_, d) => (false, *d),
+        View::Unordered(_, _, d) => (true, *d),
+    };
+    if let Some((address, bytes)) = buffer_range(view) {
+        // The console's stride field: a raw view's is 0 (records in bytes),
+        // others' the element size (records in elements).
+        let stride = view_stride(view).unwrap_or(0);
+        let raw = words.is_none_or(|w: [u32; 10]| raw_words(unordered, &w));
+        let (stride, records) = if raw || stride <= 1 {
+            (0, bytes)
+        } else {
+            (stride, bytes / u64::from(stride))
+        };
+        return Shape::Buffer {
+            address,
+            stride,
+            records: u32::try_from(records).unwrap_or(u32::MAX),
+        };
+    }
+    // The texture's description, in the host's 14-dword layout, and its
+    // memory.
+    let (resource, address): ([u32; 14], u64) = match view {
+        View::Placed(false, resource, desc) => (*resource, u64::from(desc[10]) | u64::from(desc[11]) << 32),
+        View::Shader(r, _) | View::Unordered(r, _, _) => {
+            match crate::resource::texture_memory(*r as crate::object::This) {
+                // SAFETY: the description is 56 bytes in the host's layout.
+                Some((p, d)) => (unsafe { std::ptr::from_ref(&d).cast::<[u32; 14]>().read_unaligned() }, p as u64),
+                None => return Shape::None,
+            }
+        }
+        _ => return Shape::None,
+    };
+    texture_shape(words, &resource, unordered, address)
+}
+
+/// Whether buffer view description `words` is raw.
+fn raw_words(unordered: bool, words: &[u32; 10]) -> bool {
+    if unordered {
+        // SAFETY: a buffer view's union member.
+        let b = unsafe { uav_desc(words).Anonymous.Buffer };
+        b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0
+    } else {
+        // SAFETY: a buffer view's union member.
+        let b = unsafe { srv_desc(words).Anonymous.Buffer };
+        b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0
+    }
+}
+
+/// [`view_shape`] of a texture view (description `words`; none: the whole
+/// resource) of a texture described by `resource` (`D3D12_RESOURCE_DESC`
+/// as dwords: dimension, alignment, width, height, depth or layers and
+/// levels, format, samples).
+fn texture_shape(words: Option<[u32; 10]>, resource: &[u32; 14], unordered: bool, address: u64) -> Shape {
+    const TEXTURE1D: u32 = 2;
+    const TEXTURE3D: u32 = 4;
+    let (w, h) = (resource[4], resource[6].max(1));
+    let layers = (resource[7] & 0xFFFF).max(1);
+    let mips = (resource[7] >> 16).max(1);
+    let samples = resource[9].max(1);
+    let level = |x: u32, m: u32| (x >> m).max(1);
+    let count = |n: u32, first: u32| {
+        if n == u32::MAX || n == 0 {
+            mips.saturating_sub(first).max(1)
+        } else {
+            n
+        }
+    };
+    let whole = |n: u32, first: u32| {
+        if n == u32::MAX || n == 0 {
+            layers.saturating_sub(first).max(1)
+        } else {
+            n
+        }
+    };
+    let shape = |ty, m: u32, depth, levels| Shape::Image {
+        ty,
+        width: level(w, m),
+        height: level(h, m),
+        depth,
+        levels,
+        address,
+    };
+    let Some(words) = words else {
+        // The resource's own view: its whole shape.
+        let levels = if unordered { 1 } else { mips };
+        return match resource[0] {
+            TEXTURE1D if layers > 1 => shape(ImageType::D1Array, 0, layers, levels),
+            TEXTURE1D => shape(ImageType::D1, 0, 1, levels),
+            TEXTURE3D => shape(ImageType::D3, 0, layers, levels),
+            _ if samples > 1 && layers > 1 => shape(ImageType::D2MsaaArray, 0, layers, samples),
+            _ if samples > 1 => shape(ImageType::D2Msaa, 0, 1, samples),
+            _ if layers > 1 => shape(ImageType::D2Array, 0, layers, levels),
+            _ => shape(ImageType::D2, 0, 1, levels),
+        };
+    };
+    if unordered {
+        let u = uav_desc(&words);
+        // SAFETY: the member the view dimension names.
+        unsafe {
+            match u.ViewDimension {
+                D3D12_UAV_DIMENSION_TEXTURE1D => shape(ImageType::D1, u.Anonymous.Texture1D.MipSlice, 1, 1),
+                D3D12_UAV_DIMENSION_TEXTURE1DARRAY => {
+                    let a = u.Anonymous.Texture1DArray;
+                    let n = whole(a.ArraySize, a.FirstArraySlice);
+                    shape(ImageType::D1Array, a.MipSlice, n, 1)
+                }
+                D3D12_UAV_DIMENSION_TEXTURE2DARRAY => {
+                    let a = u.Anonymous.Texture2DArray;
+                    let n = whole(a.ArraySize, a.FirstArraySlice);
+                    shape(ImageType::D2Array, a.MipSlice, n, 1)
+                }
+                D3D12_UAV_DIMENSION_TEXTURE3D => {
+                    let a = u.Anonymous.Texture3D;
+                    let depth = if a.WSize == u32::MAX || a.WSize == 0 {
+                        level(layers, a.MipSlice).saturating_sub(a.FirstWSlice).max(1)
+                    } else {
+                        a.WSize
+                    };
+                    shape(ImageType::D3, a.MipSlice, depth, 1)
+                }
+                _ => shape(ImageType::D2, u.Anonymous.Texture2D.MipSlice, 1, 1),
+            }
+        }
+    } else {
+        let v = srv_desc(&words);
+        // SAFETY: the member the view dimension names.
+        unsafe {
+            match v.ViewDimension {
+                D3D12_SRV_DIMENSION_TEXTURE1D => {
+                    let a = v.Anonymous.Texture1D;
+                    let m = a.MostDetailedMip;
+                    shape(ImageType::D1, m, 1, count(a.MipLevels, m))
+                }
+                D3D12_SRV_DIMENSION_TEXTURE1DARRAY => {
+                    let a = v.Anonymous.Texture1DArray;
+                    let m = a.MostDetailedMip;
+                    let n = whole(a.ArraySize, a.FirstArraySlice);
+                    shape(ImageType::D1Array, m, n, count(a.MipLevels, m))
+                }
+                D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+                    let a = v.Anonymous.Texture2DArray;
+                    let m = a.MostDetailedMip;
+                    let n = whole(a.ArraySize, a.FirstArraySlice);
+                    shape(ImageType::D2Array, m, n, count(a.MipLevels, m))
+                }
+                D3D12_SRV_DIMENSION_TEXTURE2DMS => shape(ImageType::D2Msaa, 0, 1, samples),
+                D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY => {
+                    let a = v.Anonymous.Texture2DMSArray;
+                    let n = whole(a.ArraySize, a.FirstArraySlice);
+                    shape(ImageType::D2MsaaArray, 0, n, samples)
+                }
+                D3D12_SRV_DIMENSION_TEXTURE3D => {
+                    let a = v.Anonymous.Texture3D;
+                    let m = a.MostDetailedMip;
+                    shape(ImageType::D3, m, level(layers, m), count(a.MipLevels, m))
+                }
+                D3D12_SRV_DIMENSION_TEXTURECUBE => {
+                    let a = v.Anonymous.TextureCube;
+                    let m = a.MostDetailedMip;
+                    shape(ImageType::Cube, m, 6, count(a.MipLevels, m))
+                }
+                D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => {
+                    let a = v.Anonymous.TextureCubeArray;
+                    let m = a.MostDetailedMip;
+                    let faces = if a.NumCubes == u32::MAX { layers } else { 6 * a.NumCubes };
+                    shape(ImageType::Cube, m, faces, count(a.MipLevels, m))
+                }
+                _ => {
+                    let a = v.Anonymous.Texture2D;
+                    let m = a.MostDetailedMip;
+                    shape(ImageType::D2, m, 1, count(a.MipLevels, m))
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod words_tests {
+    use super::*;
+
+    /// A `D3D12_RESOURCE_DESC` as dwords: a 2D texture of `w` x `h`,
+    /// `layers` layers and `mips` levels.
+    fn texture(w: u32, h: u32, layers: u32, mips: u32) -> [u32; 14] {
+        let mut r = [0; 14];
+        r[0] = 3;
+        r[4] = w;
+        r[6] = h;
+        r[7] = layers | mips << 16;
+        r[9] = 1;
+        r
+    }
+
+    #[test]
+    fn a_texture_views_words_hold_its_first_levels_size() {
+        // Whole resource: 64 x 32, 7 levels.
+        let s = texture_shape(None, &texture(64, 32, 1, 7), false, 0x1_0000);
+        assert_eq!(
+            s,
+            Shape::Image {
+                ty: ImageType::D2,
+                width: 64,
+                height: 32,
+                depth: 1,
+                levels: 7,
+                address: 0x1_0000,
+            }
+        );
+        // A 2D view from level 2, all levels after: 16 x 8, 5 levels.
+        let mut d = [0u32; 10];
+        d[1] = D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32;
+        d[4] = 2;
+        d[5] = u32::MAX;
+        let s = texture_shape(Some(d), &texture(64, 32, 1, 7), false, 0);
+        assert!(matches!(s, Shape::Image { width: 16, height: 8, levels: 5, ty: ImageType::D2, .. }), "{s:?}");
+        // A cube view: six faces.
+        d[1] = D3D12_SRV_DIMENSION_TEXTURECUBE.0 as u32;
+        d[4] = 0;
+        d[5] = 1;
+        let s = texture_shape(Some(d), &texture(16, 16, 6, 1), false, 0);
+        assert!(matches!(s, Shape::Image { depth: 6, levels: 1, ty: ImageType::Cube, .. }), "{s:?}");
+    }
+
+    #[test]
+    fn a_constant_views_words_hold_its_address_and_size() {
+        let s = view_shape(Some(&View::Constant(0x2_0000_0100, 256)));
+        assert_eq!(console_words(&s)[..3], [0x0000_0100, 2, 256]);
+        assert_eq!(view_shape(None), Shape::None);
+    }
+}
+
 /// Host heaps' GPU ranges (start, bytes, bytes per slot, sampler), for
 /// device-removed reports: a shader indexing a heap past its end faults.
 static GPU_RANGES: Mutex<Vec<(u64, u64, u64, bool)>> = Mutex::new(Vec::new());
@@ -709,6 +967,19 @@ impl HostHeap {
                 Some((buffer, gpu, data as usize))
             })
             .flatten();
+        let words = (!sampler && victory_shader::emit::scarlett_forms())
+            .then(|| {
+                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * u64::from(WORDS) * 4;
+                let (buffer, data) = host.upload_buffer(bytes)?;
+                // SAFETY: the buffer's whole mapping; a live buffer.
+                let gpu = unsafe {
+                    std::ptr::write_bytes(data, 0, bytes as usize);
+                    buffer.GetGPUVirtualAddress()
+                };
+                crate::host::name(&buffer, || "console descriptor dwords by view heap slot".to_owned());
+                Some((buffer, gpu, data as usize))
+            })
+            .flatten();
         let h = HostHeap {
             heap,
             cpu,
@@ -722,6 +993,7 @@ impl HostHeap {
             free: std::sync::atomic::AtomicU32::new(DYNAMIC),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
+            words,
             buffers: BufferViews::new(),
             textures: Mutex::default(),
             tabled: (0..if sampler { 0 } else { count })
@@ -872,6 +1144,12 @@ impl HostHeap {
     /// The table's buffer, for a list to hold.
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
         self.strides.as_ref().map(|s| &s.0)
+    }
+
+    /// The GPU address and buffer of the table of console descriptor
+    /// dwords by title slot (view heaps, `VICTORY_SCARLETT_FORMS=1`).
+    pub(crate) fn words_table(&self) -> Option<(u64, &ID3D12Resource)> {
+        self.words.as_ref().map(|s| (s.1, &s.0))
     }
 
     /// Up to `max` title slots whose texture view is due at `frame`, each
@@ -1143,6 +1421,16 @@ impl HostHeap {
             let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
             for &slot in &stale {
                 textures.remove(slot);
+            }
+        }
+        if let Some((_, _, data)) = &self.words
+            && index < victory_shader::emit::SLOT_STRIDES_COUNT
+        {
+            let at = (index * WORDS) as usize;
+            for (k, w) in console_words(&view_shape(view)).into_iter().enumerate() {
+                // SAFETY: inside the mapping; shaders read it while we write
+                // (whole dwords).
+                unsafe { (*data as *mut u32).add(at + k).write_volatile(w) };
             }
         }
         let stride = view.and_then(view_stride);

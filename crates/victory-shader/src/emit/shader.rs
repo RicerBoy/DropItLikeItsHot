@@ -27,6 +27,17 @@ pub const SLOT_STRIDES: u8 = 255;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 
+/// The root SRV `t<SLOT_WORDS>` in [`ROOT_CBV_SPACE`] of a shader that
+/// reads a view-heap descriptor's dwords as numbers (sizes, levels, the
+/// image type, a buffer's stride or record count) instead of using it as a
+/// resource, or reads dwords of a used one the host view has no value for:
+/// a raw buffer of [`SLOT_STRIDES_COUNT`] slots of
+/// [`super::words::WORDS`] dwords the host keeps, slot `i` the GFX10
+/// descriptor of the view at heap slot `i` ([`super::words`]; zeros where
+/// there is none), so a descriptor dword's heap address is its byte offset
+/// there.
+pub const SLOT_WORDS: u8 = 252;
+
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
 /// descriptors and other memory (the ray-tracing structure builder and the
@@ -72,8 +83,9 @@ pub const USER_VIEW_BIAS: u32 = 0x103;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
-    pub const RAW_BUFFERS: u64 = 1 << 4;
+    /// Any double-precision value (`SFI0` Doubles).
     pub const DOUBLES: u64 = 1 << 2;
+    pub const RAW_BUFFERS: u64 = 1 << 4;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     pub const WAVE_OPS: u64 = 1 << 19;
@@ -488,6 +500,10 @@ impl Shader {
 
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
+        if super::scarlett_forms() {
+            container::settle_row_modes(&mut self.inputs);
+            container::settle_row_modes(&mut self.outputs);
+        }
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a

@@ -169,6 +169,12 @@ fn options() -> Vec<(&'static str, Option<String>)> {
         "VICTORY_REF_VS",
         "VICTORY_REF_PS",
         "VICTORY_DXIL_VALIDATE",
+        // The forms ported from ScarlettPort (#33), and the per-program
+        // deep-skips lists (`victory_shader::emit::deep_skips_allowed`): a
+        // list changes the key of every program, not just the listed ones.
+        "VICTORY_SCARLETT_FORMS",
+        "VICTORY_WAVE_DEEP_SKIPS_NOT",
+        "VICTORY_WAVE_DEEP_SKIPS_ONLY",
     ]
     .into_iter()
     .map(|name| (name, std::env::var(name).ok()))
