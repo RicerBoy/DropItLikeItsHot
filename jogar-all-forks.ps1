@@ -14,9 +14,9 @@ if (-not $Game -and (Test-Path $toml) -and ((Get-Content $toml -Raw) -match "(?m
 }
 if (-not $Game) { $Game = Read-Host "Full path of the game's exe" }
 if (-not (Test-Path $Game)) { Write-Host "No file at $Game" -ForegroundColor Red; Read-Host 'Enter to exit'; exit 1 }
-$exe = Join-Path $root 'target\release\victory.exe'
+$exe = Join-Path $root 'target\release\dilih.exe'
 if (-not (Test-Path $exe)) { Write-Host "No release build at $exe" -ForegroundColor Red; Read-Host 'Enter to exit'; exit 1 }
-if (Get-Process victory -ErrorAction SilentlyContinue) {
+if (Get-Process dilih -ErrorAction SilentlyContinue) {
     Write-Host 'VIctory is already running. Close the game first.' -ForegroundColor Red
     Read-Host 'Enter to exit'; exit 1
 }

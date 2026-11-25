@@ -12,7 +12,7 @@ usage() {
 usage: proton/run.sh [options] [--] [victory args...]
 
   --prefix DIR   Proton/Wine prefix (default: $XDG_DATA_HOME/victory/proton)
-  --exe FILE     victory.exe to run (default: the cargo win output under target/)
+  --exe FILE     dilih.exe to run (default: the cargo win output under target/)
   --proton DIR   Proton directory, or a plain wine binary
                  (default: newest GE-Proton under Steam's compatibilitytools.d)
   --z DIR        link DIR into the prefix's Z: drive as Z:\<basename>
@@ -27,7 +27,7 @@ USAGE
 
 repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 prefix="${VICTORY_PROTON_PREFIX:-${XDG_DATA_HOME:-$HOME/.local/share}/victory/proton}"
-exe="${VICTORY_EXE:-$repo/target/x86_64-pc-windows-gnu/release/victory.exe}"
+exe="${VICTORY_EXE:-$repo/target/x86_64-pc-windows-gnu/release/dilih.exe}"
 proton="${PROTON:-}"
 z_dir=""
 config=""
