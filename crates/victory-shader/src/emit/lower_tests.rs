@@ -162,6 +162,7 @@ fn lowers(words: &[u32], rsrc2: u32) -> Result<(), crate::ShaderError> {
         outputs: vec![],
         prims: vec![],
         mesh_stride: 0,
+        dropped: Vec::new(),
     })
     .map(|_| ())
 }
@@ -212,6 +213,7 @@ fn lower_wave(
         outputs: vec![],
         prims: vec![],
         mesh_stride: 0,
+        dropped: Vec::new(),
     })
 }
 
@@ -323,6 +325,7 @@ fn perm_features(selector: u32) -> u64 {
         outputs: vec![],
         prims: vec![],
         mesh_stride: 0,
+        dropped: Vec::new(),
     }).unwrap();
 
     let container =
@@ -665,6 +668,7 @@ fn first_lane_read_of_uniform_lds_load_lowers_on_wave32() {
             outputs: vec![],
             prims: vec![],
             mesh_stride: 0,
+            dropped: Vec::new(),
         });
         super::TEST_HOST_WAVE.set(prev);
         out
@@ -737,6 +741,7 @@ fn lane_uniform_handles_v255_and_high_pair_operands() {
             outputs: vec![],
             prims: vec![],
             mesh_stride: 0,
+            dropped: Vec::new(),
         });
         super::TEST_HOST_WAVE.set(prev);
         out
@@ -826,6 +831,7 @@ mod fork_tests {
             outputs: vec![],
             prims: vec![],
             mesh_stride: 0,
+            dropped: vec![],
         })
     }
 
@@ -1106,4 +1112,55 @@ mod fork_tests {
             ]
         );
     }
+}
+
+/// A bindless image descriptor (heap slot `s0`) whose dwords 1-3 the
+/// code reads as numbers and never uses as a resource: they come from
+/// the host's descriptor-words table (root SRV `SLOT_WORDS`), at the
+/// slot's 32 bytes. The lowering used to refuse ("a descriptor read
+/// only as data").
+#[test]
+fn a_heap_descriptor_read_only_as_data_reads_the_words_table() {
+    let words = [
+        0xBE84_0301, // s_mov_b32 s4, s1: the table
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0: the UAV
+        0xBE86_0302, // s_mov_b32 s6, s2: the resource heap
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0x8F03_8500, // s_lshl_b32 s3, s0, 5
+        0xF40C_0303,
+        0x0600_0000, // s_load_dwordx8 s[12:19], s[6:7], s3
+        0x7E02_020E, // v_mov_b32 v1, s14
+        0xE070_0000,
+        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+        S_ENDPGM,
+    ];
+    let layout = vec![
+        RootParam {
+            sgprs: 1,
+            ..root(RootType::Constants, 0, 0)
+        },
+        root(RootType::Table, 1, 1),
+        root(RootType::ResourceHeap, 2, 2),
+    ];
+    let used = vec![UsedResource {
+        kind: ResourceType::Uav,
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: 1,
+        slot: 1,
+    }];
+    // Off (`VICTORY_SCARLETT_FORMS`, the default): refused as before.
+    let was = super::super::TEST_SCARLETT_FORMS.replace(Some(false));
+    let off = lower_with(&words, layout.clone(), used.clone());
+    super::super::TEST_SCARLETT_FORMS.set(Some(true));
+    let on = lower_with(&words, layout, used);
+    super::super::TEST_SCARLETT_FORMS.set(was);
+    assert!(off.is_err_and(|e| e.to_string().contains("a descriptor read only as data")));
+    let lowered = on.expect("lower");
+    assert!(lowered.root_srvs.contains(&super::super::shader::SLOT_WORDS));
 }

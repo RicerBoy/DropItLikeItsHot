@@ -1385,23 +1385,27 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
     }
 }
 
-/// Whether more host copies of textures the title fills may be made for
-/// shaders that pick textures by index (`draw.rs` `heap_textures`): always
-/// up to [`texture_floor_bytes`] bytes of them, beyond that while the card's
-/// memory in use by this process is under nine tenths of the budget the system
-/// gives it ([`room_percent`] says another share; `VICTORY_TEXTURE_BUDGET_MB`
-/// sets a limit on those copies' bytes instead). Past the budget the system
-/// moves the card's memory into the PC's, which ended runs 20 and 24.
-#[cfg(windows)]
-pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
+/// Optional system commit headroom reserve in bytes (default `0`, off;
+/// `VICTORY_COMMIT_RESERVE_MB=<MB>`): when non-zero and available Windows
+/// commit drops below this while title-filled host textures exceed
+/// [`texture_floor_bytes`], [`room`] stops growing the texture cache and
+/// triggers oldest-slot eviction. Off by default because Windows expands
+/// `pagefile.sys` dynamically and oldest-slot eviction can drop live bindless
+/// UI/HUD textures.
+#[cfg(any(windows, test))]
+fn commit_reserve_bytes(override_mb: Option<u64>) -> u64 {
+    override_mb.unwrap_or(0) << 20
+}
+
+#[cfg(any(windows, test))]
+fn has_room(
+    filled: u64,
+    limit: Option<u64>,
+    memory: Option<[u64; 4]>,
+    avail_commit: Option<u64>,
+    commit_reserve: u64,
+) -> bool {
     const WITHOUT_BUDGET: u64 = 4 << 30;
-    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    let limit = *LIMIT.get_or_init(|| {
-        let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
-        mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
-    });
-    let filled = KINDS[1].load(Relaxed);
     if let Some(limit) = limit {
         return filled < limit;
     }
@@ -1409,20 +1413,56 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     if filled < floor {
         return true;
     }
+    if commit_reserve > 0
+        && let Some(avail) = avail_commit
+        && avail < commit_reserve
+    {
+        return false;
+    }
     match memory {
-        Some([budget, used, ..]) => used < budget / 100 * room_percent(),
+        Some([budget, used, ..]) => used < room_share(budget, room_percent()),
         None => filled < WITHOUT_BUDGET,
     }
 }
 
+/// Whether more host copies of textures the title fills may be made for
+/// shaders that pick textures by index (`draw.rs` `heap_textures`): always
+/// up to [`texture_floor_bytes`] bytes of them, beyond that while the card's
+/// memory in use by this process is under nine tenths of the budget the system
+/// gives it ([`room_percent`] says another share) and Windows has at least `VICTORY_COMMIT_RESERVE_MB` (default
+/// `0`, off) of commit headroom left (`VICTORY_TEXTURE_BUDGET_MB`
+/// sets a limit on those copies' bytes instead). Past the budget the system
+/// moves the card's memory into the PC's, which ended runs 20 and 24.
+#[cfg(windows)]
+pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let limit = *LIMIT.get_or_init(|| {
+        let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
+        mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
+    });
+    static RESERVE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let reserve = *RESERVE.get_or_init(|| {
+        let mb = std::env::var("VICTORY_COMMIT_RESERVE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        commit_reserve_bytes(mb)
+    });
+    let filled = KINDS[1].load(Relaxed);
+    let avail_commit = (limit.is_none() && reserve > 0)
+        .then(crate::host::available_commit_bytes)
+        .flatten();
+    has_room(filled, limit, memory, avail_commit, reserve)
+}
+
 /// The share of the card's budget, in percent, up to which host copies of
 /// textures picked by index are made ([`room`]): 90 unless
-/// `VICTORY_TEXTURE_ROOM_PERCENT` says another (50 to 97). At 90 about a
-/// tenth of the budget, 1,020 MB of 10,200, stays unused while thousands of
-/// textures wait (runs 170-174); the card copies of title buffers from
-/// 1 MiB up take 449 MB more of the card than before (941 against 492),
-/// and 94 gives the textures about that much back.
-#[cfg(windows)]
+/// `VICTORY_TEXTURE_ROOM_PERCENT` says another (50 to 97; fxceless c96b4f2,
+/// #32). At 90 about a tenth of the budget, 1,020 MB of 10,200, stays unused
+/// while thousands of textures wait (runs 170-174); the card copies of title
+/// buffers from 1 MiB up take 449 MB more of the card than before (941
+/// against 492), and 94 gives the textures about that much back.
+#[cfg(any(windows, test))]
 fn room_percent() -> u64 {
     static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *PERCENT.get_or_init(|| {
@@ -1437,6 +1477,7 @@ fn room_percent() -> u64 {
 /// made for a view of memory at `address` with the resource description
 /// `desc`, if there is one ([`texture_at`] makes it; this does not).
 #[cfg(windows)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn placed_known(address: u64, desc: &[u32; 14]) -> Option<This> {
     // Without the filler words and with them: whichever `texture_at` keeps.
     let mut key = *desc;
@@ -1452,6 +1493,7 @@ pub(crate) fn placed_known(address: u64, desc: &[u32; 14]) -> Option<This> {
 /// what its console layout takes in title memory); and where its title
 /// memory is. `None` for buffers. Not a use of the texture.
 #[cfg(windows)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn copy_state(this: This) -> Option<(u8, u64, u64)> {
     use std::sync::atomic::Ordering::Relaxed;
     if this.is_null() {
@@ -1495,6 +1537,7 @@ pub(crate) fn copy_state(this: This) -> Option<(u8, u64, u64)> {
 /// one that is not. Not measured: a tenth to half a second is expected,
 /// and the line says what it took. No line is begun while one is walking.
 #[cfg(windows)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>, gone: Vec<(u64, u64)>) {
     use std::sync::atomic::Ordering::Relaxed;
     static WALKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1637,6 +1680,12 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
     }
 }
 
+/// [`room_percent`] of `budget` bytes (nine tenths exactly as before at 90).
+#[cfg(any(windows, test))]
+fn room_share(budget: u64, percent: u64) -> u64 {
+    if percent == 90 { budget / 10 * 9 } else { budget / 100 * percent }
+}
+
 /// Lets go of the host copies of textures the title fills that nothing
 /// names any more: placed textures were never released (one host texture
 /// per address and description ever viewed: 18,639 of them, 2.5 GB, after
@@ -1668,7 +1717,10 @@ pub(crate) fn let_go_idle() {
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
-    let idle_ms = crate::host::vram_idle_ms(crate::host::host().and_then(|h| h.video_memory()));
+    let idle_ms = crate::host::commit_pressure_idle_ms(
+        crate::host::vram_idle_ms(crate::host::host().and_then(|h| h.video_memory())),
+        crate::host::available_commit_bytes(),
+    );
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -1680,10 +1732,13 @@ pub(crate) fn let_go_idle() {
         let title_filled = fills(&r.desc) && !crate::texture::host_wrote(at);
         if !title_filled {
             // Render targets / depth / UAV textures hold GPU-rendered contents
-            // and are kept while their backing memory is live. Only evict a
-            // placed one once the title has unmapped its backing pages.
-            let unmapped_placed = r.host.placed.load(Relaxed)
-                && !crate::texture::committed(r.data().cast_const(), 1);
+            // and are kept while their backing memory is live. Only evict an
+            // address-backed or placed one once the title has unmapped its
+            // backing pages.
+            let address_backed =
+                r.host.placed.load(Relaxed) || matches!(r.backing, Backing::Address(_));
+            let unmapped_placed =
+                address_backed && !crate::texture::committed(r.data().cast_const(), 1);
             if !unmapped_placed {
                 continue;
             }
@@ -1697,6 +1752,10 @@ pub(crate) fn let_go_idle() {
                     && twin.as_ref().is_none_or(|t| {
                         std::sync::Arc::strong_count(t) == 1
                             && crate::host::references(&t.colour.texture) == 1
+                            && t.plane.as_ref().is_none_or(|p| {
+                                std::sync::Arc::strong_count(p) == 1
+                                    && crate::host::references(&p.texture) == 1
+                            })
                     })
             });
             if idle {
@@ -2300,8 +2359,17 @@ static PLACED_RAW: std::sync::Mutex<std::collections::BTreeSet<(u64, [u32; 14])>
 #[cfg(windows)]
 static PLACED_TWINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// See [`PLACED_TWINS`].
-#[cfg(all(windows, feature = "diagnostics"))]
+/// Whether the filler words of a placed texture's description are part of
+/// its key ([`texture_at`]; `VICTORY_PLACED_FILLER=0`: not).
+#[cfg(windows)]
+pub(crate) fn placed_filler_kept() -> bool {
+    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_none_or(|v| v != "0"))
+}
+
+/// See [`PLACED_TWINS`] (read by the diagnostics' memory line).
+#[cfg(windows)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn placed_filler_twins() -> u64 {
     PLACED_TWINS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -2332,27 +2400,69 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
     Some(*found as This)
 }
 
-/// Normalizes a placed resource description for keying: words 1 and 13 are
-/// struct padding (after `dimension`, and at the end) where the title leaves
-/// uninitialized stack values, so two views of the same texture can differ
-/// only there. `VICTORY_PLACED_FILLER=1` keeps them unchanged.
+/// Normalizes a placed resource description for span/view comparison: words 1
+/// and 13 are struct padding (after `dimension`, and at the end) where the
+/// title leaves uninitialized stack values, so two views of the same texture
+/// can differ only there.
 #[cfg(windows)]
 pub(crate) fn placed_desc_key(desc: &[u32; 14]) -> [u32; 14] {
-    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let mut key = *desc;
-    if !*KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")) {
-        key[1] = 0;
-        key[13] = 0;
-    }
+    key[1] = 0;
+    key[13] = 0;
     key
+}
+
+/// The bytes of title memory the mips from `first` on of a texture with the
+/// resource description `desc` take where the title placed it. A title that
+/// streams textures describes every mip of them and has memory for the ones
+/// it streamed in, which a view of it shows: the title puts the
+/// next texture right behind a 1024x1024 one of which 128x128 is there.
+/// (Taken for as long as its description, such a texture lay over its
+/// neighbours: 109,638 views were taken for stale in 8 minutes and showed
+/// nothing from then on, and 700 KB were read for the 12 KB there.)
+#[cfg(windows)]
+pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
+    // SAFETY: 56 bytes in the description's layout.
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    if first == 0 || d.dimension == BUFFER {
+        return placed_bytes(desc);
+    }
+    let whole = placed_bytes(desc)?;
+    let Some(t) = texture_layout(&d).filter(|t| t.planes.len() == 1) else {
+        return Some(whole);
+    };
+    let bytes = t.planes[0].layout.bytes_from(first);
+    Some(bytes.next_multiple_of(t.alignment.max(1)).min(whole))
+}
+
+/// The first mip a placed texture's view shows: of views of one 2D texture
+/// (the others show whole textures).
+#[cfg(windows)]
+pub(crate) fn first_mip(view: &[u32]) -> u32 {
+    const TEXTURE_2D_VIEW: u32 = 4;
+    match *view {
+        [_, TEXTURE_2D_VIEW, _, _, first, ..] => first.min(15),
+        _ => 0,
+    }
 }
 
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+    // Words 1 and 13 of the description are the filler of its layout
+    // (after the dimension, and at the end): the title leaves there what
+    // its stack held, and two views of one texture that differed only in
+    // them each got a resource and a host copy of their own, on a card
+    // that fills at world entry (fxceless c96b4f2). `VICTORY_PLACED_FILLER=0`
+    // leaves them out of the key (and out of the texture made); by default
+    // they are kept, as before, until benched (#32).
     let raw = *desc;
-    let key = placed_desc_key(desc);
+    let mut key = *desc;
+    if !placed_filler_kept() {
+        key[1] = 0;
+        key[13] = 0;
+    }
     let desc = &key;
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
@@ -2393,6 +2503,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         return None;
     }
     map.insert((address, *desc), out as usize);
+    #[cfg(feature = "diagnostics")]
     crate::texture::placed_in_host_written(address, desc);
     resource(out)
         .host
@@ -4113,5 +4224,26 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(release(queue), 0);
         assert_eq!(release(heap), 0);
         assert_eq!(release(results), 0);
+    }
+
+    #[test]
+    fn room_respects_commit_headroom_above_floor() {
+        use super::{commit_reserve_bytes, has_room};
+        const GIB: u64 = 1 << 30;
+        let vram_16g = Some([15 * GIB, 9 * GIB, 0, 0]);
+        assert_eq!(commit_reserve_bytes(None), 0);
+        let reserve = commit_reserve_bytes(Some(3072));
+        assert_eq!(reserve, 3 * GIB);
+        // Below floor (2 GiB): always allowed even when commit headroom is low.
+        assert!(has_room(GIB, None, vram_16g, Some(GIB), reserve));
+        // Above floor with comfortable commit headroom and VRAM < 90%: allowed.
+        assert!(has_room(4 * GIB, None, vram_16g, Some(5 * GIB), reserve));
+        // Above floor with commit headroom below reserve: blocked even when VRAM < 90%.
+        assert!(!has_room(4 * GIB, None, vram_16g, Some(2 * GIB), reserve));
+        // Reserve disabled (0, default): falls back to VRAM budget check.
+        assert!(has_room(4 * GIB, None, vram_16g, Some(GIB), commit_reserve_bytes(None)));
+        // Explicit VICTORY_TEXTURE_BUDGET_MB overrides commit reserve.
+        assert!(has_room(4 * GIB, Some(6 * GIB), vram_16g, Some(GIB), reserve));
+        assert!(!has_room(6 * GIB, Some(6 * GIB), vram_16g, Some(10 * GIB), reserve));
     }
 }

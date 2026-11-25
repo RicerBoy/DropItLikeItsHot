@@ -68,6 +68,8 @@
 //! (here: a hit in both triangles of the edge) or for kinds 6 and 7 (here:
 //! a triangle miss; the title's programs do not read it).
 
+pub mod reference;
+
 /// The result dword for a box the ray misses, or a child that is not there.
 pub const NONE: u32 = 0xffff_ffff;
 

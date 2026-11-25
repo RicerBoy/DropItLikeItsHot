@@ -24,6 +24,11 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
 pub(super) mod intersect;
+/// The forms ported from ScarlettPort ([`super::scarlett_forms`]), a child
+/// module so this file stays under the asset limit.
+#[path = "scarlett.rs"]
+mod scarlett;
+use scarlett::{lane_uniform_waves, no_lane_takes};
 
 type Why = &'static str;
 
@@ -81,6 +86,9 @@ pub(crate) struct Parts<'a> {
     pub prims: Vec<SigElement>,
     /// Mesh: what the group id arrives multiplied by.
     pub mesh_stride: u32,
+    /// Mesh outputs or pixel inputs left out for a linked stage (`link`):
+    /// exports to them store nothing; the program never reads them.
+    pub dropped: Vec<SigElement>,
 }
 
 enum Stop {
@@ -214,9 +222,16 @@ struct Lower<'a> {
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
+    /// The last sampler handle made for a sampler that control flow picks from the heap or
+    /// as a constant ([`Lower::sampler_phi`]): (the heap handle given out, the static
+    /// sampler's handle, whether the constant was picked). The sample is made with both.
+    dual_sampler: Option<(V, Vec<(V, V)>)>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
+    /// Every value an instruction or phi reads ([`Lower::is_read`]), found
+    /// on first use.
+    read_values: Option<HashSet<Value>>,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -343,6 +358,11 @@ pub(super) const LANE_MASK: Why = "a lane mask read as data";
 /// A mask with lanes outside EXEC where it is written, read as a number where the lanes that
 /// run that block are not all of the wave.
 pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read as data";
+/// Operand code of `src_pops_exiting_wave_id`.
+const POPS_EXITING: u8 = 239;
+/// A first half of an interpolation read other than by its second half.
+const FIRST_HALF: Why = "the first half of an interpolation";
+
 
 /// Instructions that read a lane mask (not EXEC implicitly, not a lane's
 /// bit) as a number.
@@ -456,6 +476,7 @@ fn need(block: usize) {
         }
     });
 }
+
 
 /// VGPR values that are the same in every lane holding them (`all` is [`all_lane_blocks`]):
 /// written by an instruction every arriving lane runs (no guard), lane by lane, from scalars,
@@ -1139,6 +1160,23 @@ pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// The refusal of a descriptor load that no instruction uses.
+pub(super) const ONLY_DATA: &str = "a descriptor read only as data";
+
+thread_local! {
+    static MEASURED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with eight-dword loads no instruction uses taken for 2D images. Only for
+/// programs refused otherwise: a refused load is harmless where nothing needs its dwords,
+/// and those programs must keep translating as they did.
+pub(super) fn with_measured_descriptors<R>(f: impl FnOnce() -> R) -> R {
+    let was = MEASURED.replace(true);
+    let r = f();
+    MEASURED.set(was);
+    r
+}
+
 /// `VICTORY_F16_NEAREST=1`: the results of 16-bit float operations (`v_add_f16`,
 /// `v_mul_f16`, `v_cvt_f16_f32` ...) are rounded to nearest as the console rounds them
 /// ([`Lower::f16_nearest`]) instead of as the host's `f32tof16` does (toward zero on NVIDIA:
@@ -1154,6 +1192,13 @@ fn f16_nearest_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_F16_NEAREST").is_some_and(|v| v == "1"))
 }
 
+thread_local! {
+    /// While a stand-in is translated on this thread ([`super::stand_in`]):
+    /// what its image stores write instead of their data.
+    pub(super) static STORE_PLAN: std::cell::RefCell<Option<super::stand_in::Plan>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`f16_nearest_on`], for its thread only.
@@ -1167,7 +1212,7 @@ fn own_bits_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_OWN_BITS").is_none_or(|v| v != "0"))
 }
 
-/// The maximum wave width selected for shader translation.
+/// What [`set_host_max_wave`] was told (0: nothing).
 pub fn host_max_wave() -> u32 {
     #[cfg(test)]
     if let Some(lanes) = TEST_HOST_WAVE.get() {
@@ -1275,6 +1320,12 @@ fn packed_layout(elements: &[SigElement], packs: &[(u8, Option<u8>)]) -> PackedL
 /// whose first 16-bit row is `a` comes from: a register and column of
 /// `elements`, none for padding ([`packed_layout`]; `packs` lists every
 /// parameter packing two 16-bit rows per dword).
+/// `kept` and the elements left out for a linked stage (`link`), for the
+/// layouts that follow the title's whole signature.
+fn with_dropped(kept: &[SigElement], dropped: &[SigElement]) -> Vec<SigElement> {
+    kept.iter().chain(dropped).cloned().collect()
+}
+
 fn packed_half(
     elements: &[SigElement],
     packs: &[(u8, Option<u8>)],
@@ -1706,6 +1757,13 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        // A geometry program (the half of a merged ES-GS stage after the
+        // handover): one host invocation per console lane.
+        if let Some(g) = &x.io.geometry {
+            s.geometry = Some(super::shader::Geometry {
+                max_vertices: g.max_vertices,
+            });
+        }
         Lower {
             s,
             x,
@@ -1755,7 +1813,9 @@ impl<'a> Lower<'a> {
                 m
             },
             handles: HashMap::new(),
+            dual_sampler: None,
             strides: HashMap::new(),
+            read_values: None,
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
@@ -1774,7 +1834,11 @@ impl<'a> Lower<'a> {
                         StageIo::Cs(cs) => Some(cs.threads),
                         _ => None,
                     };
-                    lane_uniform(p, x.st, all, threads)
+                    if super::scarlett_forms() {
+                        lane_uniform_waves(p, x.st, all, threads)
+                    } else {
+                        lane_uniform(p, x.st, all, threads)
+                    }
                 }
                 _ => HashSet::new(),
             },
@@ -1792,11 +1856,11 @@ impl<'a> Lower<'a> {
             flat: None,
             no_barrier,
             fence_only,
-            half_outputs: half_outputs(&x.native.io, &x.outputs),
+            half_outputs: half_outputs(&x.native.io, &with_dropped(&x.outputs, &x.dropped)),
             packed_stored: HashSet::new(),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
-                HwStage::Ps | HwStage::Vs => MaskData::Host,
+                HwStage::Ps | HwStage::Vs | HwStage::Gs => MaskData::Host,
                 _ => MaskData::None,
             },
             mask_ok: false,
@@ -2302,6 +2366,7 @@ impl<'a> Lower<'a> {
         self.f16_nearest(f)
     }
 
+
     /// `WaveActiveSum` of 16-bit floats (`x`: each lane's term in its low half, +0 in the
     /// lanes outside the mask), bit for bit as the console adds it: every addition rounds to
     /// 16 bits, so the order counts, and the compiler's is the balanced tree over the lanes
@@ -2337,6 +2402,16 @@ impl<'a> Lower<'a> {
             if halves {
                 need(self.cur_ir);
                 return Err(WHERE);
+            }
+            if super::scarlett_forms() {
+                // One host wave of 64, some of its lanes elsewhere: their terms
+                // are +0 on the console, so the sum of the lanes here is the
+                // sum.
+                // shortcut: in single precision, rounded once; the console
+                // rounds every addition to 16 bits. (the title's
+                // neural networks, CS_TransposeVecMatMulAlignedOperation, in a
+                // block only the lanes inside the matrix reach.)
+                return Ok(self.half_sum_here(x));
             }
             return Ok(self.half_sum_present(x));
         }
@@ -2540,6 +2615,7 @@ impl<'a> Lower<'a> {
             .any(|i| self.exports.get(&(b, i)).is_some_and(|e| e.done))
     }
 
+
     /// Values of the program's input registers.
     fn inputs(&mut self) -> Result<(), Stop> {
         let io_inputs: HashMap<Value, Input> = self.x.io.inputs.iter().copied().collect();
@@ -2565,6 +2641,11 @@ impl<'a> Lower<'a> {
                     // paths only seem to allow it before any save: the lane of a VGPR
                     // nobody wrote, and VGPRs nobody set read as zero.
                     None if n >= crate::ir::PARKED => Val::I32(self.s.m.i32(0)),
+                    // Primitive-ordered pixel shading (POPS): the collision SGPR the hardware
+                    // sets up, whose bit 31 says an earlier wave overlaps this one's pixels.
+                    // shortcut: 0, no overlap, so the program skips its wait for the earlier
+                    // waves; overlapping pixels of one draw are not ordered on the host.
+                    None if super::scarlett_forms() && self.pops() => Val::I32(self.s.m.i32(0)),
                     None => Val::Missing("a hardware SGPR input"),
                 },
                 Reg::Scc => Val::Missing("SCC on entry"),
@@ -2592,7 +2673,19 @@ impl<'a> Lower<'a> {
                 };
             }
             Input::Barycentric { kind, index } => return self.barycentric(kind, index),
+            Input::PrimitiveId if self.s.geometry.is_some() => {
+                let entry = self.s.entry;
+                let i32t = self.s.t.i32;
+                return Val::I32(self.s.op(entry, "primitiveID.i32", Attr::ReadNone, i32t, 108, &[]));
+            }
             Input::PrimitiveId => return Val::Missing("the primitive id"),
+            Input::EsVertexOffsets(n) => {
+                // Input vertices 2n and 2n + 1 ([`crate::io::ES_VERTEX_SPACING`]).
+                let k = crate::io::ES_VERTEX_SPACING;
+                let n = u32::from(n);
+                return Val::I32(self.s.m.i32(((2 * n + 1) * k) << 16 | (2 * n * k)));
+            }
+            Input::GsInstance | Input::Zero => return Val::I32(self.s.m.i32(0)),
             // The console code tests it against 0 (`v_cmp_ne_u32`), as the
             // host's value can be.
             Input::FrontFace => (13, 0),
@@ -2671,7 +2764,6 @@ impl<'a> Lower<'a> {
         self.load_input(id, col)
     }
 
-    /// A component of a compute thread or group id, read in the entry block.
     /// Whether the program is a compute program that reads its group's
     /// number in x alone, with room for a dword of the host's among its user data
     /// (the host's root signature holds 64 dwords, views included).
@@ -2682,6 +2774,7 @@ impl<'a> Lower<'a> {
         matches!(self.x.native.io, StageIo::Cs(_)) && reads(0) && !reads(1) && !reads(2) && words <= MOST && !crate::spill::is_spilled(self.x.native)
     }
 
+    /// A component of a compute thread or group id, read in the entry block.
     fn compute_id(&mut self, name: &str, opcode: u32, c: u8) -> Val {
         let (entry, c) = (self.s.entry, self.s.m.i32(u32::from(c)));
         Val::I32(
@@ -2761,7 +2854,15 @@ impl<'a> Lower<'a> {
         let is_mask = self.x.st.masks.contains_key(&v) || self.x.st.highs.contains_key(&v);
         match self.vals.get(&v) {
             Some(&Val::Missing(_)) | None if self.mask_ok && is_mask => {
-                return self.mask_dword(v).map(Val::I32);
+                return match self.mask_dword(v) {
+                    // Not the ballot of lanes that are here: the number the scalar code
+                    // computes, from the numbers of what it reads.
+                    Err(MASK_ELSEWHERE) if super::scarlett_forms() => self
+                        .mask_as_number(v, &mut Vec::new())
+                        .map(Val::I32)
+                        .map_err(|_| MASK_ELSEWHERE),
+                    r => r.map(Val::I32),
+                };
             }
             Some(&Val::Missing(_)) | None
                 if self.mask_ok
@@ -2860,6 +2961,8 @@ impl<'a> Lower<'a> {
         self.s.flags |= flags::BARYCENTRICS;
         self.load_any_input(id, index + 1)
     }
+
+
 
     fn i32_of(&mut self, v: Value) -> Result<V, Why> {
         match self.get(v)? {
@@ -3498,6 +3601,9 @@ impl<'a> Lower<'a> {
                 let v = inst.read(Reg::V(reg)).ok_or("an unread operand")?;
                 self.i32_of(v)
             }
+            // The newest wave of the POPS queue that has left: 0, every earlier one is
+            // ([`Lower::pops`]).
+            Operand::Const(POPS_EXITING) if super::scarlett_forms() => Ok(self.s.m.i32(0)),
             Operand::Const(c) => crate::resource::inline(c)
                 .map(|x| self.s.m.i32(x))
                 .ok_or("a special operand (vccz, execz, scc, lds_direct)"),
@@ -4123,6 +4229,14 @@ impl<'a> Lower<'a> {
             return Ok(some);
         }
         if !made.is_none_or(|b| self.all_lanes(b)) {
+            // Every lane that runs there has the same bit (a compare of values all lanes
+            // share, ANDed with EXEC): the lanes of this host wave answer for the console's.
+            if let Some(b) = made
+                && super::scarlett_forms()
+                && self.same_bit_where(m, b)
+            {
+                return Ok(some);
+            }
             need(made.unwrap_or(0));
             return Err("a lane mask exchanged where not every lane runs");
         }
@@ -4132,6 +4246,7 @@ impl<'a> Lower<'a> {
         let z = self.s.m.i32(0);
         Ok(self.s.m.cmp(at, pred::NE, both, z))
     }
+
 
     fn wave_wide(&mut self, b: usize, when: Bool) -> Result<V, Why> {
         const WHY: Why = "a wave-wide branch where not every lane runs";
@@ -4720,6 +4835,9 @@ impl<'a> Lower<'a> {
         if *gds {
             return Err("GDS");
         }
+        if self.s.geometry.is_some() {
+            return self.gs_lds(inst, b, i);
+        }
         let name = inst.name();
         let guard = self.guard(b, i)?;
         let c = self.cur;
@@ -4875,7 +4993,7 @@ impl<'a> Lower<'a> {
                     x
                 } else {
                     let old = match inst.read(Reg::V(reg)) {
-                        Some(v) => self.i32_of(v)?,
+                        Some(v) => self.kept_half(v)?,
                         None => self.s.m.i32(0),
                     };
                     let half = self.s.m.i32(0xFFFF);
@@ -5166,6 +5284,9 @@ impl<'a> Lower<'a> {
                     .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
                 Ok(())
             }
+            Fields::Sopp { .. } if name == "s_sendmsg" && self.s.geometry.is_some() => {
+                return self.gs_message(b, i).map_err(|why| unsupported(offset, why));
+            }
             Fields::Sopp { .. } => Ok(()),
             Fields::Smem { .. } => self.smem(inst, (b, i)),
             Fields::Valu(_) if name.starts_with("v_interp_") => self.interp(inst, (b, i)),
@@ -5176,9 +5297,7 @@ impl<'a> Lower<'a> {
             // program where its results are needed, and two trace programs
             // came out without their test that way.
             Fields::Image { .. } if name.starts_with("image_bvh") => {
-                return self
-                    .bvh(inst, b, i)
-                    .map_err(|why| unsupported(offset, why));
+                return self.bvh(inst, b, i).map_err(|why| unsupported(offset, why));
             }
             Fields::Image { .. } => self.image(inst, b, i),
             Fields::Buffer { .. } => self.buffer(inst, b, i),
@@ -6124,8 +6243,57 @@ impl<'a> Lower<'a> {
         };
         let (first, props, image, uav, used) = if let Some(kind) = unused {
             kind
+        } else if let Some((at, first)) = use_at {
+            let src = Source::Loaded { load: site, first };
+            let used = self.used_kind(&src);
+            let ui: &Inst = &self.x.p.blocks[at.0].insts[at.1];
+            let un = ui.name();
+            let uav = un.contains("store") || un.contains("atomic") || self.is_uav(&src);
+            let u = uav_bits(uav, false);
+            let (props, image) = match &ui.fields {
+                // A ray-tracing structure in a buffer of the host: read raw.
+                Fields::Image { .. } if un.starts_with("image_bvh") => ((11, 0), None),
+                Fields::Image { dim, .. } => {
+                    let kind = match dim {
+                        0 => 1,
+                        1 => 2,
+                        2 => 4,
+                        4 => 6,
+                        5 => 7,
+                        _ => return Err("an image dimension (cube or MSAA)"),
+                    };
+                    ((kind | u, 0x409), Some(kind))
+                }
+                Fields::Buffer { .. } => {
+                    // Untyped buffers (including structured buffers) are bound as
+                    // raw views by the host (`raw_window`), matching `buffer()`;
+                    // `getDimensions` below divides the byte count by `used.stride`.
+                    let props = if un.starts_with("buffer_load_format")
+                        || un.starts_with("buffer_store_format")
+                    {
+                        (10 | u, 0x409)
+                    } else {
+                        (11 | u, 0)
+                    };
+                    if used.is_some_and(|u| u.kind == ResourceType::Cbv) {
+                        self.stale.extend(inst.writes.iter().map(|w| w.1));
+                        return Err("a constant buffer's descriptor read as data");
+                    }
+                    (props, None)
+                }
+                // Read by scalar buffer loads alone: the raw view `smem` reads it through.
+                Fields::Smem { .. } if used.is_some_and(|u| u.kind == ResourceType::Srv) => {
+                    ((11, 0), None)
+                }
+                // A constant buffer: nothing of its descriptor is a number.
+                Fields::Smem { .. } => {
+                    self.stale.extend(inst.writes.iter().map(|w| w.1));
+                    return Err("a constant buffer's descriptor read as data");
+                }
+                _ => return Err("a scalar memory read as data"),
+            };
+            (first, props, image, uav, used)
         } else {
-        let Some((at, first)) = use_at else {
             // A descriptor kept per lane in VGPRs (`Resources::lane_copied`): the code only
             // copies its dwords and compares them, lane against first lane, and every load
             // that reaches those lanes reads one address. Each dword stands in as its place
@@ -6136,6 +6304,24 @@ impl<'a> Lower<'a> {
                 for k in 0..count {
                     let x = self.s.m.i32(a.offset / 4 + k);
                     self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+                return Ok(());
+            }
+            // Never used as a resource, and no twin load is: nothing tells
+            // the view's kind (a bindless entry the code only sizes). The
+            // host's descriptor-words table holds its dwords whatever the
+            // kind (`SLOT_WORDS`). Not for a program with a ray-tracing node
+            // test: what such a program reads as data is its structure's
+            // address, to walk the memory behind it, and ray tracing runs on
+            // the host's RT cores or not at all (#27, #28); it keeps its
+            // refusal.
+            if super::scarlett_forms() && self.in_view_heap(site) && self.x.res.bvh.is_empty() {
+                for k in 0..count {
+                    let reg = Reg::S(code + k as u8);
+                    if inst.write(reg).is_some_and(|v| self.is_read(v)) {
+                        let x = self.table_word(site, k)?;
+                        self.write(inst, reg, x, None);
+                    }
                 }
                 return Ok(());
             }
@@ -6180,7 +6366,10 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
-            if count <= 8 && count % 4 == 0 {
+            // 8-dword descriptors in non-BVH shaders are image descriptors
+            // (handled by `SLOT_WORDS` under `VICTORY_SCARLETT_FORMS=1`, or
+            // `MEASURED` / `ONLY_DATA` below), not paired 4-dword buffer views.
+            if count == 4 || (count == 8 && !self.x.res.bvh.is_empty()) {
                 let mut wrote = false;
                 for group in 0..count / 4 {
                     let first = (4 * group) as u8;
@@ -6205,66 +6394,28 @@ impl<'a> Lower<'a> {
                     return Ok(());
                 }
             }
-            if std::env::var_os("VICTORY_DESC_WHY").is_some() {
-                eprintln!(
-                    "DESC-WHY {:#x} {} scalar={:?} lane_copied={}",
-                    inst.machine.offset,
-                    inst.name(),
-                    address,
-                    self.x.res.lane_copied.contains(&site)
-                );
-            }
-            return Err("a descriptor read only as data");
-        };
-        let src = Source::Loaded { load: site, first };
-        let used = self.used_kind(&src);
-        let ui: &Inst = &self.x.p.blocks[at.0].insts[at.1];
-        let un = ui.name();
-        let uav = un.contains("store") || un.contains("atomic") || self.is_uav(&src);
-        let u = uav_bits(uav, false);
-        let (props, image) = match &ui.fields {
-            // A ray-tracing structure in a buffer of the host: read raw.
-            Fields::Image { .. } if un.starts_with("image_bvh") => ((11, 0), None),
-            Fields::Image { dim, .. } => {
-                let kind = match dim {
-                    0 => 1,
-                    1 => 2,
-                    2 => 4,
-                    4 => 6,
-                    5 => 7,
-                    _ => return Err("an image dimension (cube or MSAA)"),
-                };
-                ((kind | u, 0x409), Some(kind))
-            }
-            Fields::Buffer { .. } => {
-                // Untyped buffers (including structured buffers) are bound as
-                // raw views by the host (`raw_window`), matching `buffer()`;
-                // `getDimensions` below divides the byte count by `used.stride`.
-                let props = if un.starts_with("buffer_load_format")
-                    || un.starts_with("buffer_store_format")
-                {
-                    (10 | u, 0x409)
-                } else {
-                    (11 | u, 0)
-                };
-                if used.is_some_and(|u| u.kind == ResourceType::Cbv) {
-                    self.stale.extend(inst.writes.iter().map(|w| w.1));
-                    return Err("a constant buffer's descriptor read as data");
+            // An image the program only measures (it reads the size bits of a descriptor
+            // nothing samples): eight dwords are an image descriptor, taken here as 2D.
+            // shortcut: a 3D or array image would report depth or layers 1.
+            let src = Source::Loaded {
+                load: site,
+                first: 0,
+            };
+            let used = self.used_kind(&src);
+            if !MEASURED.get() || count != 8 || used.is_some_and(|u| u.kind != ResourceType::Srv)
+            {
+                if std::env::var_os("VICTORY_DESC_WHY").is_some() {
+                    eprintln!(
+                        "DESC-WHY {:#x} {} scalar={:?} lane_copied={}",
+                        inst.machine.offset,
+                        inst.name(),
+                        address,
+                        self.x.res.lane_copied.contains(&site)
+                    );
                 }
-                (props, None)
+                return Err(ONLY_DATA);
             }
-            // Read by scalar buffer loads alone: the raw view `smem` reads it through.
-            Fields::Smem { .. } if used.is_some_and(|u| u.kind == ResourceType::Srv) => {
-                ((11, 0), None)
-            }
-            // A constant buffer: nothing of its descriptor is a number.
-            Fields::Smem { .. } => {
-                self.stale.extend(inst.writes.iter().map(|w| w.1));
-                return Err("a constant buffer's descriptor read as data");
-            }
-            _ => return Err("a scalar memory read as data"),
-        };
-        (first, props, image, uav, used)
+            (0, (2, 0x409), Some(2), false, used)
         };
         let src = Source::Loaded { load: site, first };
         // AMD's DXIL compiler (`amdxc64.dll+0x861b9f`) dereferences null when
@@ -6360,6 +6511,18 @@ impl<'a> Lower<'a> {
             let rel = k.wrapping_sub(u32::from(first));
             match words.iter().find(|w| w.0 == rel) {
                 Some(&(_, x)) => self.write(inst, Reg::S(code + k as u8), x, None),
+                // The fields the host view has no value for (addresses,
+                // formats), as the descriptor-words table holds them.
+                None if super::scarlett_forms()
+                    && self.in_view_heap(site)
+                    && self.x.res.bvh.is_empty()
+                    && inst
+                        .write(Reg::S(code + k as u8))
+                        .is_some_and(|v| self.is_read(v)) =>
+                {
+                    let x = self.table_word(site, k)?;
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
                 None => {
                     if let Some(v) = inst.write(Reg::S(code + k as u8)) {
                         self.vals.insert(v, Val::Missing(OTHER));
@@ -6420,10 +6583,9 @@ impl<'a> Lower<'a> {
         let uav = used.is_some_and(|u| u.kind == ResourceType::Uav);
         let u = if uav { 0x1000 } else { 0 };
         match count {
-            // width (dwords 1-2), height (2), levels (3), depth (4)
-            8 if (1..5).any(read) && used.is_none_or(|u| u.dwords == 8) => {
-                Some((0, (2 | u, 0x409), Some(2), uav, used))
-            }
+            // 8-dword unused image descriptors flow through `SLOT_WORDS`
+            // (under `VICTORY_SCARLETT_FORMS=1`) or the `MEASURED` retry pass
+            // in `descriptor_data` so non-refused programs keep `ONLY_DATA`.
             // the record count
             4 if read(2) && used.is_none_or(|u| u.dwords == 4) => {
                 Some((0, (11 | u, 0), None, uav, used))
@@ -6880,6 +7042,25 @@ impl<'a> Lower<'a> {
                     .s
                     .sampler_range_handle(self.cur, lo, lo + args.len() as u32 - 1, index))
             }
+            Source::Phi { block, args }
+                if sampler
+                    && super::scarlett_forms()
+                    && args.iter().any(|a| matches!(a, Source::Constant(_))) =>
+            {
+                let (index, constants) = self.sampler_phi(*block, args)?;
+                let mut others = Vec::new();
+                for (words, picked) in constants {
+                    let h = self.handle(site, &Source::Constant(words), true, props)?;
+                    others.push((h, picked));
+                }
+                // The heap sampler where one is among the choices, else the first constant.
+                let main = match index {
+                    Some(index) => self.s.heap_handle(self.cur, index, true, false, props),
+                    None => others.remove(0).0,
+                };
+                self.dual_sampler = Some((main, others));
+                Ok(main)
+            }
             Source::Phi { block, args } => {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
@@ -6912,6 +7093,7 @@ impl<'a> Lower<'a> {
             }
         }
     }
+
 
     /// The heap index a descriptor phi picks. Each predecessor computes its
     /// heap index at its end and the join picks one with a phi; a
@@ -7322,6 +7504,9 @@ impl<'a> Lower<'a> {
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         Ok(self.s.m.bin(c, Bin::LShr, at, shift))
     }
+
+
+
 
     /// The heap index of the descriptor at dword `first` of what the scalar
     /// load at `load` reads, computed in the current block.
@@ -8088,9 +8273,11 @@ impl<'a> Lower<'a> {
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a mixed-precision result");
                 };
-                let old = match inst.read(Reg::V(reg)) {
-                    Some(o) => self.i32_of(o)?,
-                    None => self.s.m.i32(0),
+                // An old value with none of its own (a first interpolation half the second
+                // half recomputes) keeps zero, as in `write_half`.
+                let old = match inst.read(Reg::V(reg)).map(|o| self.i32_of(o)) {
+                    Some(Ok(o)) => o,
+                    _ => self.s.m.i32(0),
                 };
                 let h = self
                     .s
@@ -8492,26 +8679,28 @@ impl<'a> Lower<'a> {
 
     fn interp(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
         let Some(&interp) = self.interps.get(&site) else {
-            // The first half of a pair: its second half interpolates the
-            // attribute itself, so nothing needs this half's partial sum.
-            // But an f16 second half that writes the high half of the
-            // register this one wrote keeps the low half as it was (the
-            // console compiler reuses the register; the low half is not
-            // read), so the register needs a value: 0.
-            let name = inst.name();
-            if name == "v_interp_p1_f32" || name == "v_interp_p1ll_f16" {
-                let dst = match &inst.fields {
-                    Fields::Vintrp { dst, .. } => Some(*dst),
-                    Fields::Valu(v) => v.dst,
-                    _ => None,
-                };
-                if let Some(Operand::Vector { reg, .. }) = dst {
-                    let zero = self.s.m.i32(0);
-                    self.write(inst, Reg::V(reg), zero, None);
-                    return Ok(());
+            if !super::scarlett_forms() {
+                // The first half of a pair: its second half interpolates the
+                // attribute itself, so nothing needs this half's partial sum.
+                // But an f16 second half that writes the high half of the
+                // register this one wrote keeps the low half as it was (the
+                // console compiler reuses the register; the low half is not
+                // read), so the register needs a value: 0.
+                let name = inst.name();
+                if name == "v_interp_p1_f32" || name == "v_interp_p1ll_f16" {
+                    let dst = match &inst.fields {
+                        Fields::Vintrp { dst, .. } => Some(*dst),
+                        Fields::Valu(v) => v.dst,
+                        _ => None,
+                    };
+                    if let Some(Operand::Vector { reg, .. }) = dst {
+                        let zero = self.s.m.i32(0);
+                        self.write(inst, Reg::V(reg), zero, None);
+                        return Ok(());
+                    }
                 }
             }
-            return Err("the first half of an interpolation");
+            return Err(FIRST_HALF);
         };
         let name = inst.name();
         let (dst, src) = match &inst.fields {
@@ -8624,7 +8813,7 @@ impl<'a> Lower<'a> {
                 .find(|i| i.row == attribute.row && i.fp16)
                 .map(|i| {
                     let packs = if i.pack2 {
-                        input_packs(&self.x.native.io, &self.s.inputs)
+                        input_packs(&self.x.native.io, &with_dropped(&self.s.inputs, &self.x.dropped))
                     } else {
                         Vec::new()
                     };
@@ -8653,10 +8842,18 @@ impl<'a> Lower<'a> {
                 // per dword (`packed_half`); the host's are 32-bit floats.
                 let half = |l: &mut Self, h: u8| -> Result<Option<V>, Why> {
                     let src = if pack2 {
-                        packed_half(&l.s.inputs, &packs, attribute.row, h)
+                        packed_half(&with_dropped(&l.s.inputs, &l.x.dropped), &packs, attribute.row, h)
                     } else {
                         h.is_multiple_of(2).then_some((attribute.row, h / 2))
                     };
+                    // (a half of an input left out for a linked mesh shader:
+                    // one the program's own translation never reads)
+                    let held = |row: u8, ch: u8| {
+                        l.s.inputs.iter().any(|e| {
+                            e.row == Some(u32::from(row)) && ch >= e.col && ch < e.col + e.cols
+                        })
+                    };
+                    let src = src.filter(|&(row, ch)| held(row, ch) || l.x.dropped.is_empty());
                     match src {
                         Some((row, ch)) => total(l, row, ch).map(Some),
                         None => Ok(None),
@@ -8936,6 +9133,7 @@ impl<'a> Lower<'a> {
             dmask
         };
         let site = (b, i);
+        self.dual_sampler = None;
         let guard = self.guard(b, i)?;
         let c = self.cur;
         let (kind, coords) = match dim {
@@ -9109,9 +9307,23 @@ impl<'a> Lower<'a> {
             // width.
             let zero = self.s.m.f32(0);
             let mut vals = vec![zero; 4];
+            // A stand-in ([`super::stand_in`]): the plan's value in the
+            // output's own encoding, by the output's descriptor slot.
+            let slot = match src {
+                Source::Loaded { load, first } => match &self.x.p.blocks[load.0].insts[load.1].fields {
+                    Fields::Smem { offset, .. } => Some(*offset as u32 / 4 + u32::from(*first)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let planned = STORE_PLAN.with(|p| p.borrow_mut().as_mut().map(|p| p.bits(slot)));
             let mut packed = 0u8;
             for (ch, slot) in vals.iter_mut().enumerate() {
                 if (*dmask >> ch) & 1 == 0 {
+                    continue;
+                }
+                if let Some(bits) = planned {
+                    *slot = self.s.m.f32(bits[ch]);
                     continue;
                 }
                 // d16: two f16 channels per VGPR, low half first.
@@ -9297,15 +9509,23 @@ impl<'a> Lower<'a> {
                 // slice is not part of the coordinates here: the host's
                 // `calculateLOD` wants it undef (a 2D array's third
                 // coordinate, a 1D array's second and third).
+                let forms = super::scarlett_forms();
                 let (x0, x1, x2) = match kind {
-                    6 => (cs[0], fu, fu),
-                    7 => (cs[0], cs[1], fu),
+                    6 if forms => (cs[0], fu, fu),
+                    7 if forms => (cs[0], cs[1], fu),
                     _ => (cs[0], cs[1], cs[2]),
                 };
                 let Operand::Vector { reg, .. } = *data else {
                     return Err("an image result");
                 };
                 let f32t = self.s.t.f32;
+                // Spatial coordinates only: an array's slice is undef there
+                // ("out of bound coord must be undef").
+                if forms {
+                    for slot in cs.iter_mut().skip(spatial) {
+                        *slot = fu;
+                    }
+                }
                 for (k, ch) in (0..2u32).filter(|ch| dmask >> ch & 1 != 0).enumerate() {
                     let clamped = self.s.m.bool(ch == 0);
                     let lod = self.s.op(
@@ -9658,11 +9878,27 @@ impl<'a> Lower<'a> {
         } else {
             (0..4).filter(|ch| dmask >> ch & 1 != 0).collect()
         };
+        // A sampler control flow picks from the heap or as a static sampler: the same
+        // sample with the static one, and per channel the one picked (both run).
+        let others: Vec<(V, V)> = match self.dual_sampler.take() {
+            Some((main, others)) if gathered.is_none() => others
+                .into_iter()
+                .map(|(h, picked)| (self.s.m.recall(c, r, main, h), picked))
+                .collect(),
+            _ => Vec::new(),
+        };
         let mut xs = Vec::new();
         for ch in channels {
             let x = match gathered {
                 Some(g) => g[ch as usize],
-                None => self.s.m.extract(c, r, ch),
+                None => {
+                    let mut x = self.s.m.extract(c, r, ch);
+                    for &(r2, picked) in &others {
+                        let y = self.s.m.extract(c, r2, ch);
+                        x = self.s.m.select(c, picked, y, x);
+                    }
+                    x
+                }
             };
             xs.push(if *d16 {
                 // shortcut: d16 results are taken as floats (rounded to
@@ -10224,6 +10460,9 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+
+
+
     fn export(&mut self, b: usize, i: usize) -> Result<(), Why> {
         let e = *self
             .exports
@@ -10287,7 +10526,7 @@ impl<'a> Lower<'a> {
                 for high in [false, true] {
                     let h = 2 * ch + u8::from(high);
                     let src = if pack2 {
-                        packed_half(outputs, &packs, row, h)
+                        packed_half(&with_dropped(outputs, if primitive { &[] } else { &self.x.dropped }), &packs, row, h)
                     } else {
                         (!high).then_some((row, ch))
                     };
@@ -10577,10 +10816,13 @@ impl<'a> Lower<'a> {
                 .iter()
                 .any(|o| o.param & 0x80 == 0 && o.usage != Usage::Other(0) && u32::from(o.row) == r)
         };
+        // (outputs left out for a linked pixel shader count: the row is
+        // the title's)
         let free: std::collections::BTreeSet<u32> = self
             .s
             .outputs
             .iter()
+            .chain(&self.x.dropped)
             .filter(|o| o.kind == 0)
             .filter_map(|o| o.row)
             .filter(|&r| !named(r))
@@ -10935,6 +11177,18 @@ impl<'a> Lower<'a> {
                     (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => x,
                     (Some(Val::Missing(_)) | None, false)
                         if numbers && self.dead(arg, &mut Vec::new()) =>
+                    {
+                        self.s.m.i32(0)
+                    }
+                    // A lane mask over an edge no lane takes (the skip of an `s_cbranch_execz`
+                    // around code every arriving lane runs, a scalar register loaded inside and
+                    // read after the join as a number): no thread brings it, so it is no number.
+                    (Some(Val::Missing(_)) | None, false)
+                        if super::scarlett_forms()
+                            && self.read_phis.contains(&phi.value)
+                            && self.mask_data == MaskData::Console
+                            && (st.masks.contains_key(&arg) || st.highs.contains_key(&arg))
+                            && no_lane_takes(st, q, b) =>
                     {
                         self.s.m.i32(0)
                     }

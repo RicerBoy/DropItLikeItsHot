@@ -13,6 +13,7 @@ pub mod emit;
 pub mod gfx10;
 pub mod io;
 pub mod ir;
+pub mod merged;
 pub mod native;
 pub mod resource;
 pub mod spill;
@@ -45,6 +46,7 @@ pub enum ShaderError {
 pub fn sources() -> &'static [&'static str] {
     &[
         include_str!("bvh.rs"),
+        include_str!("bvh/reference.rs"),
         include_str!("dxbc.rs"),
         include_str!("dxil.rs"),
         include_str!("emit/bitcode.rs"),
@@ -56,23 +58,29 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/intersect.rs"),
         include_str!("emit/intersect_tests.rs"),
         include_str!("emit/lds_private.rs"),
+        include_str!("emit/link.rs"),
         include_str!("emit/lower.rs"),
         include_str!("emit/lower_tests.rs"),
         include_str!("emit/lower_wide16.rs"),
         include_str!("emit/mod.rs"),
         include_str!("emit/own_bits.rs"),
+        include_str!("emit/per_program.rs"),
         include_str!("emit/permlane_tests.rs"),
+        include_str!("emit/rayquery.rs"),
         include_str!("emit/rect.rs"),
         include_str!("emit/sampler.rs"),
+        include_str!("emit/scarlett.rs"),
         include_str!("emit/shader.rs"),
         include_str!("emit/sig_interp.rs"),
         include_str!("emit/sig_tests.rs"),
+        include_str!("emit/stand_in.rs"),
         include_str!("emit/threading.rs"),
         include_str!("emit/validator.rs"),
         include_str!("emit/valu_tests.rs"),
         include_str!("emit/waterfall_tests.rs"),
         include_str!("emit/wave.rs"),
         include_str!("emit/wave64_tests.rs"),
+        include_str!("emit/words.rs"),
         include_str!("gfx10/fields.rs"),
         include_str!("gfx10/mod.rs"),
         include_str!("gfx10/opcodes.rs"),
@@ -80,6 +88,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("io.rs"),
         include_str!("ir.rs"),
         include_str!("lib.rs"),
+        include_str!("merged.rs"),
         include_str!("native.rs"),
         include_str!("resource.rs"),
         include_str!("spill.rs"),

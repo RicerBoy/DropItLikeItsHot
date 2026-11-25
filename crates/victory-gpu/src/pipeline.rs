@@ -158,7 +158,9 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
-                let done = translate(&self.container);
+                // (named by its hash for `VICTORY_WAVE_DEEP_SKIPS_NOT`/`_ONLY` and
+                // `VICTORY_WAVE_WHY`'s lines: `victory_shader::emit::for_program`)
+                let done = victory_shader::emit::for_program(&self.hash, || translate(&self.container));
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
@@ -288,7 +290,8 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
 /// made" would be a dropped stage). One that cannot be made turns the
 /// builder off for the rest of the run.
 ///
-/// shortcut: and only with `VICTORY_BVH_BUILDER=1`, until a run has shown
+/// shortcut: and only with `VICTORY_BVH_BUILDER=1 VICTORY_RT_EMULATE=1`
+/// ([`builder_allowed`]), until a run has shown
 /// the whole builder and the host side of title memory by address
 /// (`memory.rs`) working on a card; nothing reads the structures before
 /// the programs that walk them translate.
@@ -471,12 +474,31 @@ pub(crate) fn builder_off(why: &'static str) {
     }
 }
 
+/// Whether a run may start the builder: `VICTORY_BVH_BUILDER=1` together
+/// with `VICTORY_RT_EMULATE=1`. With ray tracing off (the default, #27)
+/// the node test reads no structure, so building them only costs card
+/// time and stores into title memory (#30); the switch alone is ignored.
+/// It stays for comparing with the emulated test and, later, for
+/// capturing the builder's inputs for a host structure (#29).
+fn builder_allowed(builder: Option<&std::ffi::OsStr>, emulate: Option<&std::ffi::OsStr>) -> bool {
+    let on = |v: Option<&std::ffi::OsStr>| v.is_some_and(|v| v == "1");
+    on(builder) && on(emulate)
+}
+
 /// At a dispatch of a builder pipeline: whether the builder runs (see
 /// [`Builder`]).
 #[cfg(windows)]
 pub(crate) fn builder_runs() -> bool {
     static ALLOWED: OnceLock<bool> = OnceLock::new();
-    if !*ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
+    let allowed = *ALLOWED.get_or_init(|| {
+        let builder = std::env::var_os("VICTORY_BVH_BUILDER");
+        let allowed = builder_allowed(builder.as_deref(), std::env::var_os("VICTORY_RT_EMULATE").as_deref());
+        if !allowed && builder.as_deref().is_some_and(|v| v == "1") {
+            tracing::warn!("VICTORY_BVH_BUILDER=1 is ignored: ray tracing is off, nothing reads the structures (VICTORY_RT_EMULATE=1 to compare)");
+        }
+        allowed
+    });
+    if !allowed {
         #[cfg(feature = "diagnostics")]
         builder_census();
         return false;
@@ -575,6 +597,10 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// One with a shader of [`drop_shaders`]: never made on the host, its
+    /// draws and dispatches not run.
+    #[cfg(windows)]
+    dropped: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -584,6 +610,17 @@ const GRAPHICS_STAGES: [&str; 5] = ["vertex", "pixel", "domain", "hull", "geomet
 fn pipeline<'a>(this: This) -> &'a Pipeline {
     // SAFETY: the title passes one of our pipelines.
     unsafe { &*this.cast::<Pipeline>() }
+}
+
+/// The stages and hashes of title pipeline `this`, as `[mesh 0123..,
+/// pixel 4567..]` (diagnostics); "no pipeline" for none.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn shaders_of(this: This) -> String {
+    if this.is_null() {
+        return "no pipeline".to_owned();
+    }
+    let names: Vec<String> = pipeline(this).shaders.iter().map(|s| format!("{} {}", s.stage, s.hash)).collect();
+    format!("[{}]", names.join(", "))
 }
 
 /// List method: logs each pipeline's shaders the first time a list binds
@@ -623,6 +660,32 @@ pub(crate) fn making() -> u64 {
 /// (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+
+/// Shader hashes whose pipelines are dropped ([`drop_shaders`]).
+#[cfg(windows)]
+static DROPPED_SHADERS: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+
+/// Pipelines made with any of these shaders (16-digit hashes, the first 8
+/// bytes of the container's BLAKE3, as in the pipeline diagnostics) are not
+/// made on the host, and their draws and dispatches are not run; in every
+/// build, unlike `VICTORY_SKIP_PIPELINES`. Set once, before the title makes
+/// pipelines (the front end's `VICTORY_RT_OFF`); later sets are ignored.
+pub fn drop_shaders(hashes: std::collections::HashSet<String>) {
+    #[cfg(windows)]
+    let _ = DROPPED_SHADERS.set(hashes);
+    #[cfg(not(windows))]
+    let _ = hashes;
+}
+
+/// Pipelines made dropped ([`drop_shaders`]).
+pub static DROPPED_PIPELINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+fn dropped(shaders: &[Arc<Shader>]) -> bool {
+    DROPPED_SHADERS
+        .get()
+        .is_some_and(|d| shaders.iter().any(|s| d.contains(&s.hash)))
+}
 
 /// Shader hashes as printed in the pipeline diagnostics.
 #[cfg(windows)]
@@ -667,9 +730,15 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         .map(|shader| shader.hash.as_str())
 }
 
+/// Whether draws and dispatches of `this` are not run: skipped
+/// (`VICTORY_SKIP_PIPELINES`) or dropped ([`drop_shaders`]).
 #[cfg(windows)]
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
+    if this.is_null() {
+        return false;
+    }
+    let p = pipeline(this);
+    p.dropped || skipped_shader(&p.shaders).is_some()
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -682,6 +751,7 @@ pub(crate) fn note_drop(this: This) {
         let p = pipeline(this);
         skipped_shader(&p.shaders)
             .map(|hash| format!("skipped shader {hash}"))
+            .or_else(|| p.dropped.then(|| "ray tracing, off (VICTORY_RT_OFF)".to_owned()))
             .or_else(|| make::missing(&p.host))
     };
     if let Some(why) = why {
@@ -730,7 +800,13 @@ fn hand_out(
     #[cfg(windows)]
     let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
     #[cfg(windows)]
-    make::early(&host);
+    let dropped = dropped(&shaders);
+    #[cfg(windows)]
+    if dropped {
+        DROPPED_PIPELINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        make::early(&host);
+    }
     #[cfg(windows)]
     let builder = of_builder(&shaders);
     #[cfg(windows)]
@@ -747,6 +823,8 @@ fn hand_out(
         host,
         #[cfg(windows)]
         builder,
+        #[cfg(windows)]
+        dropped,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -1071,6 +1149,17 @@ mod tests {
             super::parse_skip_hashes(" 0123456789ABCDEF, 0123456789abcde, xyz, 0011223344556677,"),
             ["0123456789abcdef", "0011223344556677"]
         );
+    }
+
+    #[test]
+    fn the_builder_runs_only_with_the_emulated_node_test() {
+        use std::ffi::OsStr;
+        let one = Some(OsStr::new("1"));
+        assert!(super::builder_allowed(one, one));
+        assert!(!super::builder_allowed(one, None));
+        assert!(!super::builder_allowed(one, Some(OsStr::new("0"))));
+        assert!(!super::builder_allowed(None, one));
+        assert!(!super::builder_allowed(None, None));
     }
 
     use super::*;

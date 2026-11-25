@@ -8,6 +8,7 @@ mod doctor;
 mod inspect;
 #[cfg(windows)]
 mod prebuild;
+mod rt_off;
 mod run;
 mod shader;
 #[cfg(windows)]
@@ -217,7 +218,15 @@ fn main() -> Result<()> {
             execute,
             console,
             title_args: _,
-        } => run::run(&exe, unimplemented, strict, execute, console),
+        } => {
+            let result = run::run(&exe, unimplemented, strict, execute, console);
+            // The process's own end, as `main`'s Result maps it: Ok is 0,
+            // Err is 1. A title that ends the process itself logs its own
+            // line and never returns here.
+            let code = if result.is_ok() { 0 } else { 1 };
+            tracing::info!("runtime exit: code {code}");
+            result
+        }
         Command::Config => show_config(),
         Command::Doctor => doctor::run(),
     }

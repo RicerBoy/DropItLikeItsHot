@@ -1,5 +1,9 @@
 # Ray tracing in this fork: what the title does and what has been built
 
+Owner rule (2026-11-24): ray tracing runs on the RT cores (DXR) or it is
+off; the emulation below is the tests' reference only. The hardware path:
+[rt-hardware-path.md](rt-hardware-path.md).
+
 Status, 2026-11-25: **nothing is lit by ray tracing yet.** Most of the
 machinery translates and is unit-tested; it has not yet run end to end in the
 game. Everything here is off by default.
@@ -12,7 +16,22 @@ traversal ends at the root and every ray misses. The emulated test below is the
 unit tests' reference; `VICTORY_RT_EMULATE=1` brings it back in a run only to
 compare with the old behaviour (it is in the shader cache key). The builder
 (`VICTORY_BVH_BUILDER=1`) is kept for capturing its inputs for a host
-structure, not as a way to play.
+structure, not as a way to play: on its own the switch is ignored, it runs
+only together with `VICTORY_RT_EMULATE=1` (#30).
+
+The title has no setting of its own for this: its pause menu's Settings
+(control scheme, controller, gameplay, display, UI, camera, audio,
+accessibility) has no graphics mode or ray-tracing option (#30).
+
+Stand-ins (#30, from ScarlettPort, on by default; `=0` turns each off,
+and they stay off with `VICTORY_RT_EMULATE=1` unless set to `1`):
+`VICTORY_AMBIENT_STUB`
+makes the diffuse illumination's last pass
+(`indirect_diffuse_lighting:CS_ScreenProbes_TemporalResolve*`) write a grey
+floor (`VICTORY_AMBIENT_STUB_VALUE`, 0.1) and `VICTORY_SHADOWMASK_STUB`
+makes the ray-traced distant shadows write lit; the title's own programs
+translated with every image store writing the constant in the output's own
+encoding (`crates/victory-shader/src/emit/stand_in.rs`).
 
 ## What the title does
 
@@ -93,7 +112,8 @@ has created and how many of them the host has.
 - With `VICTORY_BVH_BUILDER=1` the builder still stays off in a real run: a few
   of its pipelines are refused by the host (they still ask for 64-lane waves on
   a 32-lane GPU) or do not translate.
-- Five shadow-mask trace programs do not translate yet.
+- Five shadow-mask trace programs (`CS_TraceShadowRays_*`) do not translate yet;
+  every refused program, ranked, is in docs/translator-refusals.md.
 - An access to a title page that has no host copy is lost (a read gives zero, a
   store is dropped).
 - Not publicly documented, and assumed: the instruction's rounding, the order

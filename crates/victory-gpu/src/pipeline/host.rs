@@ -472,6 +472,7 @@ impl HostPipeline {
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_VIEWS
+                            || slot == victory_shader::emit::SLOT_WORDS
                             || slot == victory_shader::emit::SLOT_MEMORY
                     };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
@@ -565,6 +566,7 @@ impl HostPipeline {
             let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
             let made = super::library::pipeline(
                 &name,
+                "compute",
                 // SAFETY: the description points at live data.
                 |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
                 // SAFETY: as above.
@@ -767,6 +769,7 @@ impl HostPipeline {
             }
             super::library::pipeline(
                 name,
+                "graphics",
                 // SAFETY: the description points at live data.
                 |library, name| unsafe { library.LoadGraphicsPipeline(name, desc) },
                 // SAFETY: as above.
@@ -852,6 +855,7 @@ fn stream_pipeline<S>(
     device: &ID3D12Device,
     stream: &mut S,
     name: Option<&str>,
+    kind: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
@@ -864,6 +868,7 @@ fn stream_pipeline<S>(
     match name {
         Some(name) => super::library::pipeline(
             name,
+            kind,
             // SAFETY: as above.
             |library, name| unsafe { library.LoadPipeline(name, &desc) },
             create,
@@ -925,13 +930,13 @@ fn graphics_depth_bounds_pipeline(
     };
     if d.GS.pShaderBytecode.is_null() {
         let mut stream = base;
-        stream_pipeline(device, &mut stream, Some(name))
+        stream_pipeline(device, &mut stream, Some(name), "graphics")
     } else {
         let mut stream = StreamGs {
             base,
             gs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, d.GS),
         };
-        stream_pipeline(device, &mut stream, Some(name))
+        stream_pipeline(device, &mut stream, Some(name), "graphics")
     }
 }
 
@@ -1042,7 +1047,7 @@ fn mesh_pipeline(
             ),
         };
         finish(&mut stream);
-        stream_pipeline(device, &mut stream, name)
+        stream_pipeline(device, &mut stream, name, "mesh")
     } else {
         let mut stream = Stream {
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
@@ -1061,7 +1066,7 @@ fn mesh_pipeline(
             ),
         };
         finish(&mut stream);
-        stream_pipeline(device, &mut stream, name)
+        stream_pipeline(device, &mut stream, name, "mesh")
     }
 }
 
@@ -1212,8 +1217,10 @@ fn bounds_pipeline(
         pPipelineStateSubobjectStream: stream.as_mut_ptr().cast(),
     };
     let device = device.cast::<ID3D12Device2>()?;
+    let kind = if ms.pShaderBytecode.is_null() { "graphics" } else { "mesh" };
     super::library::pipeline(
         name,
+        kind,
         // SAFETY: the stream holds whole subobjects pointing at live data.
         |library, name| unsafe { library.LoadPipeline(name, &desc) },
         // SAFETY: as above.

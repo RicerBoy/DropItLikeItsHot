@@ -1,5 +1,7 @@
-//! DXIL emission (decision 0003, step 3): a console vertex, pixel, compute
-//! or mesh shader as a PC DXIL container (SM 6.6) that host D3D12 accepts.
+//! DXIL emission (decision 0003, step 3): a console vertex, pixel, compute,
+//! mesh or geometry shader as a PC DXIL container (SM 6.6) that host D3D12
+//! accepts. (A geometry program's export half runs as the vertex variant its
+//! vertex container carries: `export_half`.)
 //! Compute shaders keep the console's thread-group size; one that depends
 //! on the lane layout (cross-lane operations) declares the console's wave
 //! size (`WaveSize`), so the host device must support it.
@@ -89,16 +91,20 @@ mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod lds_private;
+pub mod link;
 mod lower;
 mod own_bits;
+mod per_program;
 #[cfg(all(test, windows))]
 mod permlane_tests;
+mod rayquery;
 mod rect;
 mod sampler;
 mod shader;
 mod sig_interp;
 #[cfg(test)]
 mod sig_tests;
+pub mod stand_in;
 mod threading;
 #[cfg(windows)]
 pub mod validator;
@@ -109,6 +115,7 @@ mod waterfall_tests;
 #[cfg(all(test, windows))]
 mod wave64_tests;
 mod wave;
+pub mod words;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
@@ -122,11 +129,14 @@ pub use lower::{host_max_wave, set_host_max_wave};
 pub fn translation_limits() -> [u32; 2] {
     [lower::host_max_wave(), shader::view_heap_limit()]
 }
+pub use per_program::{deep_skips_allowed, for_program, wave64_retried};
+pub use rayquery::{State as RayQueryState, VectorState as RayQueryVector, committed, nearest_hit, nearest_hit_cs, ray_flags};
 pub use rect::rect_list_gs;
 pub use shader::{
     HEAP_MARKS_DWORDS, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_ADDRESSES, SLOT_FAULTS,
     SLOT_HEAP_MARKS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_STRIDES_DWORDS, SLOT_VIEWS,
-    SLOT_VIEWS_COUNT, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_VIEWS_COUNT, SLOT_WORDS, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_VIEW_ADDRESS,
+    USER_VIEW_BIAS,
     set_view_heap_limit, view_heap_limit,
     portable_heap,
 };
@@ -205,6 +215,53 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             None => v.parse().ok(),
         });
     parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
+}
+
+/// `VICTORY_SCARLETT_FORMS=1`: the translation forms ported from ScarlettPort
+/// (ZigZagBoi1/ScarlettPort, `runtime/victory`, #33). Off by default, and then
+/// every program translates exactly as before; on, more programs translate:
+/// - a merged ES-GS stage's geometry half as a host geometry shader
+///   (`crate::merged`, `io::Geometry`) and its export half as its vertex
+///   variant ([`export_half`]);
+/// - view-heap descriptors read as numbers, from the host's descriptor-words
+///   table ([`SLOT_WORDS`], [`words`]; not in a program with a ray-tracing
+///   node test);
+/// - wave64 forms on 32-lane hosts: values proved alike in all lanes of a
+///   wave through loops, LDS reads and the wave number (`lane_uniform`), a
+///   lane bit every running lane shares (`same_bit_where`), a lane mask as
+///   the number the scalar code computes (`mask_as_number`), the f16 wave sum
+///   of the lanes that run (`half_sum_here`), lane masks over an edge no lane
+///   takes;
+/// - whole-wave sections whose tails the branches share ([`ir::with_section_tails`]);
+/// - primitive-ordered pixel shading read as no overlap, the junk half of an
+///   f16 interpolation's first half, a sampler picked by control flow among a
+///   static one and the heap, `calculateLOD` of arrays, one interpolation
+///   mode per signature row.
+///
+/// Part of the translation: the shader cache keys on it (`victory-gpu`).
+pub fn scarlett_forms() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SCARLETT_FORMS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_scarlett_forms(std::env::var("VICTORY_SCARLETT_FORMS").ok().as_deref()))
+}
+
+/// `VICTORY_SCARLETT_FORMS`'s value: on for `1`. In unit tests on unless it
+/// is `0`, so the tests cover the forms (run them with `=0` for the default).
+fn parse_scarlett_forms(value: Option<&str>) -> bool {
+    match value.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => cfg!(test),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`scarlett_forms`], for its thread only.
+    pub(crate) static TEST_SCARLETT_FORMS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `VICTORY_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
@@ -389,22 +446,16 @@ fn link_for(
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    translate_code(container, None)
+}
+
+/// [`translate`] with `code` in place of the program's own when given.
+fn translate_code(container: &[u8], code: Option<Vec<u8>>) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
-    let dxil = c
-        .part(FourCC::DXIL)
-        .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
-        .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
-            )
-        })
-        .ok_or(ShaderError::Unsupported {
-            offset: 0,
-            what: "a container without a vertex, pixel, compute or mesh program",
-        })?;
+    let mut native = main_program(&c)?;
+    if let Some(code) = code {
+        native.code = code;
+    }
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
@@ -413,6 +464,31 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     let io = io::raise(&p, &native)?;
     let st = st?;
     emit(&c, &native, &p, &st, &io, &res)
+}
+
+/// The program of a container that [`translate`] translates: its vertex,
+/// pixel, compute or mesh program.
+fn main_program(c: &Container) -> Result<NativeProgram, ShaderError> {
+    let dxil = c
+        .part(FourCC::DXIL)
+        .ok_or(ShaderError::Malformed("no DXIL part"))?;
+    // (a geometry program, the half of a merged ES-GS stage after the
+    // handover: [`scarlett_forms`])
+    let geometry = scarlett_forms();
+    crate::native_programs(dxil.data)?
+        .into_iter()
+        .find(|p| {
+            matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms)
+                || geometry && p.stage == HwStage::Gs
+        })
+        .ok_or(ShaderError::Unsupported {
+            offset: 0,
+            what: if geometry {
+                "a container without a vertex, pixel, compute, mesh or geometry program"
+            } else {
+                "a container without a vertex, pixel, compute or mesh program"
+            },
+        })
 }
 
 /// Emits a program whose earlier stages already ran.
@@ -424,7 +500,7 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
-    let original = emit_once(c, native, p, st, io, res);
+    let original = emit_measured(c, native, p, st, io, res);
     // Retry unsupported programs only. Threading can separate an unknown
     // register value from its apparent use on a mutually exclusive path.
     if !matches!(original, Err(ShaderError::Unsupported { .. })) {
@@ -438,7 +514,27 @@ pub fn emit(
     let st = structure::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    emit_once(c, native, &p, &st, &io, &res)
+    emit_measured(c, native, &p, &st, &io, &res)
+}
+
+/// [`emit_once`], and where it is refused for a descriptor load no
+/// instruction uses, once more with eight-dword such loads taken for 2D
+/// images ([`lower::with_measured_descriptors`]): programs that translated
+/// before come out as they did.
+fn emit_measured(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    match emit_once(c, native, p, st, io, res) {
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
+            lower::with_measured_descriptors(|| emit_once(c, native, p, st, io, res))
+        }
+        r => r,
+    }
 }
 
 /// One emission attempt: `emit_program` plus the wave64-on-wave32 and
@@ -453,7 +549,30 @@ fn emit_once(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
+    if native.stage == HwStage::Es && scarlett_forms() {
+        return export_half(c, io);
+    }
     let original = emit_program(c, native, p, st, io, res);
+    // Whole-wave sections whose ends the branches share, copied into each branch
+    // ([`ir::with_section_tails`]): the whole of what follows, on that program.
+    let tails = (scarlett_forms() && matches!(&original, Err(ShaderError::Unsupported { .. })))
+        .then(|| ir::with_section_tails(p))
+        .flatten();
+    let original = match tails {
+        Some(q) => {
+            if let Ok(qst) = structure::structure(&q)
+                && let Ok(qio) = io::raise(&q, native)
+                && let Ok(qres) = resource::track(&q, &native.layout, native.stage, Some(&qst))
+                && let Ok(shader) = emit(c, native, &q, &qst, &qio, &qres)
+            {
+                return Ok(shader);
+            }
+            // (the lowering's notes are this program's again)
+            lower::take_needs();
+            emit_program(c, native, p, st, io, res)
+        }
+        None => original,
+    };
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out
@@ -469,11 +588,14 @@ fn emit_once(
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
     if stuck && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
         let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+        // (each line names the program by its hash, when the caller gave it: [`for_program`])
+        let program = per_program::current();
+        let hash = program.as_deref().unwrap_or("?");
         let report = |what: &str, r: &Result<(HostShader, Option<u32>), ShaderError>| {
             if why {
                 match r {
-                    Ok((_, wave)) => eprintln!("WAVE64-RETRY {what}: wave {wave:?}"),
-                    Err(e) => eprintln!("WAVE64-RETRY {what}: {e}"),
+                    Ok((_, wave)) => eprintln!("WAVE64-RETRY #{hash} {what}: wave {wave:?}"),
+                    Err(e) => eprintln!("WAVE64-RETRY #{hash} {what}: {e}"),
                 }
             }
         };
@@ -491,7 +613,7 @@ fn emit_once(
             Ok(()) => true,
             Err((offset, what)) => {
                 if why {
-                    eprintln!("WAVE64-RETRY local waves: not the allocation idiom at {offset:#x}: {what}");
+                    eprintln!("WAVE64-RETRY #{hash} local waves: not the allocation idiom at {offset:#x}: {what}");
                 }
                 false
             }
@@ -533,8 +655,13 @@ fn emit_once(
                 // Every skip left out that the code after it cannot see
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
                 // lane runs, where the two host waves can exchange.
-                // (`VICTORY_WAVE_DEEP_SKIPS=0` and `VICTORY_WAVE_WIDE=0` turn the two off.)
-                let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+                // (`VICTORY_WAVE_DEEP_SKIPS=0` and `VICTORY_WAVE_WIDE=0` turn the two off;
+                // `VICTORY_WAVE_DEEP_SKIPS_NOT` and `_ONLY` the first for some programs:
+                // [`deep_skips_allowed`].)
+                let deep_on = deep_skips_allowed(program.as_deref());
+                if why && !deep_on {
+                    eprintln!("WAVE64-RETRY #{hash} without skips, scalars followed: off for this program");
+                }
                 let deep = if deep_on { form(ir::without_skips(p, true)) } else { None };
                 if let Some((p, st, io, res)) = &deep {
                     let again = emit_program(c, native, p, st, io, res);
@@ -648,6 +775,51 @@ fn emit_once(
         other => other,
     };
     original.map(|(shader, _)| shader)
+}
+
+/// The export half of a merged ES-GS stage (`HwStage::Es`, raised as `io`) on the host: the
+/// vertex variant its container carries beside it (the console compiler's same vertex shader
+/// for use without a geometry stage), whose outputs the host's geometry stage reads by
+/// register as the console's reads the export half's LDS dwords (`4 * register +
+/// component`). Refused unless the vertex variant exports every dword the export half
+/// writes.
+/// shortcut: that the two variants compute the same values is taken from the compiler (one
+/// HLSL function, compiled twice); only where they put them is checked.
+fn export_half(c: &Container, io: &io::Io) -> Result<HostShader, ShaderError> {
+    let unsupported = |what| ShaderError::Unsupported { offset: 0, what };
+    let dxil = c.part(FourCC::DXIL).ok_or(ShaderError::Malformed("no DXIL part"))?;
+    let vs = crate::native_programs(dxil.data)?
+        .into_iter()
+        .find(|p| p.stage == HwStage::Vs)
+        .ok_or(unsupported("an export program without its vertex variant"))?;
+    let p = crate::spill::build(&vs)?;
+    let raised = io::raise(&p, &vs)?;
+    let outputs = match c.part(FourCC::OSG1) {
+        Some(part) => signature(part.data)?,
+        None => Vec::new(),
+    };
+    let position = outputs.iter().find(|e| e.kind == 3).and_then(|e| e.row);
+    let mut exported = std::collections::HashSet::new();
+    for e in &raised.exports {
+        let row = match e.target {
+            io::Target::Position(0) => position,
+            io::Target::Param { row, .. } => Some(u32::from(row)),
+            _ => None,
+        };
+        if let Some(row) = row {
+            for (ch, v) in e.values.iter().enumerate() {
+                if v.is_some() && !e.compressed {
+                    exported.insert(4 * row + ch as u32);
+                }
+            }
+        }
+    }
+    if io.es_dwords.iter().any(|d| !exported.contains(d)) {
+        return Err(unsupported("an export program dword its vertex variant does not export"));
+    }
+    let st = structure::structure(&p);
+    let res = resource::track(&p, &vs.layout, vs.stage, st.as_ref().ok())?;
+    emit(c, &vs, &p, &st?, &raised, &res)
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
@@ -768,6 +940,18 @@ fn emit_program(
             mode
         });
     }
+    // A geometry shader's inputs carry the modes of the vertex outputs
+    // they link with (as `emit_program` declares those).
+    if native.stage == HwStage::Gs {
+        for e in &mut inputs {
+            e.interp = match (e.kind, e.comp) {
+                (3, _) => 4,
+                (0 | 6 | 7, 9) => 2,
+                (0, _) => 1,
+                _ => 0,
+            };
+        }
+    }
     // With a conservative depth output (SV_DepthLessEqual, GreaterEqual) DXIL
     // wants the position centroid (or per sample), as DXC declares it then.
     if pixel && outputs.iter().any(|e| matches!(e.kind, 18 | 19)) {
@@ -830,6 +1014,24 @@ fn emit_program(
         }
         _ => 0,
     };
+    // Linked to a pixel shader ([`link`]): only the arbitrary mesh outputs
+    // or pixel inputs it reads. (The dropped ones still count where the
+    // lowering lays out the title's rows: 16-bit packing, unnamed rows.)
+    let mut dropped = Vec::new();
+    if let Some(keep) = link::kept() {
+        let kept = |e: &container::SigElement| e.kind != 0 || keep.iter().any(|k| k.names(&e.name, e.index));
+        match native.stage {
+            HwStage::Ms => {
+                let (k, d): (Vec<_>, Vec<_>) = outputs.into_iter().partition(kept);
+                (outputs, dropped) = (k, d);
+            }
+            HwStage::Ps => {
+                let (k, d): (Vec<_>, Vec<_>) = inputs.into_iter().partition(kept);
+                (inputs, dropped) = (k, d);
+            }
+            _ => {}
+        }
+    }
     let l = lower::lower(&lower::Parts {
         native,
         p,
@@ -840,6 +1042,7 @@ fn emit_program(
         outputs,
         prims,
         mesh_stride,
+        dropped,
     })?;
     let wave_size = l.wave_size;
     let shader = HostShader {
@@ -1041,6 +1244,7 @@ mod tests {
             assert_eq!(parse_loop_limit(Some(bad)), LOOP_LIMIT, "{bad:?}");
         }
     }
+
     use super::container::SigElement;
     #[cfg(windows)]
     use super::shader::Shader;
@@ -1203,6 +1407,100 @@ mod tests {
         }
     }
 
+    /// A geometry program as the voxelizer's: an input dword read through
+    /// its vertex's LDS offset (v0's high half: vertex 1), output dwords
+    /// written at the invocation's base, then an emit and a cut.
+    fn geometry_program(writes: &[u32]) -> (Vec<u8>, NativeProgram) {
+        let mut words = vec![
+            0x2C06_0090u32, // v_lshrrev_b32 v3, 16, v0
+            0x3406_0682,    // v_lshlrev_b32 v3, 2, v3
+            0xD8D8_0010,
+            0x0400_0003, // ds_read_b32 v4, v3 offset:16
+            0x7E0C_0280, // v_mov_b32 v6, 0
+        ];
+        words.extend_from_slice(writes);
+        words.extend([
+            0xBF90_0022, // s_sendmsg sendmsg(MSG_GS, GS_OP_EMIT, 0)
+            0xBF90_0012, // s_sendmsg sendmsg(MSG_GS, GS_OP_CUT, 0)
+            0xBF81_0000, // s_endpgm
+        ]);
+        let native = NativeProgram {
+            stage: HwStage::Gs,
+            wave64: true,
+            vgprs: 8,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Gs(crate::native::GeometryIo {
+                max_vertices: 1,
+                vertex_dwords: 8,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let el = |name: &str, kind, row, cols| SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp: 0,
+            row: Some(row),
+            col: 0,
+            cols,
+            usage: (1 << cols) - 1,
+            half: false,
+            packed: false,
+        };
+        let isg1 = container::signature(&[el("SV_Position", 3, 0, 4), el("TEXCOORD", 0, 1, 2)], true);
+        let osg1 = container::signature(&[el("SV_Position", 3, 0, 4), el("TEXCOORD", 0, 1, 1)], false);
+        let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+        (bytes, native)
+    }
+
+    #[test]
+    fn a_geometry_program_becomes_a_geometry_shader() {
+        let (bytes, native) = geometry_program(&[
+            0xD834_0010,
+            0x0000_0406, // ds_write_b32 v6, v4 offset:16 (TEXCOORD.x)
+            0xD834_0000,
+            0x0000_0406, // ds_write_b32 v6, v4 (SV_Position.x)
+            0xD834_0004,
+            0x0000_0406, // ds_write_b32 v6, v4 offset:4 (SV_Position.y)
+            0xD834_0008,
+            0x0000_0406, // ds_write_b32 v6, v4 offset:8 (SV_Position.z)
+            0xD834_000C,
+            0x0000_0406, // ds_write_b32 v6, v4 offset:12 (SV_Position.w)
+        ]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = crate::spill::build(&native).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let g = io.geometry.as_ref().unwrap();
+        assert_eq!(g.messages.len(), 2);
+        assert_eq!(g.writes.iter().map(|w| w.1[0].0).collect::<Vec<_>>(), [4, 0, 1, 2, 3]);
+        let out = emit(&c, &native, &p, &st, &io, &res).unwrap();
+        assert_eq!(out.stage, HwStage::Gs);
+        let host = Container::parse(&out.dxil).unwrap();
+        // Program version: geometry (2), shader model 6.6.
+        assert_eq!(host.part(FourCC::DXIL).unwrap().data[..4], [0x66, 0, 2, 0]);
+        let sig = |f| signature(host.part(f).unwrap().data).unwrap();
+        assert_eq!(sig(FourCC::ISG1).len(), 2);
+        assert_eq!(sig(FourCC::OSG1).len(), 2);
+        #[cfg(windows)]
+        if let Ok(mut v) = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut out.dxil.clone()).unwrap();
+        }
+    }
+
+    #[test]
+    fn geometry_outputs_for_another_vertex_are_refused() {
+        // Dword 8 is vertex 1's, written before the first emit.
+        let (_, native) = geometry_program(&[0xD834_0020, 0x0000_0406]); // ds_write_b32 v6, v4 offset:32
+        let p = crate::spill::build(&native).unwrap();
+        let e = io::raise(&p, &native).unwrap_err();
+        assert!(e.to_string().contains("another vertex"), "{e}");
+    }
     /// A wave64 compute program that writes only EXEC's high dword
     /// (`s_mov_b32 exec_hi, 0`) before a vector instruction. The new mask was
     /// opaque and keyed by the unchanged low dword, so building its lane bit
@@ -1918,6 +2216,7 @@ mod tests {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh_stride: 0,
+            dropped: Vec::new(),
         })
         .unwrap();
         #[cfg(windows)]
@@ -2119,6 +2418,7 @@ mod tests {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh_stride: 0,
+            dropped: Vec::new(),
         })
         .unwrap();
         let mut dxil = l.dxil;
@@ -2339,6 +2639,124 @@ mod barycentric_tests {
         let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
         let io = io::raise(&p, &native)?;
         emit(&c, &native, &p, &st, &io, &res)
+    }
+
+    /// Unread inputs take the title's `PSV0` mode: a float TEXCOORD0 (row 0,
+    /// xyz) packed with a uint COLOR0 (row 0, w) is constant in the title, so
+    /// it is in the translation too, not linear ("signature element ... has
+    /// interpolation mode that differs from another element packed into the
+    /// same row").
+    #[test]
+    fn a_linked_pixel_shader_declares_only_what_it_reads() {
+        let [e0, e1] = exp_mrt0(2);
+        let words = [
+            0xC808_0000, // v_interp_p1_f32 v2, v0, attr0.x
+            0xC809_0001, // v_interp_p2_f32 v2, v1, attr0.x
+            e0,
+            e1,
+            S_ENDPGM,
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ps {
+                inputs: vec![PsInput {
+                    usage: Usage::Generic,
+                    row: 0,
+                    mask: 0b1111,
+                    attr: 0,
+                    flat: false,
+                    fp16: false,
+                    pack2: false,
+                    row2: 0,
+                }],
+                input_addr: PERSP_CENTER,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let mut unread = element("TEXCOORD", 0, 1);
+        unread.index = 1;
+        let mut target = element("SV_Target", 16, 0);
+        target.usage = 15;
+        let isg1 = container::signature(&[element("TEXCOORD", 0, 0), unread], true);
+        let osg1 = container::signature(&[target], false);
+        let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, None).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let go = || emit(&c, &native, &p, &st, &io, &res);
+        let own = go().unwrap();
+        assert_eq!(parts(&own).1.len(), 2);
+        let reads = link::pixel_reads(&own).unwrap();
+        assert_eq!(reads, [link::Semantic::new("texcoord", 0)]);
+        let linked = link::with_keep(&reads, go).unwrap();
+        let ins = parts(&linked).1;
+        assert_eq!(ins.len(), 1, "{ins:?}");
+        assert_eq!((ins[0].index, ins[0].row), (0, Some(0)));
+        validate(&linked);
+        // An input it reads cannot be left out.
+        assert!(link::with_keep(&[], go).is_err());
+    }
+
+    #[test]
+    fn unread_inputs_keep_the_title_mode() {
+        let [e0, e1] = exp_mrt0(2);
+        let words = [0x7E04_02F2, e0, e1, 0xBF81_0000]; // v_mov_b32 v2, 1.0
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ps {
+                inputs: vec![],
+                input_addr: PERSP_CENTER,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let mut tex = element("TEXCOORD", 0, 0);
+        (tex.cols, tex.interp) = (3, 1);
+        let mut color = element("COLOR", 0, 0);
+        (color.col, color.cols, color.comp, color.interp) = (3, 1, 5, 1);
+        let mut target = element("SV_Target", 16, 0);
+        target.usage = 15;
+        let ins = [tex, color];
+        let isg1 = container::signature(&ins, true);
+        let osg1 = container::signature(std::slice::from_ref(&target), false);
+        let psv0 = container::psv(&container::Psv {
+            stage: 0,
+            flag: false,
+            inputs: &ins,
+            outputs: std::slice::from_ref(&target),
+            prims: &[],
+            mesh: None,
+            geometry: None,
+            bindings: &[],
+            threads: [0; 3],
+            wave_size: None,
+        });
+        let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1), (FourCC::PSV0, &psv0)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, None).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let shader = emit(&c, &native, &p, &st, &io, &res).unwrap();
+        let out = Container::parse(&shader.dxil).unwrap();
+        let modes = psv_interps(out.part(FourCC::PSV0).unwrap().data, true).unwrap();
+        assert_eq!(modes.get(&(true, 0, 0, 0)), Some(&1));
+        assert_eq!(modes.get(&(true, 0, 3, 0)), Some(&1));
+        assert_eq!(modes.len(), 2);
+        validate(&shader);
     }
 
     /// The translation's `SFI0` features and `ISG1` rows.
@@ -2648,6 +3066,26 @@ mod barycentric_tests {
         if ran == 0 {
             eprintln!("no SM 6.6 host with barycentrics; GPU checks skipped");
         }
+    }
+
+    /// An f16 interpolation's first half keeps no value of its own (the second half writes
+    /// another VGPR and recomputes it). A `v_fma_mixlo_f16` into that VGPR keeps its high
+    /// half: zero then, as for other 16-bit writes, and the program translates.
+    /// Eight of the title's deferred material pixel programs do this.
+    #[test]
+    fn mixlo_over_an_f16_first_interpolation_half() {
+        let [e0, e1] = exp_mrt0(4);
+        let words = [
+            0xD742_0003, 0x0002_0000, // v_interp_p1ll_f16 v3, v0, attr0.x
+            0xD75A_0002, 0x040E_0200, // v_interp_p2_f16 v2, v1, attr0.x, v3
+            0xCC21_0003, 0x0A02_0502, // v_fma_mixlo_f16 v3, v2, v2, 0
+            0x7E08_1703,              // v_cvt_f32_f16 v4, v3
+            e0,
+            e1,
+            0xBF81_0000,
+        ];
+        let shader = pixel_with_half(&words, PERSP_CENTER, true).unwrap();
+        validate(&shader);
     }
 
     /// Both: the attribute is interpolated and J is used as a value.

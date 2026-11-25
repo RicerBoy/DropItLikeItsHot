@@ -146,12 +146,14 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         tracing::warn!(path = name, %error, "dstorage: opening a file failed");
         return from_win32(&error);
     }
-    let kept = name.clone();
+    let kept = (walls_trace() > 0).then(|| name.clone());
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file });
-    WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).push((file as usize, kept));
+    if let Some(kept) = kept {
+        WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).push((file as usize, kept));
+    }
     put(out, file)
 }
 
@@ -458,6 +460,7 @@ impl Scheduler {
 /// every read request that fails, with its file; 2: for every request (the
 /// list of a launch's reads, by file and offset, is what a launch with the
 /// first room's walls and one without are compared by).
+/// fxceless/victory-fork 310c6eb.
 fn walls_trace() -> u8 {
     static ON: OnceLock<u8> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -465,8 +468,9 @@ fn walls_trace() -> u8 {
     })
 }
 
-/// The files opened, by the address of our file object, with their paths
-/// (for the walls trace: a request names its file by that address).
+/// The files opened while the walls trace is on, by the address of our
+/// file object, with their paths (a request names its file by that
+/// address).
 static WALLS_FILES: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
 
 /// The walls trace's line for a request that is done.
@@ -875,9 +879,25 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
-            .or_else(|hr| copy_through_buffer(request, size, hr))
-            .map_err(|hr| fail(hr, "copying"));
+        // A file read into a title address is the kernel's write, and the
+        // kernel does not fault into the GPU side's guard: a block guarded
+        // again between `kernel_will_write` and the read (the guard over all
+        // the views of a page protects other views from other threads) made
+        // the read fail with ERROR_INVALID_USER_BUFFER, and the title stops
+        // at the failed request (runs amd-C and amd-C2, seconds after the
+        // world's first frame). It is read beside and copied in: our copy
+        // faults into the guard like the title's own writes.
+        let bounce = options & (PAGE_DESTINATION | MEMORY_SOURCE) == 0;
+        return into_destination(request, size, |out| {
+            if !bounce {
+                return read_into(request, out).map(|()| size);
+            }
+            let mut data = vec![0; size];
+            read_into(request, &mut data)?;
+            out.copy_from_slice(&data);
+            Ok(size)
+        })
+        .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
@@ -1009,74 +1029,6 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
 /// Nanoseconds workers spent reading files, for the debug summary.
 static READING: AtomicU64 = AtomicU64::new(0);
 
-/// Fills `out` (the source size) from the request's file or memory.
-/// A plain read into a title address that the kernel refused because the
-/// destination was read-only when it wrote (`ERROR_INVALID_USER_BUFFER` or
-/// `ERROR_NOACCESS`): the GPU side's write guard can protect a block again
-/// between `kernel_will_write` opening it and the read landing. Read into
-/// our own buffer instead and store the bytes with plain writes, which
-/// fault into the guard's handler like the title's own. Only for committed,
-/// accessible destinations; anything else keeps the kernel's error.
-fn copy_through_buffer(request: &Request, size: usize, hr: HRESULT) -> Result<(), HRESULT> {
-    const INVALID_USER_BUFFER: u32 = 0x8007_06F8;
-    const NOACCESS: u32 = 0x8007_03E6;
-    if request.options & (PAGE_DESTINATION | MEMORY_SOURCE) != 0
-        || !matches!(hr as u32, INVALID_USER_BUFFER | NOACCESS)
-        || !committed(request.destination as usize, size)
-    {
-        return Err(hr);
-    }
-    let mut data = vec![0u8; size];
-    read_into(request, &mut data)?;
-    // SAFETY: the title's destination holds `destination_size` bytes, at
-    // least `size`, committed (checked above) and written by nothing else
-    // until completion; a guarded block faults into the guard's handler.
-    unsafe {
-        std::ptr::copy_nonoverlapping(data.as_ptr(), request.destination.cast::<u8>(), size);
-    }
-    static RETRIED: AtomicU32 = AtomicU32::new(0);
-    let n = RETRIED.fetch_add(1, Ordering::Relaxed);
-    if n.is_power_of_two() || n == 0 {
-        tracing::info!(
-            retried = n + 1,
-            offset = request.offset,
-            size,
-            hr = format_args!("{:#010x}", hr as u32),
-            "dstorage: a read the kernel refused into guarded title memory was copied through a buffer"
-        );
-    }
-    Ok(())
-}
-
-/// Whether `[at, at + len)` is committed memory that is not `PAGE_NOACCESS`
-/// or a guard page.
-fn committed(at: usize, len: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
-    };
-    let end = at.saturating_add(len);
-    let mut next = at;
-    while next < end {
-        // SAFETY: plain data filled in by the query.
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: a valid out pointer of the right size.
-        let n = unsafe { VirtualQuery(next as *const _, &mut info, size_of_val(&info)) };
-        if n == 0
-            || info.State != MEM_COMMIT
-            || info.Protect & (PAGE_NOACCESS | PAGE_GUARD) != 0
-            || info.Protect == 0
-        {
-            return false;
-        }
-        let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
-        if region_end <= next {
-            return false;
-        }
-        next = region_end;
-    }
-    true
-}
-
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
@@ -1114,8 +1066,10 @@ fn into_destination(
     fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
-        // Raw reads land through the kernel, which does not fault into the
-        // GPU side's guard on title buffers; open them first.
+        // Opens the guarded blocks and tells the GPU side a placed texture
+        // there changes. `fill` writes from user mode (a file read is read
+        // beside first, see `execute`), so a block guarded again meanwhile
+        // faults into the guard instead of failing the write.
         victory_gpu::kernel_will_write(request.destination as usize, len);
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
