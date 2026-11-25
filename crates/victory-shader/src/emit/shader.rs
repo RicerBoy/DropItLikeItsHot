@@ -26,6 +26,40 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 pub const SLOT_STRIDES: u8 = 255;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
+/// Where the [`SLOT_STRIDES`] buffer goes on, in dwords: two per heap slot,
+/// the low and then the high dword of the title address of the buffer view
+/// at that slot (0: none). For a program that takes a buffer view out of the
+/// heap at an index it computes and reads the address out of the descriptor
+/// to walk the memory behind it (the shadow-ray trace programs take their
+/// ray-tracing structure this way).
+pub const SLOT_ADDRESSES: u32 = SLOT_STRIDES_COUNT;
+/// Dwords of the whole [`SLOT_STRIDES`] buffer: the strides, then the
+/// addresses ([`SLOT_ADDRESSES`]).
+pub const SLOT_STRIDES_DWORDS: u32 = 3 * SLOT_STRIDES_COUNT;
+
+/// Title addresses of the buffer views of the view heap by slot, for
+/// console code that reads a descriptor's address out of a table at an
+/// index it computes (ray-tracing structures and the programs that walk
+/// them) and finds no root view to ask the host about. Two dwords per
+/// slot: the title address of the view's first byte. Slots without a
+/// buffer view read zero. Like [`SLOT_STRIDES`], the host readies the
+/// buffer views of the whole heap when a shader has this root SRV.
+pub const SLOT_VIEWS: u8 = 252;
+/// Slots of the [`SLOT_VIEWS`] buffer (heap indices are clamped to it).
+pub const SLOT_VIEWS_COUNT: u32 = SLOT_STRIDES_COUNT;
+/// The root UAV `u<SLOT_HEAP_MARKS>` in [`ROOT_CBV_SPACE`] of a shader that
+/// stores (or does an atomic operation) through a buffer view it picks from
+/// the view heap at an index it computes: [`HEAP_MARKS_DWORDS`] dwords the
+/// host keeps, dword `i` set to 1 by every such store through heap slot `i`
+/// (the last dword is a sink, for lanes that do not run). On the console
+/// the store is in title memory at once; here it lands in a host copy, and
+/// the host copies back only ranges it knows were written. Tables name what
+/// a draw may write, nothing names what a computed index picks, and the
+/// heap's unordered views together cover about a gigabyte: the marks tell
+/// the host which of them shaders really write.
+pub const SLOT_HEAP_MARKS: u8 = 252;
+/// Dwords of the [`SLOT_HEAP_MARKS`] buffer: one per heap slot, and the sink.
+pub const HEAP_MARKS_DWORDS: u32 = SLOT_STRIDES_COUNT + 1;
 
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
@@ -69,6 +103,12 @@ pub const USER_VIEW_ADDRESS: u32 = 0x101;
 /// view. Asked for every root UAV, and for the root SRVs of programs with
 /// a spilled user-data table.
 pub const USER_VIEW_BIAS: u32 = 0x103;
+/// `RootType::Other` code of a user-data dword the host sets: the number of
+/// the first thread group in x. The console dispatches any number of groups
+/// in one dimension; the host at most 65,535, so a larger dispatch runs in
+/// parts, each with the groups before it here. Asked for by compute programs
+/// that are told the x number alone (the one-dimensional ones).
+pub const USER_GROUP_BASE: u32 = 0x104;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -113,11 +153,11 @@ pub(crate) struct Geometry {
     pub max_vertices: u32,
 }
 
-/// The null slot a host view heap keeps at its end when the title's heap did not fit in it
-/// (0: no limit). Shaders translated while it is set read that slot for any view index at or
-/// past it: a host that caps its heap (NVIDIA at 1 000 000 views; a retail game's heap is
-/// larger) hung its GPU on reads past the end (GPU-based validation: "descriptor heap index
-/// out of bounds"), which AMD's driver forgives.
+/// The null slot every host view heap keeps at its end (0: no limit). Shaders translated while
+/// it is set read that slot for any view index at or past it. A read past a heap's end is
+/// undefined: a host that caps its heap (NVIDIA at 1 000 000 views; a retail game's heap is
+/// larger) hung its GPU (GPU-based validation: "descriptor heap index out of bounds"), and AMD
+/// RDNA3 took a page fault and removed the device.
 static VIEW_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// See [`VIEW_LIMIT`]: `null_slot` is the last slot of the host's view heap, kept null.
@@ -166,6 +206,9 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
+    /// Resource properties of each heap handle made, in creation order.
+    #[cfg(test)]
+    pub heap_props: Vec<(u32, u32)>,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -222,6 +265,8 @@ impl Shader {
             root_uavs: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
+            #[cfg(test)]
+            heap_props: Vec::new(),
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -363,6 +408,7 @@ impl Shader {
 
     /// The handle of immediate sampler `n` (a comparison sampler when its
     /// bit in `cmp_samplers` is set).
+    /// A handle to the static sampler at `n`.
     pub fn sampler_handle(&mut self, block: usize, n: u32) -> V {
         let bind = [
             self.m.i32(n),
@@ -388,6 +434,36 @@ impl Shader {
         self.annotate(block, h, 14 | cmp, 0)
     }
 
+    /// A handle to the static sampler at `lo..=hi` picked by `index`: the
+    /// console compiler chooses between two immediate samplers on a branch,
+    /// and D3D12's static sampler registers can be indexed within one range.
+    pub fn sampler_range_handle(&mut self, block: usize, lo: u32, hi: u32, index: V) -> V {
+        let bind = [
+            self.m.i32(lo),
+            self.m.i32(hi),
+            self.m.i32(SAMPLER_SPACE),
+            self.m.i8(3), // sampler
+        ];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        // The index comes from a per-lane branch condition.
+        let f = self.m.bool(true);
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, index, f],
+        );
+        let mut cmp = 0;
+        for n in lo..=hi {
+            if self.cmp_samplers >> n & 1 != 0 {
+                cmp = 0x8000;
+            }
+        }
+        self.annotate(block, h, 14 | cmp, 0)
+    }
+
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
         let p = [self.m.i32(props0), self.m.i32(props1)];
         let p = self.m.aggregate(self.t.props, &p);
@@ -410,6 +486,25 @@ impl Shader {
         sampler: bool,
         nonuniform: bool,
         props: (u32, u32),
+    ) -> V {
+        self.heap_handle_inner(block, index, sampler, nonuniform, props, nonuniform)
+    }
+
+    /// A buffer `getDimensions` handle emitted with `nonUniformIndex = true`
+    /// to avoid an AMD DXIL compiler crash (`amdxc64.dll+0x861b9f`) without
+    /// counting toward `nonuniform_handles` when the index itself is uniform.
+    pub fn heap_handle_for_buffer_dim(&mut self, block: usize, index: V, props: (u32, u32)) -> V {
+        self.heap_handle_inner(block, index, false, true, props, false)
+    }
+
+    fn heap_handle_inner(
+        &mut self,
+        block: usize,
+        index: V,
+        sampler: bool,
+        nonuniform: bool,
+        props: (u32, u32),
+        count_nonuniform: bool,
     ) -> V {
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = view_heap_limit();
@@ -439,7 +534,9 @@ impl Shader {
         } else {
             flags::RESOURCE_HEAP
         };
-        self.nonuniform_handles += u32::from(nonuniform);
+        self.nonuniform_handles += u32::from(count_nonuniform);
+        #[cfg(test)]
+        self.heap_props.push(props);
         let (s, n) = (self.m.bool(sampler), self.m.bool(nonuniform));
         let h = self.op(
             block,
@@ -454,6 +551,11 @@ impl Shader {
 
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
+        // From here on the elements are what the host declares: packed
+        // 16-bit ones as their 32-bit columns (`SigElement::host`).
+        for e in self.inputs.iter_mut().chain(&mut self.outputs) {
+            *e = e.host();
+        }
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
@@ -665,6 +767,15 @@ impl Shader {
         }
 
         let graphics = self.threads.is_none() || self.mesh.is_some();
+        // DXIL requires every signature element packed into the same row to
+        // share one interpolation mode. Integer / SV_IsFrontFace elements must
+        // stay constant (1); otherwise a read element's mode wins over unread
+        // siblings in the same row.
+        if self.pixel {
+            reconcile_row_interp(&mut self.inputs);
+        } else if graphics {
+            reconcile_row_interp(&mut self.outputs);
+        }
         if graphics {
             // shortcut: every output is declared to depend on every input; the
             // exact sets need a dependence pass. Drivers read this state.
@@ -910,5 +1021,76 @@ impl Shader {
             list.push(Some(self.m.md_node(ops)));
         }
         Some(self.m.md_node(list))
+    }
+}
+
+/// Ensures elements sharing a signature row declare one DXIL interpolation
+/// mode. Any integer or `SV_IsFrontFace` element forces the row to `constant`
+/// (`1`); otherwise, a used element's mode overrides unread siblings.
+fn reconcile_row_interp(elems: &mut [SigElement]) {
+    let mut row_mode: std::collections::HashMap<u32, (bool, Option<u8>)> =
+        std::collections::HashMap::new();
+    for e in elems.iter() {
+        let Some(row) = e.row else { continue };
+        if e.interp == 0 {
+            continue;
+        }
+        let entry = row_mode.entry(row).or_insert((false, None));
+        if e.kind == 13 || e.comp != 9 {
+            entry.0 = true;
+        } else if e.usage != 0 && entry.1.is_none() {
+            entry.1 = Some(e.interp);
+        }
+    }
+    for e in elems.iter_mut() {
+        let Some(row) = e.row else { continue };
+        if e.interp == 0 {
+            continue;
+        }
+        if let Some(&(force_const, used_mode)) = row_mode.get(&row) {
+            if force_const {
+                e.interp = 1;
+            } else if e.usage == 0
+                && let Some(m) = used_mode
+            {
+                e.interp = m;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn elem(name: &str, kind: u8, comp: u8, interp: u8, row: u32, col: u8, usage: u8) -> SigElement {
+        SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp,
+            interp,
+            row: Some(row),
+            col,
+            cols: 1,
+            usage,
+            half: false,
+            packed: false,
+        }
+    }
+
+    #[test]
+    fn reconcile_row_interp_matches_constant_and_used_siblings() {
+        let mut elems = vec![
+            elem("TEXCOORD", 0, 9, 2, 7, 0, 0),
+            elem("SV_IsFrontFace", 13, 5, 1, 7, 1, 1),
+            elem("TEXCOORD", 0, 9, 2, 8, 0, 0),
+            elem("TEXCOORD", 0, 9, 3, 8, 1, 1),
+        ];
+        reconcile_row_interp(&mut elems);
+        assert_eq!(elems[0].interp, 1);
+        assert_eq!(elems[1].interp, 1);
+        assert_eq!(elems[2].interp, 3);
+        assert_eq!(elems[3].interp, 3);
     }
 }

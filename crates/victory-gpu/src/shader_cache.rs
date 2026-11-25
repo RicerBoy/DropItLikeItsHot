@@ -269,6 +269,48 @@ fn translate(c: &[u8]) -> Result<HostShader, Failure> {
     result
 }
 
+/// [`host_shader`] for a pipeline whose mesh and pixel shaders are
+/// translated together with `link`: an entry of its own, keyed by the
+/// link too.
+pub(crate) fn host_shader_linked(
+    container: &[u8],
+    link: &victory_shader::emit::Link,
+) -> Result<HostShader, String> {
+    let translate_linked = |c: &[u8]| -> Result<HostShader, Failure> {
+        let mut shader = victory_shader::emit::translate_linked(c, link)?;
+        validate_translation(&mut shader).map_err(Failure::Validation)?;
+        Ok(shader)
+    };
+    let container = canonical_container(container);
+    let Some(cache) = CACHE.get() else {
+        return translate_linked(container).map_err(|e| e.to_string());
+    };
+    let linked_build = *blake3::hash(&[&build()[..], b"link", &link.key()].concat()).as_bytes();
+    let limits = victory_shader::emit::translation_limits;
+    let opts = options();
+    let mut last = None;
+    for _ in 0..2 {
+        let expected = limits();
+        let ctx_key = target_key(&linked_build, expected, &opts);
+        let translated = cached(cache, &ctx_key, container, translate_linked, || {
+            limits() == expected
+        });
+        if limits() == expected {
+            last = Some(translated);
+            break;
+        }
+    }
+    let (result, status) = last.unwrap_or_else(|| {
+        let error = "host shader capabilities changed during translation".to_owned();
+        (Err(error.clone()), CacheStatus::Failed(error))
+    });
+    if result.is_ok() {
+        let counter = if status == CacheStatus::Hit { &HITS } else { &MISSES };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+    result
+}
+
 /// The cache key: the build, the host limits that change the generated
 /// code (wave width, view heap size: NVIDIA, AMD and software adapters
 /// translate differently) and the switches that do.
@@ -760,6 +802,7 @@ mod tests {
                     "VICTORY_WAVE_DEEP_SKIPS",
                     "VICTORY_WAVE_OWN_BITS",
                     "VICTORY_F16_NEAREST",
+                    "VICTORY_RT_EMULATE",
                 ]
                 .map(|name| (name, std::env::var_os(name))),
                 victory_shader::emit::shader_opt(),

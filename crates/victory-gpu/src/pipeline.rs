@@ -65,6 +65,12 @@ pub(crate) struct Shader {
     container: Vec<u8>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    /// A mesh shader's link with its pixel shaders ([`Shader::mesh_link`]).
+    #[cfg(windows)]
+    mesh_link: OnceLock<Option<victory_shader::emit::Link>>,
+    /// The host code translated for each link ([`Shader::linked_dxil`]).
+    #[cfg(windows)]
+    linked: Mutex<HashMap<victory_shader::emit::Link, Option<Arc<Vec<u8>>>>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -122,9 +128,16 @@ impl Shader {
             container: bytes.to_vec(),
             #[cfg(windows)]
             translated: OnceLock::new(),
+            #[cfg(windows)]
+            mesh_link: OnceLock::new(),
+            #[cfg(windows)]
+            linked: Mutex::new(HashMap::new()),
         }
     }
 }
+
+#[cfg(windows)]
+pub(crate) use host::depth_bounds_test;
 
 /// A translated shader and the console resources its code reads.
 #[cfg(windows)]
@@ -134,6 +147,8 @@ pub(crate) struct Translated {
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
     pub(crate) stores: bool,
+    /// Whether the shader walks ray-tracing structures ([`walks`]).
+    pub(crate) walks: bool,
 }
 
 #[cfg(windows)]
@@ -178,6 +193,57 @@ impl Shader {
             })
             .as_ref()
     }
+
+    /// For a mesh shader whose outputs pass the 32 KiB D3D12 allows (#283):
+    /// the link its pipelines translate it and their pixel shader with,
+    /// which packs its 16-bit outputs two per column. None for any other
+    /// shader; logged once.
+    pub(crate) fn mesh_link(&self) -> Option<&victory_shader::emit::Link> {
+        self.mesh_link
+            .get_or_init(|| {
+                if self.stage != "mesh" {
+                    return None;
+                }
+                let link = victory_shader::emit::mesh_link(&self.container);
+                if let Some(link) = &link {
+                    tracing::info!(
+                        hash = %self.hash,
+                        packed = link.packed.len(),
+                        "mesh shader outputs pass 32 KiB: its 16-bit outputs are packed with its pixel shaders' inputs"
+                    );
+                }
+                link
+            })
+            .as_ref()
+    }
+
+    /// The host code translated with `link`, made on first use. None if it
+    /// does not translate, or binds other than the plain translation (the
+    /// pipeline's root signature is made from that one).
+    pub(crate) fn linked_dxil(&self, link: &victory_shader::emit::Link) -> Option<Arc<Vec<u8>>> {
+        let mut linked = self.linked.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(dxil) = linked.get(link) {
+            return dxil.clone();
+        }
+        let plain = &self.translated()?.host;
+        let unbound = |h: &victory_shader::emit::HostShader| victory_shader::emit::HostShader {
+            dxil: Vec::new(),
+            ..h.clone()
+        };
+        let made = match crate::shader_cache::host_shader_linked(&self.container, link) {
+            Ok(host) if unbound(&host) == unbound(plain) => Some(Arc::new(host.dxil)),
+            Ok(_) => {
+                tracing::warn!(stage = self.stage, hash = %self.hash, "linked translation binds other than the shader's own; not used");
+                None
+            }
+            Err(e) => {
+                tracing::warn!(stage = self.stage, hash = %self.hash, error = %e, "shader does not translate linked; its own translation is used");
+                None
+            }
+        };
+        linked.insert(link.clone(), made.clone());
+        made
+    }
 }
 
 #[cfg(windows)]
@@ -192,6 +258,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
     };
     let host = crate::shader_cache::host_shader(container)?;
     let stores = programs.is_empty() || programs.iter().any(stores);
+    let walks = programs.iter().any(walks);
     let used = programs
         .into_iter()
         .find(|p| {
@@ -202,7 +269,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Ok(Translated { host, used, stores })
+    Ok(Translated { host, used, stores, walks })
 }
 
 /// The compute pipelines of the console's ray-tracing structure builder
@@ -271,10 +338,126 @@ pub(crate) fn builder_quarantined(this: This) -> bool {
     is_builder(this) && *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_QUARANTINE").is_some_and(|v| v == "1"))
 }
 
+/// Whether what the structure builder's stages store into title memory
+/// outside title buffer objects stays in the host's copies
+/// (`VICTORY_BVH_BOUND`, on unless `0`).
+///
+/// The builder reaches memory by raw address, and each such dispatch
+/// declared every copy it had numbered written: mostly 4 MiB windows of
+/// memory outside buffers, in which the title's own objects lie beside
+/// whatever the builder meant to write. Whatever the builder stored there
+/// went back into title memory, byte for byte. In the run with the builder
+/// on (2026-11-24, `bvh-builder`) windows had 1.5 MB a frame written back,
+/// and four seconds after the builder started the title read a pointer of
+/// 0xff800000ff800000 (two floats of minus infinity, the empty bounding
+/// box a builder stage starts with) and died.
+///
+/// Direct3D puts a ray-tracing structure, its scratch memory and its
+/// post-build results in buffer objects, so with the switch a builder
+/// dispatch declares written only the parts of a window that title buffers
+/// hold (`crate::shadow::buffer_parts`); its root UAVs likewise. A title
+/// buffer's own copy is declared whole, as before. What the builder stores
+/// elsewhere stays in the host copy, where the programs that walk the
+/// structures read it, until the title writes that page and a refresh
+/// puts the title's bytes back (as with `VICTORY_BVH_QUARANTINE`, for
+/// that memory only). The memory line counts the bytes left out.
+#[cfg(windows)]
+pub(crate) fn bvh_bound() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BOUND").is_none_or(|v| v != "0"))
+}
+
+/// Bytes of windows a builder dispatch did not declare written
+/// ([`bvh_bound`]), and of them declared because title buffers hold them,
+/// since the last frame-rate line.
+#[cfg(windows)]
+pub(crate) static BVH_BOUND_BYTES: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Declares `[address, address + len)` of `shadow` written by `list`'s
+/// shaders, as [`crate::shadow::Shadow::gpu_writes`] does; for a stage of
+/// the structure builder with [`bvh_bound`], only what title buffers hold
+/// of a window.
+#[cfg(windows)]
+pub(crate) fn builder_writes(
+    list: &crate::host::HostList,
+    shadow: &Arc<crate::shadow::Shadow>,
+    address: u64,
+    len: u64,
+    builder: bool,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !(builder && bvh_bound() && shadow.is_window()) {
+        shadow.gpu_writes(list, address, len);
+        return;
+    }
+    let parts = crate::shadow::buffer_parts(address, address.saturating_add(len));
+    let held: u64 = parts.iter().map(|&(a, b)| b - a).sum();
+    BVH_BOUND_BYTES[0].fetch_add(len.saturating_sub(held), Relaxed);
+    BVH_BOUND_BYTES[1].fetch_add(held, Relaxed);
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::info!(
+            window = format_args!("{address:#x}+{len:#x}"),
+            buffers = parts.len(),
+            held,
+            "the structure builder's stores outside title buffers stay in the host's copies (VICTORY_BVH_BOUND=0 copies them back)"
+        );
+    });
+    for (a, b) in parts {
+        shadow.gpu_writes(list, a, b - a);
+    }
+}
+
 /// Whether the title's pipeline `this` is one of the structure builder's.
 #[cfg(windows)]
 pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
+}
+
+/// Set while the builder's stages run: from the first dispatch that found
+/// every builder pipeline made, until one is dropped.
+#[cfg(windows)]
+static BUILDER_LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the structure builder runs, so that the structures in title
+/// memory are ones it built. While it does not, the programs that walk
+/// them are given empty ones (`memory::empty`): what lies at a structure's
+/// address is then not a structure.
+#[cfg(windows)]
+pub(crate) fn builder_live() -> bool {
+    BUILDER_LIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Says, at the builder's first dropped dispatches while it is not asked
+/// for, how many of its pipelines the title has created and how many of
+/// them the host has: what `VICTORY_BVH_BUILDER=1` would find
+/// (diagnostics).
+#[cfg(all(windows, feature = "diagnostics"))]
+fn builder_census() {
+    static DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    // The first is too early for the workers; the later ones say how it ended.
+    if !matches!(n, 1 | 4_096 | 65_536) {
+        return;
+    }
+    let b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut made, mut making, mut refused) = (0, 0, 0);
+    for p in &b.pipelines {
+        match make::missing(p) {
+            None => made += 1,
+            Some(why) if why.ends_with("being made") => making += 1,
+            Some(_) => refused += 1,
+        }
+    }
+    tracing::info!(
+        dropped_so_far = n,
+        created = b.pipelines.len(),
+        made,
+        making,
+        refused,
+        "the ray-tracing structure builder is off (VICTORY_BVH_BUILDER=1 asks for it): its pipelines the title has created, by whether the host has them; it runs only with none refused"
+    );
 }
 
 /// A stage of the builder was dropped after all: none runs from here on.
@@ -283,6 +466,7 @@ pub(crate) fn builder_off(why: &'static str) {
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
     if !b.off {
         b.off = true;
+        BUILDER_LIVE.store(false, std::sync::atomic::Ordering::Relaxed);
         tracing::warn!(why, "the ray-tracing structure builder is turned off for the rest of the run: its stages run all or none");
     }
 }
@@ -293,6 +477,8 @@ pub(crate) fn builder_off(why: &'static str) {
 pub(crate) fn builder_runs() -> bool {
     static ALLOWED: OnceLock<bool> = OnceLock::new();
     if !*ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
+        #[cfg(feature = "diagnostics")]
+        builder_census();
         return false;
     }
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -302,9 +488,25 @@ pub(crate) fn builder_runs() -> bool {
     if b.whole {
         return true;
     }
-    let missing = b.pipelines.iter().filter(|p| !make::now(p)).count();
+    let missing_pipelines: Vec<Arc<make::Pending>> = b
+        .pipelines
+        .iter()
+        .filter(|p| !make::now(p))
+        .cloned()
+        .collect();
+    let missing = missing_pipelines.len();
     if missing > 0 {
         b.off = true;
+        for p in &missing_pipelines {
+            if let Some(shader) = p.shaders.first() {
+                tracing::warn!(
+                    hash = %shader.hash,
+                    stage = %shader.stage,
+                    "the ray-tracing structure builder is missing this program's host pipeline"
+                );
+            }
+        }
+        BUILDER_LIVE.store(false, std::sync::atomic::Ordering::Relaxed);
         tracing::warn!(
             missing,
             of = b.pipelines.len(),
@@ -317,7 +519,16 @@ pub(crate) fn builder_runs() -> bool {
         "the ray-tracing structure builder runs: all of its programs have host pipelines"
     );
     b.whole = true;
+    BUILDER_LIVE.store(true, std::sync::atomic::Ordering::Relaxed);
     true
+}
+
+/// Whether a console program walks ray-tracing structures: it has one of
+/// the two instructions that test a ray against a node of one.
+#[cfg(windows)]
+fn walks(program: &victory_shader::NativeProgram) -> bool {
+    victory_shader::gfx10::decode(&program.code)
+        .is_ok_and(|code| code.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh"))))
 }
 
 /// Whether a console program can store to buffer memory: it has a buffer,
@@ -704,6 +915,8 @@ fn read_stream(
         };
         at += size;
     }
+    #[cfg(windows)]
+    graphics.settle();
     (shaders, graphics)
 }
 

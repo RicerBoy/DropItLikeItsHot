@@ -52,7 +52,6 @@ fn a_title_dll_in_a_case_sensitive_folder_is_found_by_any_spelling() {
         assert_eq!(names, ["late.dll"], "loading {name}");
     }
 }
-
 #[test]
 fn a_folder_spelled_like_a_title_dll_does_not_hide_it() {
     let Some(title) = case_sensitive_dir() else {

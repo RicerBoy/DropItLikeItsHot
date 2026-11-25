@@ -22,6 +22,8 @@ pub mod console;
 mod copystat;
 pub mod descriptor;
 pub mod device;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub mod diagstream;
 #[cfg(windows)]
 mod draw;
 #[cfg(windows)]
@@ -29,6 +31,10 @@ mod dxc;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod heap_pass;
+#[cfg(windows)]
+mod heap_marks;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
