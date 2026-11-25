@@ -1,39 +1,60 @@
-# test/all-forks: the community forks' fixes in one branch
+# A test merge of VIctory and its forks
 
-A test branch that merges the fixes of the VIctory forks into one build, to see what they do
-together on one machine. It is a snapshot (2026-11-24); the forks move several times an hour.
+**This is not an original project, and the owner of this repository did not write it.**
+Everything that makes it work is [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and its
+contributors, and the fixes of the community forks listed below. This repository only puts their
+branches together in one place to see how they behave together on one PC, and records what was
+measured. If something here is useful, the credit belongs to the people in the table and to the
+authors named in the commit history (about 110 of them).
 
 No game files are in this repository. You need your own dump of the title.
 
-## What is merged
+## Whose work this is
 
-| Source | What |
+| Source | What comes from it |
 |---|---|
-| [Marvisak/VIctory](https://github.com/Marvisak/VIctory) | the project this all comes from |
-| asdaasdsaddf/VIctory `test/fx-prs` | the base of this branch |
-| fxceless/victory-fork PR #282 | offline shader and pipeline warm-up (`translate --cache --pipelines`) |
-| triippywhale/victory-fork `main` (371ba00) | everything |
-| fxceless/victory-fork `main` (310c6eb) | in through triippywhale's port, plus 310c6eb picked directly |
-| fxceless/victory-fork PR #613 | `VICTORY_SKIP_BINK=1`: skip the startup movies |
-| uiliannn/VItoriaBr `main` (3a9e747) | merged |
-| myokex/victory-amd | bddfb4a (textures with only their smaller mips) and 892d259 (compute group numbering) |
-| JoshuuDev/victory-amd 10ea38e | the `fread` half (the DirectStorage half is covered by triippywhale e9a8294) |
+| [Marvisak/VIctory](https://github.com/Marvisak/VIctory) | the project itself: loader, runtime services, Direct3D 12 back end, shader recompiler |
+| [fxceless/victory-fork](https://github.com/fxceless/victory-fork) | the fork the others build on; `main` (310c6eb), PR #282 (offline warm-up, by t4l03) and PR #613 (`VICTORY_SKIP_BINK`, by C-GDev) |
+| [triippywhale/victory-fork](https://github.com/triippywhale/victory-fork) | `main` (371ba00), merged whole: the largest share of the fixes here |
+| [uiliannn/VItoriaBr](https://github.com/uiliannn/VItoriaBr) | `main` (3a9e747), merged whole |
+| [myokex/victory-amd](https://github.com/myokex/victory-amd) | bddfb4a (textures with only their smaller mips) and 892d259 (compute group numbering) |
+| [JoshuuDev/victory-amd](https://github.com/JoshuuDev/victory-amd) | 10ea38e, the `fread` half (by Joshua Odom) |
+| asdaasdsaddf/VIctory `test/fx-prs` | the branch this merge started from (by julio, with fork pull requests by others) |
+
+Every one of those commits keeps its original author in the history. The licence is theirs too:
+GPL-3.0-or-later, as in `LICENSE`.
+
+## What was added in this repository, and nothing more
+
+- **Merge commits** joining the branches above.
+- **Glue where two forks met**, about thirty lines in all, none of it a fix of its own:
+  `Shader::new` keeps PR #282's constructor with triippywhale's two new fields; `read_stream` keeps
+  PR #282's return value and calls triippywhale's `graphics.settle()`; `host_shader_linked` is
+  written against PR #282's cache function; `heap_views` calls `heap_buffers` with this tree's
+  arguments; export lists and match arms keep both sides.
+- **Choices between two versions of one thing**, always someone else's code: triippywhale's depth
+  bounds test (not fxceless #82), its signature element order and its descriptor addresses by
+  computed heap index (uiliannn's `SLOT_VIEWS` table is present beside it).
+- **Two scripts**: `jogar-all-forks.ps1` (start the title with three existing switches turned on)
+  and `warm-fast.ps1` (calls the warm-up PR #282 provides).
+- **This file.**
+
+The merges, the glue and the scripts were made with [Claude Code](https://claude.com/claude-code);
+the commits say so.
 
 ## What is not merged
 
 - myokex/victory-amd 4436f8f (texture spans, lost views, dispatches in parts): 23 conflicts against
   code triippywhale has rewritten since.
-- Where two forks solve one thing differently, one version is kept: triippywhale's depth bounds
-  test (not fxceless #82), its signature element order, and its descriptor addresses by computed
-  heap index (uiliannn's `SLOT_VIEWS` table is present beside it).
 - Upstream Marvisak/VIctory `main` past the forks' base.
 
-## Measured on one PC
+## Measurements on one PC
 
-RTX 4090 24 GB, Ryzen 7 9800X3D, 32 GB RAM, Windows 11. The title's opening and first minutes of
-play, 5-minute runs, diagnostics build, `VICTORY_PIPELINE_WAIT_MS=3000 VICTORY_RELAY=2`, caches warm.
-Frame rates are medians of the last 90 seconds. Single runs: treat differences under half a frame
-per second as noise.
+These are observations of other people's code, not improvements to it. RTX 4090 24 GB, Ryzen 7
+9800X3D, 32 GB RAM, Windows 11. The title's opening and first minutes of play, 5-minute runs,
+diagnostics build, `VICTORY_PIPELINE_WAIT_MS=3000 VICTORY_RELAY=2`, caches warm. Frame rates are
+medians of the last 90 seconds. Single runs: treat differences under half a frame per second as
+noise. The switches in the table already exist in the forks' code, off by default.
 
 | Switches added | fps | Notes |
 |---|---|---|
@@ -48,9 +69,10 @@ Where the card's time goes (`VICTORY_GPU_TIMING=1 VICTORY_D3D12_DRED=1`): 129 ms
 kinds of commands, of which 88 ms is 4,500 indirect draws and 33 ms is 3,800 dispatches. No single
 shader stands out. The card is about 65% busy and draws about 130 W throughout.
 
-Picture with this branch in those runs: chain-link fence, lighting, clothes and rooms as they should
-be. On older builds the same scenes came out wrong on about half the launches, so one good run is
-not proof.
+A 12-minute session with the three switches ran without a crash: 3 to 6 fps in play, under 1.5 fps
+while the next scene streamed in. Picture in those runs: chain-link fence, lighting, clothes and
+rooms as they should be. On older builds the same scenes came out wrong on about half the launches,
+so one good run is not proof.
 
 ## Running it
 

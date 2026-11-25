@@ -1,3 +1,10 @@
+> **This repository is a test merge, not an original project.** VIctory is the work of
+> [Marvisak](https://github.com/Marvisak/VIctory) and its contributors, and the fixes gathered here
+> are the work of the community forks and the authors named in the commit history. The owner of
+> this repository wrote none of it: what was added here is merge commits, a few lines of glue where
+> two forks met, two launcher scripts and some measurements. Who did what is in
+> [ALL-FORKS.md](ALL-FORKS.md). The text below is the README of the fork this merge is built on.
+
 # VIctory fork (work in progress)
 
 A work-in-progress fork of [VIctory](https://github.com/Marvisak/VIctory), a
