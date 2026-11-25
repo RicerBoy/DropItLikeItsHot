@@ -6,6 +6,8 @@
 mod census;
 mod doctor;
 mod inspect;
+#[cfg(windows)]
+mod prebuild;
 mod run;
 mod shader;
 #[cfg(windows)]
@@ -68,6 +70,9 @@ enum Command {
         /// Also list the decoded native instructions (implies --verbose).
         #[arg(long)]
         disasm: bool,
+        /// Show the effects, techniques, and passes in shader databases.
+        #[arg(long)]
+        effects: bool,
     },
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
@@ -78,7 +83,8 @@ enum Command {
         #[arg(long)]
         validate: bool,
         /// Also create a host D3D12 pipeline for each emitted shader
-        /// (translated for this host's wave sizes unless --host-lanes says).
+        /// (translated for this host's wave sizes unless --host-lanes says);
+        /// with --cache, prebuild the shader pack's pipelines instead.
         #[arg(long)]
         pipelines: bool,
         /// Translate for a host whose waves are MIN-MAX lanes (32-32 for
@@ -86,12 +92,19 @@ enum Command {
         /// are listed as failures. Default: any wave size.
         #[arg(long, value_name = "MIN-MAX", value_parser = parse_lanes)]
         host_lanes: Option<(u32, u32)>,
+        /// Prebuild only shader-pack pipelines requested by earlier runs in this cache.
+        #[arg(long, requires_all = ["cache", "pipelines"])]
+        used_pipelines: bool,
         /// Print one line per program and outcome.
         #[arg(long)]
         list: bool,
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<usize>,
+        /// Fill the shader cache that `run` reads.
+        /// (Translates for this host's adapter, so not with --host-lanes.)
+        #[arg(long, conflicts_with_all = ["validate", "list", "host_lanes"])]
+        cache: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -155,7 +168,17 @@ fn main() -> Result<()> {
             paths,
             verbose,
             disasm,
-        } => shader::run(paths, verbose || disasm, disasm),
+            effects,
+        } => shader::run(paths, verbose || disasm, disasm, effects),
+        #[cfg(windows)]
+        Command::Translate {
+            paths,
+            jobs,
+            pipelines,
+            used_pipelines,
+            cache: true,
+            ..
+        } => translate::warm(paths, jobs, pipelines, used_pipelines),
         #[cfg(windows)]
         Command::Translate {
             paths,
@@ -164,6 +187,8 @@ fn main() -> Result<()> {
             list,
             jobs,
             host_lanes,
+            cache: false,
+            ..
         } => {
             // `VICTORY_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
             if let Some(n) = std::env::var("VICTORY_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
