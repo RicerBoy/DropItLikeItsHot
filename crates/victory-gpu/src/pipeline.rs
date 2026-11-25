@@ -347,10 +347,34 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
 /// shortcut: not a way to run: the title also reads results back (sizes,
 /// counters) and gets none, and a copy's pages are overwritten from title
 /// memory when the title writes them.
+///
+/// With the hardware path asked for (`VICTORY_RT_HW=1`, no
+/// `VICTORY_RT_EMULATE=1`) it is the default ([`quarantine`]): there the
+/// builder runs only so that its inputs are seen (#29, RT-HW-1), and its
+/// stores reaching title memory crashed the title within two minutes (run
+/// 20261124-204224-ap10-bvhw). `VICTORY_BVH_QUARANTINE=0` lets them through
+/// (to compare host structures with what the builder wrote).
 #[cfg(windows)]
 pub(crate) fn builder_quarantined(this: This) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    is_builder(this) && *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_QUARANTINE").is_some_and(|v| v == "1"))
+    is_builder(this)
+        && *ON.get_or_init(|| {
+            quarantine(
+                std::env::var_os("VICTORY_BVH_QUARANTINE").as_deref(),
+                crate::rt::requested(),
+                std::env::var_os("VICTORY_RT_EMULATE").is_some_and(|v| v == "1"),
+            )
+        })
+}
+
+/// [`builder_quarantined`]'s rule: `VICTORY_BVH_QUARANTINE` as given (`1`
+/// on, anything else off), and when it is not given, on for the hardware
+/// path without the emulated node test.
+fn quarantine(switch: Option<&std::ffi::OsStr>, hw: bool, emulate: bool) -> bool {
+    match switch {
+        Some(v) => v == "1",
+        None => hw && !emulate,
+    }
 }
 
 /// Whether what the structure builder's stages store into title memory
@@ -430,6 +454,19 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
+/// The compute program of the title's pipeline `this` (`rt::capture`: the
+/// builder's programs, by hash, with their container for a listing).
+#[cfg(windows)]
+pub(crate) fn compute_program(this: This) -> Option<(String, Vec<u8>)> {
+    if this.is_null() {
+        return None;
+    }
+    let [shader] = pipeline(this).shaders.as_slice() else {
+        return None;
+    };
+    (shader.stage == "compute").then(|| (shader.hash.clone(), shader.container.clone()))
+}
+
 /// Set while the builder's stages run: from the first dispatch that found
 /// every builder pipeline made, until one is dropped.
 #[cfg(windows)]
@@ -487,14 +524,16 @@ pub(crate) fn builder_off(why: &'static str) {
 }
 
 /// Whether a run may start the builder: `VICTORY_BVH_BUILDER=1` together
-/// with `VICTORY_RT_EMULATE=1`. With ray tracing off (the default, #27)
+/// with `VICTORY_RT_EMULATE=1` or with the hardware path asked for
+/// (`VICTORY_RT_HW=1`, `hw`). With ray tracing off (the default, #27)
 /// the node test reads no structure, so building them only costs card
 /// time and stores into title memory (#30); the switch alone is ignored.
-/// It stays for comparing with the emulated test and, later, for
-/// capturing the builder's inputs for a host structure (#29).
-fn builder_allowed(builder: Option<&std::ffi::OsStr>, emulate: Option<&std::ffi::OsStr>) -> bool {
+/// It stays for comparing with the emulated test and for capturing the
+/// builder's inputs for a host structure (#29, RT-HW-1: `rt::capture`;
+/// its stores are then quarantined by default, [`builder_quarantined`]).
+fn builder_allowed(builder: Option<&std::ffi::OsStr>, emulate: Option<&std::ffi::OsStr>, hw: bool) -> bool {
     let on = |v: Option<&std::ffi::OsStr>| v.is_some_and(|v| v == "1");
-    on(builder) && on(emulate)
+    on(builder) && (on(emulate) || hw)
 }
 
 /// At a dispatch of a builder pipeline: whether the builder runs (see
@@ -504,9 +543,13 @@ pub(crate) fn builder_runs() -> bool {
     static ALLOWED: OnceLock<bool> = OnceLock::new();
     let allowed = *ALLOWED.get_or_init(|| {
         let builder = std::env::var_os("VICTORY_BVH_BUILDER");
-        let allowed = builder_allowed(builder.as_deref(), std::env::var_os("VICTORY_RT_EMULATE").as_deref());
+        let allowed = builder_allowed(
+            builder.as_deref(),
+            std::env::var_os("VICTORY_RT_EMULATE").as_deref(),
+            crate::rt::requested(),
+        );
         if !allowed && builder.as_deref().is_some_and(|v| v == "1") {
-            tracing::warn!("VICTORY_BVH_BUILDER=1 is ignored: ray tracing is off, nothing reads the structures (VICTORY_RT_EMULATE=1 to compare)");
+            tracing::warn!("VICTORY_BVH_BUILDER=1 is ignored: ray tracing is off, nothing reads the structures (VICTORY_RT_EMULATE=1 to compare, VICTORY_RT_HW=1 to capture its inputs)");
         }
         allowed
     });
@@ -1164,14 +1207,28 @@ mod tests {
     }
 
     #[test]
-    fn the_builder_runs_only_with_the_emulated_node_test() {
+    fn the_builder_runs_only_with_the_emulated_node_test_or_the_hardware_capture() {
         use std::ffi::OsStr;
         let one = Some(OsStr::new("1"));
-        assert!(super::builder_allowed(one, one));
-        assert!(!super::builder_allowed(one, None));
-        assert!(!super::builder_allowed(one, Some(OsStr::new("0"))));
-        assert!(!super::builder_allowed(None, one));
-        assert!(!super::builder_allowed(None, None));
+        assert!(super::builder_allowed(one, one, false));
+        assert!(!super::builder_allowed(one, None, false));
+        assert!(!super::builder_allowed(one, Some(OsStr::new("0")), false));
+        assert!(!super::builder_allowed(None, one, false));
+        assert!(!super::builder_allowed(None, None, false));
+        assert!(super::builder_allowed(one, None, true));
+        assert!(!super::builder_allowed(None, None, true));
+        assert!(!super::builder_allowed(Some(OsStr::new("0")), None, true));
+    }
+
+    #[test]
+    fn the_builder_is_quarantined_by_default_for_the_hardware_capture_only() {
+        use std::ffi::OsStr;
+        assert!(!super::quarantine(None, false, false));
+        assert!(!super::quarantine(None, false, true));
+        assert!(super::quarantine(None, true, false));
+        assert!(!super::quarantine(None, true, true));
+        assert!(super::quarantine(Some(OsStr::new("1")), false, false));
+        assert!(!super::quarantine(Some(OsStr::new("0")), true, false));
     }
 
     use super::*;

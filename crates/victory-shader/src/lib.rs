@@ -78,6 +78,8 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/validator.rs"),
         include_str!("emit/valu_tests.rs"),
         include_str!("emit/waterfall_tests.rs"),
+        include_str!("emit/walk.rs"),
+        include_str!("emit/walk_tests.rs"),
         include_str!("emit/wave.rs"),
         include_str!("emit/wave64_tests.rs"),
         include_str!("emit/words.rs"),

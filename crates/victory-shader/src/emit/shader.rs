@@ -92,6 +92,16 @@ pub const SLOT_WORDS: u8 = 252;
 pub const SLOT_MEMORY: u8 = 254;
 /// See [`SLOT_MEMORY`].
 pub const SLOT_FAULTS: u8 = 253;
+/// The host's ray-tracing scene (RT-HW-2, docs/rt-hardware-path.md): the
+/// root SRV `t<SLOT_SCENE>` in [`ROOT_CBV_SPACE`] is the top-level
+/// acceleration structure the node tests of recognised traversal loops
+/// are answered from (`VICTORY_RT_HW=1`).
+pub const SLOT_SCENE: u8 = 250;
+/// The scene's node table, a raw root SRV `t<SLOT_SCENE_NODES>`: entry
+/// (instance id + primitive index), 8 bytes each, dword 0 the console node
+/// pointer of that triangle as a box node's child names it (dword 1
+/// reserved, 0).
+pub const SLOT_SCENE_NODES: u8 = 249; // not 251: SLOT_VIEWS (main) is that root SRV
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// Dwords of the [`SLOT_FAULTS`] buffer.

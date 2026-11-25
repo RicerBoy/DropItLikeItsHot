@@ -706,6 +706,13 @@ fn create() -> windows::core::Result<Host> {
             requested = crate::rt::requested(),
             "host ray tracing (DXR) tier"
         );
+        // The translator answers recognised traversal loops with inline
+        // ray queries only on a GPU that runs them (RT-HW-2).
+        let queries = raytracing_tier >= crate::rt::TIER_1_1 && device.cast::<ID3D12Device5>().is_ok();
+        victory_shader::emit::set_ray_queries(queries);
+        if crate::rt::requested() && !queries {
+            tracing::warn!("VICTORY_RT_HW=1 but the host GPU has no inline ray queries (DXR tier 1.1): ray tracing stays off");
+        }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();

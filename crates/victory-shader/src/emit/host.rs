@@ -642,6 +642,9 @@ pub enum Root {
         srv: bool,
         data: Vec<u32>,
     },
+    /// A root SRV at this GPU address (an acceleration structure the test
+    /// built; [`Host::dispatch`] only).
+    Address(u64),
     /// A root UAV over a zeroed buffer of this many dwords, whose contents
     /// come back after those of the heap's unordered access views
     /// ([`Host::dispatch`] only).
@@ -883,7 +886,7 @@ impl Host {
                         at.ptr += (index * size) as u64;
                         list.SetGraphicsRootDescriptorTable(*param, at);
                     }
-                    Root::View { .. } | Root::Written(_) => return Err("root views in a draw".into()),
+                    Root::View { .. } | Root::Address(_) | Root::Written(_) => return Err("root views in a draw".into()),
                 }
             }
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
@@ -1418,6 +1421,7 @@ impl Host {
                         }
                         keep.push(b);
                     }
+                    Root::Address(va) => list.SetComputeRootShaderResourceView(*param, *va),
                     Root::Written(dwords) => {
                         // As the heap's raw buffers: promoted from the
                         // common state by the dispatch, read back after it.

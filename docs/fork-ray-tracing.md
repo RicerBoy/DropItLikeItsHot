@@ -17,15 +17,22 @@ unit tests' reference; `VICTORY_RT_EMULATE=1` brings it back in a run only to
 compare with the old behaviour (it is in the shader cache key). The builder
 (`VICTORY_BVH_BUILDER=1`) is kept for capturing its inputs for a host
 structure, not as a way to play: on its own the switch is ignored, it runs
-only together with `VICTORY_RT_EMULATE=1` (#30).
+only together with `VICTORY_RT_EMULATE=1` (#30) or `VICTORY_RT_HW=1` (#29,
+RT-HW-1: there its stores are quarantined by default, and its dispatches
+are recorded whether it runs or not; rt-hardware-path.md).
 
 The title has no setting of its own for this: its pause menu's Settings
 (control scheme, controller, gameplay, display, UI, camera, audio,
 accessibility) has no graphics mode or ray-tracing option (#30).
 
+RT-HW-2/3 (#29, #4, `VICTORY_RT_HW=1`, off by default): the node tests of
+the trace programs' recognised traversal loops are answered by inline ray
+queries on the RT cores, against a scene built from the title's own
+structures (RT-HW-1; `VICTORY_RT_SCENE` picks which, docs/rt-hardware-path.md).
+
 Stand-ins (#30, from ScarlettPort, on by default; `=0` turns each off,
-and they stay off with `VICTORY_RT_EMULATE=1` unless set to `1`):
-`VICTORY_AMBIENT_STUB`
+and they stay off with `VICTORY_RT_EMULATE=1` or `VICTORY_RT_HW=1` unless
+set to `1`): `VICTORY_AMBIENT_STUB`
 makes the diffuse illumination's last pass
 (`indirect_diffuse_lighting:CS_ScreenProbes_TemporalResolve*`) write a grey
 floor (`VICTORY_AMBIENT_STUB_VALUE`, 0.1) and `VICTORY_SHADOWMASK_STUB`

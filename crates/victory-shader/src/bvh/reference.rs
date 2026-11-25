@@ -125,6 +125,18 @@ impl Structure {
         (slot as u64) << 3 | 5
     }
 
+    /// The pointer of each input triangle's node (by the triangle's index),
+    /// as a box node names it.
+    pub fn pointers(&self) -> Vec<u64> {
+        let mut out = vec![u64::MAX; self.primitives.iter().filter(|&&p| p != u32::MAX).count()];
+        for (slot, &p) in self.primitives.iter().enumerate() {
+            if p != u32::MAX {
+                out[p as usize] = (slot as u64) << 3;
+            }
+        }
+        out
+    }
+
     /// The 28 dwords the node test reads for `pointer`.
     pub fn node(&self, pointer: u64) -> [u32; 28] {
         let at = 16 * (pointer >> 3) as usize;

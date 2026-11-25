@@ -339,3 +339,92 @@ fn agree(gpu: &Gpu, seed: u64) {
     assert!(explained * 100 <= RAYS, "{explained} grazing or tied disagreements");
     assert!(hits * 2 >= RAYS, "only {hits} hits: the scene or the rays are wrong");
 }
+
+/// The host scene until RT-HW-1 (`rt::scene`): an empty TLAS. It builds,
+/// and a query of it misses every ray, which is what ray tracing off gives
+/// the trace programs.
+#[test]
+fn an_empty_scene_builds_and_every_ray_misses() {
+    let gpu = match gpu() {
+        Ok(g) => g,
+        Err(why) => {
+            eprintln!("skipped: no hardware ray tracing here ({why})");
+            return;
+        }
+    };
+    let device: ID3D12Device = gpu.device.cast().expect("a device");
+    let scene = super::empty_scene(&device).expect("the empty scene");
+    assert_ne!(scene.tlas, 0);
+    assert_ne!(scene.nodes, 0);
+    let mut r = Random::new(0xe417);
+    let triangles = reference::random_triangles(&mut r, 8);
+    let rays = reference::random_rays(&mut r, 256, &triangles);
+    let packed: Vec<[f32; 8]> = rays
+        .iter()
+        .map(|(o, d, t0, t1)| [o[0], o[1], o[2], *t0, d[0], d[1], d[2], *t1])
+        .collect();
+    for w in trace_scene(&gpu, scene.tlas, &packed) {
+        assert_eq!(w[7], 0, "committed status of a ray into an empty scene: {w:x?}");
+        assert_eq!(w[1], u32::MAX, "{w:x?}");
+    }
+}
+
+/// The 8 result dwords of each of `rays` (packed as `nearest_hit::RAYS`
+/// reads them) traced through the built TLAS at `tlas`.
+fn trace_scene(gpu: &Gpu, tlas: u64, rays: &[[f32; 8]]) -> Vec<[u32; 8]> {
+    let device = &gpu.device;
+    let rb = upload(device, rays);
+    let out_bytes = (rays.len() * 32) as u64;
+    let out = buffer(
+        device,
+        out_bytes,
+        D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    )
+    .expect("results");
+    let back = buffer(
+        device,
+        out_bytes,
+        D3D12_HEAP_TYPE_READBACK,
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    )
+    .expect("read-back");
+    let (root, pso) = pipeline(device);
+    // SAFETY: one list on live objects, waited for before they are dropped.
+    unsafe {
+        let allocator: ID3D12CommandAllocator = device
+            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+            .expect("allocator");
+        let list: ID3D12GraphicsCommandList4 = device
+            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+            .expect("list");
+        list.SetComputeRootSignature(&root);
+        list.SetPipelineState(&pso);
+        list.SetComputeRootShaderResourceView(0, tlas);
+        list.SetComputeRootShaderResourceView(1, rb.GetGPUVirtualAddress());
+        list.SetComputeRootUnorderedAccessView(2, out.GetGPUVirtualAddress());
+        list.Dispatch((rays.len() as u32).div_ceil(nearest_hit::THREADS), 1, 1);
+        list.ResourceBarrier(&[crate::host::transition(
+            &out,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )]);
+        list.CopyResource(&back, &out);
+        list.Close().expect("close");
+        gpu.queue.ExecuteCommandLists(&[Some(list.cast().expect("a command list"))]);
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+        gpu.queue.Signal(&fence, 1).expect("signal");
+        let event = CreateEventW(None, false, false, None).expect("event");
+        fence.SetEventOnCompletion(1, event).expect("event on completion");
+        WaitForSingleObject(event, INFINITE);
+        let _ = CloseHandle(event);
+        device.GetDeviceRemovedReason().expect("the device is still there");
+        let mut at = std::ptr::null_mut();
+        back.Map(0, None, Some(&mut at)).expect("map");
+        let words = std::slice::from_raw_parts(at.cast::<[u32; 8]>(), rays.len()).to_vec();
+        back.Unmap(0, None);
+        words
+    }
+}

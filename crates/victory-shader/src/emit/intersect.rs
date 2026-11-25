@@ -66,6 +66,63 @@ fn emulated() -> bool {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`ray_queries`], for its thread only (off
+    /// unless a test says so).
+    pub(in crate::emit) static TEST_HARDWARE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Set by the host at device creation: whether its GPU runs inline ray
+/// queries (D3D12 ray tracing tier 1.1).
+static HOST_RAY_QUERIES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The host says whether its GPU runs inline ray queries (tier 1.1); until
+/// it does, none are emitted.
+pub fn set_ray_queries(on: bool) {
+    HOST_RAY_QUERIES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the node tests of recognised traversal loops are answered by
+/// the host's RT cores (RT-HW-2, [`super::super::walk`]): `VICTORY_RT_HW=1`
+/// and a host GPU with inline ray queries ([`set_ray_queries`]). Default
+/// off; it is in the shader cache key. A node test outside a recognised
+/// loop stays ray tracing off.
+pub fn ray_queries() -> bool {
+    #[cfg(test)]
+    {
+        TEST_HARDWARE.get()
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_RT_HW").is_ok_and(|v| v.trim() == "1"))
+            && HOST_RAY_QUERIES.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// What the translation of one program found about one of its node tests
+/// under [`ray_queries`]: the test's byte offset, and the traversal loop
+/// it is answered for on the RT cores, or why it stays ray tracing off.
+pub type WalkNote = (usize, Result<super::super::walk::Walk, &'static str>);
+
+thread_local! {
+    static WALK_NOTES: std::cell::RefCell<Vec<WalkNote>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The notes of the translations on this thread since the last call, one
+/// per node test (the last attempt's, where a program was lowered more
+/// than once), in code order.
+pub fn take_walk_notes() -> Vec<WalkNote> {
+    let mut notes = WALK_NOTES.with(|n| std::mem::take(&mut *n.borrow_mut()));
+    notes.reverse();
+    let mut seen = std::collections::HashSet::new();
+    notes.retain(|n| seen.insert(n.0));
+    notes.sort_by_key(|n| n.0);
+    notes
+}
+
 /// Where the instruction's node is.
 #[derive(Clone, Copy)]
 enum NodeAt {
@@ -143,6 +200,14 @@ impl<'a> Lower<'a> {
             return Err("a ray-tracing structure that returns triangle ids");
         }
         let guard = self.guard(b, i)?;
+        if ray_queries() {
+            let walk = super::super::walk::recognise(self.x.p, site);
+            let on = walk.is_ok();
+            WALK_NOTES.with(|n| n.borrow_mut().push((inst.machine.offset, walk)));
+            if on {
+                return self.bvh_hardware(inst, &regs, wide, dst, guard);
+            }
+        }
         if !emulated() {
             let v = inst.read(Reg::V(regs[0])).ok_or("an unread operand")?;
             let pointer = self.i32_of(v)?;
@@ -248,6 +313,128 @@ impl<'a> Lower<'a> {
                 ],
             );
             results.push((phi, zero));
+        }
+        let results = self.end_guarded(gate, &results);
+        for (k, &r) in results.iter().enumerate() {
+            self.write(inst, Reg::V(dst + k as u8), r, guard);
+        }
+        Ok(())
+    }
+
+    /// The node test of a recognised traversal loop, answered by the
+    /// host's RT cores (RT-HW-2, [`super::super::walk`]): one inline
+    /// query of the scene (`t<SLOT_SCENE>`) with this test's ray, from 0
+    /// to its extent, opaque, nearest hit. The structure the title's loop
+    /// then sees holds one triangle under its root, the one found, named
+    /// by the pointer the scene's node table (`t<SLOT_SCENE_NODES>`) holds
+    /// for it (dword 0 of entry instance id + primitive index, 8 bytes an
+    /// entry):
+    ///
+    /// - a box node (kinds 4, 5) returns that pointer nearest first and no
+    ///   other child; on a miss, no child;
+    /// - a triangle node (0-3) named by that pointer (its low dword)
+    ///   returns the hit: the distance and the barycentric numerators over
+    ///   a denominator of 1 for a front face (clockwise seen from the
+    ///   origin, the node test's positive denominator), -1 for a back
+    ///   face, so the title's divisions give the RT cores' values exactly;
+    ///   any other triangle, and kinds 6 and 7, the miss.
+    ///
+    /// The triangle's test asks the same question again (the same ray, and
+    /// the extent the title has not cut yet: nothing was hit before), so
+    /// no state is kept between the two tests.
+    fn bvh_hardware(
+        &mut self,
+        inst: &Inst,
+        regs: &[u8],
+        wide: bool,
+        dst: u8,
+        guard: Option<V>,
+    ) -> Result<(), Why> {
+        let mut x = Vec::with_capacity(regs.len());
+        for &r in regs {
+            let v = inst.read(Reg::V(r)).ok_or("an unread operand")?;
+            x.push(self.i32_of(v)?);
+        }
+        let pointer = x[0];
+        let first = 1 + usize::from(wide);
+        let f: Vec<V> = x[first..first + 7].iter().map(|&v| self.as_float(v)).collect();
+        let zero = self.s.m.i32(0);
+        let gate = self.begin_guarded(guard);
+        let c = self.cur;
+        let scene = self.s.root_rtas_handle(super::super::SLOT_SCENE);
+        let table = self.s.root_srv_handle(super::super::SLOT_SCENE_NODES);
+        let entry = self.s.entry;
+        let q = self.s.ray_query(entry, super::super::ray_flags::FORCE_OPAQUE);
+        // From 0 to the extent; a negative or NaN extent asks for nothing.
+        let fzero = self.s.m.f32(0.0f32.to_bits());
+        let ok = self.s.m.cmp(c, pred::OGE, f[0], fzero);
+        let t_max = self.s.m.select(c, ok, f[0], fzero);
+        let flags = self.s.m.i32(super::super::ray_flags::NONE);
+        let mask = self.s.m.i32(0xff);
+        let ray = super::super::rayquery::RayDesc {
+            origin: [f[1], f[2], f[3]],
+            t_min: fzero,
+            direction: [f[4], f[5], f[6]],
+            t_max,
+        };
+        self.s.trace_ray_inline(c, q, scene, flags, mask, ray);
+        // Opaque geometry only: the first `Proceed` ends the search.
+        let _ = self.s.ray_query_proceed(c, q);
+        use super::super::RayQueryState as S;
+        use super::super::RayQueryVector as W;
+        let status = self.s.ray_query_state(c, q, S::CommittedStatus);
+        let tri = self.s.m.i32(super::super::committed::TRIANGLE_HIT);
+        let hit = self.s.m.cmp(c, pred::EQ, status, tri);
+        let id = self.s.ray_query_state(c, q, S::CommittedInstanceId);
+        let primitive = self.s.ray_query_state(c, q, S::CommittedPrimitiveIndex);
+        let n = self.s.m.bin(c, Bin::Add, id, primitive);
+        let n = self.s.m.select(c, hit, n, zero);
+        let k3 = self.s.m.i32(3);
+        let byte = self.s.m.bin(c, Bin::Shl, n, k3);
+        let (iu, one_word, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i8(1), self.s.m.i32(4));
+        let res = self.s.t.res_ret;
+        let found = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            res,
+            139,
+            &[table, byte, iu, one_word, align],
+        );
+        let found = self.s.m.extract(c, found, 0);
+        let found = self.as_int(found);
+        let none = self.s.m.i32(bvh::NONE);
+        let found = self.s.m.select(c, hit, found, none);
+        let t = self.s.ray_query_state(c, q, S::CommittedRayT);
+        let u = self.s.ray_query_vector(c, q, W::CommittedTriangleBarycentrics, 0);
+        let v = self.s.ray_query_vector(c, q, W::CommittedTriangleBarycentrics, 1);
+        let front = self.s.ray_query_state(c, q, S::CommittedTriangleFrontFace);
+        let one = self.s.m.f32(1.0f32.to_bits());
+        let minus_one = self.s.m.f32((-1.0f32).to_bits());
+        let d = self.s.m.select(c, front, one, minus_one);
+        let words = [
+            self.s.m.bin(c, Bin::Mul, t, d),
+            d,
+            self.s.m.bin(c, Bin::Mul, u, d),
+            self.s.m.bin(c, Bin::Mul, v, d),
+        ];
+        let words = words.map(|w| self.as_int(w));
+        let (k4, k6, k7) = (self.s.m.i32(4), self.s.m.i32(6), self.s.m.i32(7));
+        let pair = self.s.m.bin(c, Bin::And, pointer, k6);
+        let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
+        let kind = self.s.m.bin(c, Bin::And, pointer, k7);
+        let is_triangle = self.s.m.cmp(c, pred::IULT, kind, k4);
+        // The triangle found, if this is it.
+        let same = self.s.m.cmp(c, pred::EQ, pointer, found);
+        let same = self.s.m.bin(c, Bin::And, same, hit);
+        let same = self.s.m.bin(c, Bin::And, same, is_triangle);
+        let mut results = Vec::with_capacity(4);
+        for (k, &word) in words.iter().enumerate() {
+            let miss = self.s.m.i32(bvh::MISS[k].to_bits());
+            let leaf = self.s.m.select(c, same, word, miss);
+            let child = if k == 0 { found } else { none };
+            let r = self.s.m.select(c, is_box, child, leaf);
+            results.push((r, zero));
         }
         let results = self.end_guarded(gate, &results);
         for (k, &r) in results.iter().enumerate() {

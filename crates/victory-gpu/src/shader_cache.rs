@@ -54,6 +54,7 @@ pub enum PrecompileOutcome {
 pub fn precompile_shader(container: &[u8]) -> Result<PrecompileOutcome, String> {
     let cache = CACHE.get().ok_or("no shader cache")?;
     let (result, status) = lookup(cache, container);
+    log_walks(container);
     match (result, status) {
         (_, CacheStatus::Failed(error)) => Err(error),
         (Ok(_), CacheStatus::Hit) => Ok(PrecompileOutcome::Cached),
@@ -104,6 +105,7 @@ fn build() -> &'static [u8; 32] {
                     "VICTORY_WAVE_OWN_BITS",
                     "VICTORY_F16_NEAREST",
                     "VICTORY_RT_EMULATE",
+                    "VICTORY_RT_HW",
                 ]
                 .map(|name| (name, std::env::var_os(name)));
                 key(
@@ -235,6 +237,7 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
             CacheStatus::Unstored,
         ),
     };
+    log_walks(container);
     if let CacheStatus::Failed(error) = &status {
         static WARNED: OnceLock<()> = OnceLock::new();
         WARNED.get_or_init(|| tracing::warn!(%error, "shader cache unavailable for an entry"));
@@ -250,8 +253,29 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     result
 }
 
+/// With `VICTORY_RT_HW=1`: what the translation just made of `container`'s
+/// ray-tracing node tests (RT-HW-2), one line per test, by the container's
+/// hash as the pipeline log names it: the traversal loop answered on the
+/// RT cores, or why the test stays ray tracing off. Only translations log
+/// (a cached entry was logged when it was made: precompile to see them all).
+fn log_walks(container: &[u8]) {
+    let notes = victory_shader::emit::take_walk_notes();
+    if notes.is_empty() {
+        return;
+    }
+    let hash = blake3::hash(container).to_hex()[..16].to_owned();
+    for (offset, walk) in notes {
+        let offset = format_args!("{offset:#x}");
+        match walk {
+            Ok(walk) => tracing::info!(%hash, %offset, %walk, "ray-tracing walk on the RT cores"),
+            Err(why) => tracing::info!(%hash, %offset, why, "ray-tracing walk not recognised: RT off"),
+        }
+    }
+}
+
 /// The stand-ins of `victory_shader::emit::stand_in` (#30), each on by
-/// default (`=0` turns it off; see [`stand_in_on`]):
+/// default (`=0` turns it off; off with ray tracing running unless `=1`;
+/// see [`stand_in_on`]):
 /// `VICTORY_AMBIENT_STUB` (the diffuse illumination's last pass writes
 /// `VICTORY_AMBIENT_STUB_VALUE`, 0.1 grey by default) and
 /// `VICTORY_SHADOWMASK_STUB` (the ray-traced distant shadows write
@@ -271,7 +295,8 @@ fn stand_in(container: &[u8]) -> Option<HostShader> {
     ];
     for (name, hashes, value, defaults) in kinds {
         let rt_emulate = std::env::var("VICTORY_RT_EMULATE").ok();
-        if !stand_in_on(std::env::var(name).ok().as_deref(), rt_emulate.as_deref()) {
+        let rt_hw = victory_shader::emit::ray_queries();
+        if !stand_in_on(std::env::var(name).ok().as_deref(), rt_emulate.as_deref(), rt_hw) {
             continue;
         }
         let listed = match std::env::var(format!("{name}_HASHES")) {
@@ -313,12 +338,14 @@ fn stand_in(container: &[u8]) -> Option<HostShader> {
 }
 
 /// Whether a stand-in switch is on: `1` turns it on, `0` (or anything else
-/// set) off; unset, it is on unless ray tracing is emulated
-/// (`VICTORY_RT_EMULATE=1`), where what those passes read does come (#30).
-fn stand_in_on(switch: Option<&str>, rt_emulate: Option<&str>) -> bool {
+/// set) off; unset, it is on unless ray tracing runs: emulated
+/// (`VICTORY_RT_EMULATE=1`, #30) or on the RT cores (`rt_hw`:
+/// `VICTORY_RT_HW=1` on a tier 1.1 GPU, #4), where what those passes read
+/// does come and the stand-in would hide it.
+fn stand_in_on(switch: Option<&str>, rt_emulate: Option<&str>, rt_hw: bool) -> bool {
     match switch.map(str::trim) {
         Some(v) => v == "1",
-        None => rt_emulate.map(str::trim) != Some("1"),
+        None => rt_emulate.map(str::trim) != Some("1") && !rt_hw,
     }
 }
 
@@ -783,12 +810,19 @@ mod tests {
 
     #[test]
     fn stand_ins_are_on_by_default_and_off_with_ray_tracing_emulated() {
-        assert!(stand_in_on(None, None));
-        assert!(stand_in_on(Some("1"), None));
-        assert!(!stand_in_on(Some("0"), None));
-        assert!(!stand_in_on(None, Some("1")));
-        assert!(stand_in_on(None, Some("0")));
-        assert!(stand_in_on(Some(" 1 "), Some("1")));
+        assert!(stand_in_on(None, None, false));
+        assert!(stand_in_on(Some("1"), None, false));
+        assert!(!stand_in_on(Some("0"), None, false));
+        assert!(!stand_in_on(None, Some("1"), false));
+        assert!(stand_in_on(None, Some("0"), false));
+        assert!(stand_in_on(Some(" 1 "), Some("1"), false));
+    }
+
+    #[test]
+    fn stand_ins_are_off_with_ray_tracing_on_the_rt_cores_unless_asked_for() {
+        assert!(!stand_in_on(None, None, true));
+        assert!(stand_in_on(Some("1"), None, true));
+        assert!(!stand_in_on(Some("0"), None, true));
     }
 
     #[test]
@@ -918,6 +952,7 @@ mod tests {
                     "VICTORY_WAVE_OWN_BITS",
                     "VICTORY_F16_NEAREST",
                     "VICTORY_RT_EMULATE",
+                    "VICTORY_RT_HW",
                 ]
                 .map(|name| (name, std::env::var_os(name))),
                 victory_shader::emit::shader_opt(),
