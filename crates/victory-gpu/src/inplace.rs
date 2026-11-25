@@ -72,11 +72,17 @@ pub(crate) fn probe_level() -> u8 {
 /// reserved, which the host refuses, and what a view shows changes when
 /// the title maps pages.
 ///
-/// What it assumes, for 2: nothing reads title memory that a submission
-/// not yet run writes through such a buffer. With every submission waited
-/// for (the default) that holds; with `VICTORY_LATE_WAIT` it does not,
-/// since the flights' rules know shader writes only by the ranges copies
-/// declare. Do not combine 2 with late wait.
+/// What 2 needs with flights in the air (`VICTORY_LATE_WAIT`, on at stage
+/// 3 by default with the relay): nothing reads on the CPU title memory
+/// that a submission not yet run writes through such a buffer. A buffer
+/// in place declares the ranges its shaders may write as a copy does
+/// (`Shadow::gpu_writes`), with no snapshot, compare or copy-back behind
+/// them: the flights' rules (`host::late_blocked`, `host::late_met`) wait
+/// for those ranges as for a copy's, and once the flight has landed the
+/// bytes count as written for the other copies and textures over them
+/// (`watch::card_wrote`). What the title itself reads it reads after the
+/// fence or bottom-of-pipe write that tells it the card is done, which is
+/// told when the flight has landed.
 ///
 /// shortcut: while a window is in place the title cannot decommit, free
 /// or protect its pages (the call fails with error 87; the probe shows

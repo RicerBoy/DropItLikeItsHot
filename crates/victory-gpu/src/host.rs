@@ -2948,9 +2948,10 @@ fn relay_worker() {
 /// `Shadow::relay_merge`, which does not write the copy, and the ranges
 /// are not done with here (each flight's are, afterwards).
 fn relay_hand_back(back: &[Declared]) {
+    in_place_written(back);
     let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
     for (shadow, declared) in back {
-        if shadow.carded() {
+        if shadow.carded() || shadow.in_place() {
             continue;
         }
         let mut spans: Vec<(usize, usize)> = Vec::new();
@@ -3354,15 +3355,36 @@ fn read_backs(list: &HostList) {
     }
 }
 
+/// The ranges of `back` declared on title memory in place
+/// (`crate::inplace`): the card wrote them there itself, with nothing to
+/// compare or copy back, and write watching does not see it. Noted as
+/// written for the other host copies and the textures over those bytes
+/// (`crate::watch::card_wrote`), each range once, before the flights that
+/// declared them count as landed: a refresh that waited for them
+/// (`late_blocked`) then copies what the card wrote.
+fn in_place_written(back: &[Declared]) {
+    for (shadow, declared) in back {
+        if !shadow.in_place() {
+            continue;
+        }
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        join_ranges(&mut spans, declared.iter().copied());
+        for (from, to) in spans {
+            crate::watch::card_wrote(from, to - from);
+        }
+    }
+}
+
 /// After the card ran what declared `back`: what shaders wrote there goes
 /// into title memory, and the ranges are done with.
 fn hand_back(back: &[Declared]) {
+    in_place_written(back);
     if crate::shadow::wide_back() {
         // Every range first (the pieces that differ, found on several
         // threads), then the merges, in order, as below.
         let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
         for (shadow, declared) in back {
-            if shadow.carded() {
+            if shadow.carded() || shadow.in_place() {
                 continue;
             }
             let mut sorted = declared.clone();
@@ -3393,8 +3415,9 @@ fn hand_back(back: &[Declared]) {
         return;
     }
     for (shadow, declared) in back {
-        if shadow.carded() {
-            // Done before (`Host::card_back`).
+        if shadow.carded() || shadow.in_place() {
+            // Done before (`Host::card_back`), or nothing to copy back
+            // (in place: the card wrote title memory itself).
             shadow.copy_back_done(declared);
             continue;
         }
