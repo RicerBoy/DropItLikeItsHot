@@ -139,15 +139,17 @@ pub(crate) static UNCOMPARED: std::sync::atomic::AtomicU64 = std::sync::atomic::
 pub(crate) static SKIPPED: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
-/// With [`skip_wc_back`]: whether a piece of `bytes` of the copy of the
-/// title buffer at `start` is left on the card (counted).
-pub(crate) fn skip_back(start: u64, bytes: u64) -> bool {
+/// With [`skip_wc_back`]: whether a piece of `bytes` at offset `lo` of the
+/// copy of the title buffer at `start` is left on the card (counted, and
+/// shut for `crate::wccheck` when that check is on).
+pub(crate) fn skip_back(start: u64, lo: u64, bytes: u64) -> bool {
     if !skip_wc_back() {
         return false;
     }
     let wc = is_wc(start);
     if wc {
         use std::sync::atomic::Ordering;
+        crate::wccheck::left_on_card(start as usize, (start + lo) as usize, bytes as usize);
         let n = SKIPPED[0].fetch_add(1, Ordering::Relaxed) + 1;
         let b = SKIPPED[1].fetch_add(bytes, Ordering::Relaxed) + bytes;
         if n.is_power_of_two() {

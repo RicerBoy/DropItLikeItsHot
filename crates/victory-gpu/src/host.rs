@@ -5467,7 +5467,7 @@ impl Host {
                         let shadow = &plan.ranges[i].shadow;
                         let key = (std::sync::Arc::as_ptr(shadow) as usize, lo, hi);
                         merged.insert(key);
-                        if crate::census::skip_back(shadow.title_start(), (hi - lo) as u64) {
+                        if crate::census::skip_back(shadow.title_start(), lo as u64, (hi - lo) as u64) {
                             continue;
                         }
                         if last.get(&key) != Some(&n) {
@@ -5509,7 +5509,7 @@ impl Host {
                         // parts are fetched and merged as one.
                         for (lo, hi) in r.shadow.card_piece_parts(&r.span, p, mask) {
                             if merged.contains(&(copy, lo, hi))
-                                || crate::census::skip_back(r.shadow.title_start(), (hi - lo) as u64)
+                                || crate::census::skip_back(r.shadow.title_start(), lo as u64, (hi - lo) as u64)
                                 || !seen.insert((copy, lo, hi))
                             {
                                 continue;
@@ -5858,7 +5858,7 @@ impl Host {
                     // Only the 4 KiB parts the compare flagged, each once;
                     // touching parts are fetched and merged as one.
                     for (lo, hi) in r.shadow.card_piece_parts(&r.span, p, mask) {
-                        if crate::census::skip_back(r.shadow.title_start(), (hi - lo) as u64)
+                        if crate::census::skip_back(r.shadow.title_start(), lo as u64, (hi - lo) as u64)
                             || !seen.insert((std::sync::Arc::as_ptr(&r.shadow) as usize, lo, hi))
                         {
                             continue;
@@ -8427,6 +8427,14 @@ mod direct_copy {
         if rip < start || rip >= end {
             return EXCEPTION_CONTINUE_SEARCH;
         }
+        // A page `crate::wccheck` shut: opened (and counted), copy retried.
+        if code == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+            && record.NumberParameters >= 2
+            && crate::wccheck::touched(record.ExceptionInformation[1], record.ExceptionInformation[0] == 1, rip, ctx.Rsp as usize)
+                == crate::wccheck::Touch::Opened
+        {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         // A write fault may race with `watch` re-protecting a block; let
         // `watch` open writable blocks before reporting failure.
         const WRITE: usize = 1;
@@ -8942,6 +8950,10 @@ impl Meter {
         let planes = crate::resource::PLANES[0].swap(0, Ordering::Relaxed) as f64 / frames;
         // Copies in the card's memory (`crate::shadow::cards`).
         let card = crate::shadow::card_stats();
+        // The split memory stage 1 check (`crate::wccheck`), same frames.
+        if let Some(line) = crate::wccheck::report(frames) {
+            tracing::info!("{line}");
+        }
         #[cfg(feature = "diagnostics")]
         let slow = crate::watch::slow_asks();
         // Over the same frames as the counts above.

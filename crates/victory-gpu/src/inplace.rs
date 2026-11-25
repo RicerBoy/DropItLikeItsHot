@@ -425,6 +425,8 @@ pub(crate) fn gone(window: bool, start: u64, len: u64) {
 /// the runtime to call before the title's own `VirtualFree` once it takes
 /// that call over.
 pub fn title_memory_freeing(at: usize, len: usize) {
+    // Pages the split memory check shut there are no longer shut by it.
+    crate::wccheck::forget(at, len);
     if PLACING.load(Ordering::SeqCst) == 0 && STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {
         return;
     }

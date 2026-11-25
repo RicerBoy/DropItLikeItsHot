@@ -3356,6 +3356,9 @@ impl Shadow {
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
     fn copy(&self, from: usize, to: usize) -> usize {
+        // Whose refresh a read of a page the split memory check shut is.
+        let _refreshing =
+            crate::wccheck::refreshing(self.title_start() as usize, self.watched.load(Ordering::Relaxed) != NOT_WATCHED);
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
         if from < to && copy_compare() {

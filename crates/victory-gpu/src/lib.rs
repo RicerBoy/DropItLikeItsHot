@@ -57,6 +57,8 @@ pub mod rt;
 #[cfg(windows)]
 mod census;
 #[cfg(windows)]
+mod wccheck;
+#[cfg(windows)]
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
