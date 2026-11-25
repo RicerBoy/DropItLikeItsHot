@@ -2041,10 +2041,15 @@ struct Deferred {
     /// Textures read back (texture to buffer copies), done once the list
     /// has run: the host buffer the list copies the texels into, the title
     /// memory they go to, the bytes of a row, the rows, the title's row
-    /// pitch.
-    backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
+    /// pitch; and, for the walls trace only, the title texture read and
+    /// the frame the copy was recorded in.
+    backs: Vec<(ID3D12Resource, usize, [usize; 3], usize, u64)>,
     /// Whether a step zeroes the indirect-work budget.
     budget_zeroed: bool,
+    /// Work once the list has run (diagnostics: what read-back buffers
+    /// hold, `HostList::defer_after`).
+    #[cfg(feature = "diagnostics")]
+    after: Vec<Box<dyn Fn() + Send>>,
 }
 
 impl Deferred {
@@ -2075,6 +2080,8 @@ impl Deferred {
         self.resolves.clear();
         self.backs.clear();
         self.budget_zeroed = false;
+        #[cfg(feature = "diagnostics")]
+        self.after.clear();
     }
 }
 
@@ -3391,6 +3398,193 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     back
 }
 
+/// The walls trace (`VICTORY_WALLS_TRACE=1` or `2`; off by default): log
+/// lines that say what the title's CPU was given while it decided whether
+/// the camera is in a room (#3, missing cell walls). The values of the
+/// small read-backs ([`read_backs`]), the frame's main pass by scissor
+/// rectangle with its culling dispatches (`draw.rs`, `walls_census`), the
+/// shader-written buffers merged into title memory (`shadow.rs`,
+/// `walls_merged`), host copies found stale after their refresh
+/// (`shadow.rs`), what the card wrote that reached title memory in each
+/// frame ([`walls_landed`]), and, in the runtime, the read requests that
+/// fail (with 2: every request). From fxceless/victory-fork 310c6eb and
+/// ZSlayerHQ/victory-world-runtime 99f8834.
+pub(crate) fn walls_trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WALLS_TRACE").is_some_and(|v| v == "1" || v == "2"))
+}
+
+/// The walls trace's kinds of what reaches title memory from the card.
+pub(crate) const READ_BACK: &str = "read-back";
+pub(crate) const CARD_COPY: &str = "card copy";
+pub(crate) const HOST_COPY: &str = "host copy";
+
+/// The walls trace: one line a frame of what the card wrote that reached
+/// title memory in it, each summed per kind and destination. It lists
+/// every read-back, with the title texture it copies and the frame it was
+/// recorded in, and every card copy merged back and host copy shaders
+/// changed (those compared and found unchanged only counted). It shows
+/// when the results of a pass the title's CPU reads, such as the depth
+/// pyramid it tests occlusion against, reach the title, against the
+/// frame its scissor rectangle first narrows. Logging only.
+pub(crate) fn walls_landed(kind: &'static str, at: usize, len: usize, bytes: usize, written: usize, source: usize, recorded: Option<u64>) {
+    if !walls_trace() {
+        return;
+    }
+    static LANDINGS: Mutex<Option<Landings>> = Mutex::new(None);
+    let line = LANDINGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Landings::default)
+        .add(crate::frame::current(), kind, at, len, bytes, written, source, recorded);
+    if let Some((frame, count, unchanged, landed)) = line {
+        tracing::info!(
+            frame,
+            count,
+            unchanged,
+            landed = ?landed,
+            "walls trace: what the card wrote reached title memory in this frame"
+        );
+    }
+}
+
+/// One frame's [`walls_landed`].
+#[derive(Default)]
+struct Landings {
+    frame: u64,
+    entries: std::collections::BTreeMap<(&'static str, usize), Landing>,
+    /// Copies compared and found unchanged.
+    unchanged: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Landing {
+    len: usize,
+    count: u32,
+    bytes: u64,
+    written: u64,
+    source: usize,
+    /// The earliest frame one was recorded in, for read-backs.
+    recorded: Option<u64>,
+}
+
+impl Landings {
+    /// Notes one in `frame`; if it is the first of a new frame, the line of
+    /// the frame before: its number, its entries, how many were unchanged,
+    /// and the entries (at most 256).
+    #[allow(clippy::too_many_arguments)]
+    fn add(
+        &mut self,
+        frame: u64,
+        kind: &'static str,
+        at: usize,
+        len: usize,
+        bytes: usize,
+        written: usize,
+        source: usize,
+        recorded: Option<u64>,
+    ) -> Option<(u64, usize, u64, Vec<String>)> {
+        let line = if self.frame == frame { None } else { self.take() };
+        self.frame = frame;
+        if written == 0 && kind != READ_BACK {
+            self.unchanged += 1;
+            return line;
+        }
+        let e = self.entries.entry((kind, at)).or_insert(Landing {
+            len,
+            count: 0,
+            bytes: 0,
+            written: 0,
+            source,
+            recorded,
+        });
+        e.len = e.len.max(len);
+        e.count += 1;
+        e.bytes += bytes as u64;
+        e.written += written as u64;
+        e.recorded = match (e.recorded, recorded) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        line
+    }
+
+    /// The line of the frame noted so far, if anything was noted.
+    fn take(&mut self) -> Option<(u64, usize, u64, Vec<String>)> {
+        if self.entries.is_empty() && self.unchanged == 0 {
+            return None;
+        }
+        let landed = self
+            .entries
+            .iter()
+            .take(256)
+            .map(|((kind, at), l)| {
+                let mut s = format!("{kind} {at:#x}+{:#x}: x{}, {} bytes, {} written", l.len, l.count, l.bytes, l.written);
+                if l.source != 0 {
+                    s += &format!(", from {:#x}", l.source);
+                }
+                if let Some(r) = l.recorded {
+                    s += &format!(", recorded in frame {r}");
+                }
+                s
+            })
+            .collect();
+        let line = (self.frame, self.entries.len(), self.unchanged, landed);
+        self.entries.clear();
+        self.unchanged = 0;
+        Some(line)
+    }
+}
+
+#[cfg(test)]
+mod caption_tests {
+    /// The added figures come after the ones the harness's stall watchdog
+    /// reads (`VIctory N fps M ms/frame`), and the process's figures are
+    /// real numbers.
+    #[test]
+    fn caption_figures_follow_the_frame_rate_and_are_real() {
+        assert_eq!(
+            super::caption_figures(150.0, 200.0, 4_000_000, 2.0, 8, 3 << 30),
+            " | card wait 75% cpu 25% ram 3072 MB"
+        );
+        assert_eq!(super::caption_figures(0.0, 0.0, 0, 0.0, 0, 0), " | card wait 0% cpu 0% ram 0 MB");
+        let caption = format!(" | VIctory 5 fps 200.0 ms/frame 1500 draws/frame{}", super::caption_figures(1.0, 2.0, 0, 1.0, 1, 0));
+        assert!(caption.contains("VIctory 5 fps 200.0 ms/frame"), "{caption}");
+        assert!(super::process_cpu_us().is_some());
+        assert!(super::process_working_set().is_some_and(|bytes| bytes > 0));
+    }
+}
+
+#[cfg(test)]
+mod landings_tests {
+    use super::{CARD_COPY, HOST_COPY, Landings, READ_BACK};
+
+    /// A frame's line comes when the next frame's first landing does: read
+    /// backs summed per destination with their texture and the earliest
+    /// frame they were recorded in, a card copy merged back, and a host
+    /// copy found unchanged only counted.
+    #[test]
+    fn a_frames_landings_are_one_line_once_the_next_frame_begins() {
+        let mut l = Landings::default();
+        assert!(l.add(5, READ_BACK, 0x1000, 0x200, 0x100, 0x100, 0xabc, Some(4)).is_none());
+        assert!(l.add(5, READ_BACK, 0x1000, 0x200, 0x100, 0x100, 0xabc, Some(3)).is_none());
+        assert!(l.add(5, CARD_COPY, 0x2000, 0x40, 0x40, 0x10, 0, None).is_none());
+        assert!(l.add(5, HOST_COPY, 0x3000, 0x40, 0x40, 0, 0, None).is_none());
+        let (frame, count, unchanged, landed) = l.add(6, CARD_COPY, 0x2000, 0x40, 0x40, 0x40, 0, None).expect("frame 5's line");
+        assert_eq!((frame, count, unchanged), (5, 2, 1));
+        assert_eq!(
+            landed,
+            [
+                "card copy 0x2000+0x40: x1, 64 bytes, 16 written",
+                "read-back 0x1000+0x200: x2, 512 bytes, 512 written, from 0xabc, recorded in frame 3",
+            ]
+        );
+        // Frame 6 holds its own.
+        assert_eq!(l.take().map(|t| (t.0, t.1)), Some((6, 1)));
+        assert!(l.take().is_none());
+    }
+}
+
 /// After `list` has run: the texels its read-backs copied into host
 /// buffers of ours go to the title's memory (`HostList::defer_read_back`).
 ///
@@ -3400,7 +3594,12 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
     let deferred = list.deferred();
-    for (buffer, at, [row, rows, pitch]) in &deferred.backs {
+    #[cfg(feature = "diagnostics")]
+    for work in &deferred.after {
+        work();
+    }
+    for (buffer, at, [row, rows, pitch], source, recorded) in &deferred.backs {
+        let mut landed = false;
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
         // run; the title's destination holds every row (checked when the
@@ -3411,8 +3610,26 @@ fn read_backs(list: &HostList) {
                 for line in 0..*rows {
                     std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
                 }
+                // The walls trace: what the title is handed (one row of at
+                // most 24 values: its 5x1 and 1x1 float targets).
+                if walls_trace() && *rows == 1 && *row <= 96 {
+                    let mut values = [0f32; 24];
+                    std::ptr::copy_nonoverlapping(from, values.as_mut_ptr().cast::<u8>(), *row & !3);
+                    tracing::info!(
+                        frame = crate::frame::current(),
+                        to = format_args!("{:#x}", *at),
+                        bytes = *row,
+                        values = ?&values[..*row / 4],
+                        "walls trace: a read-back lands in title memory"
+                    );
+                }
                 buffer.Unmap(0, None);
+                landed = true;
             }
+        }
+        if walls_trace() && *rows > 0 {
+            let bytes = row * rows;
+            walls_landed(READ_BACK, *at, pitch * (rows - 1) + row, bytes, if landed { bytes } else { 0 }, *source, Some(*recorded));
         }
     }
     for (readback, targets) in &deferred.resolves {
@@ -3504,6 +3721,7 @@ fn hand_back(back: &[Declared]) {
         crate::copystat::add(crate::copystat::C::BackScanUs, scanning.elapsed().as_micros() as u64);
         for ((shadow, from, to), found) in work.iter().zip(found) {
             let written = shadow.copy_back_with(*from, to - from, Some(found));
+            walls_landed(HOST_COPY, *from, to - from, to - from, written, 0, None);
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::copystat::compared(*from, to - from, written);
@@ -3537,6 +3755,7 @@ fn hand_back(back: &[Declared]) {
         }
         for (from, to) in spans {
             let written = shadow.copy_back(from, to - from);
+            walls_landed(HOST_COPY, from, to - from, to - from, written, 0, None);
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::copystat::compared(from, to - from, written);
@@ -4232,7 +4451,9 @@ impl Host {
                             let gpu = unsafe {
                                 std::slice::from_raw_parts((data + at as usize) as *const u8, hi - lo)
                             };
-                            chunk_written += shadow.card_merge_relay(lo, gpu, after, &mut title);
+                            let merged = shadow.card_merge_relay(lo, gpu, after, &mut title);
+                            shadow.walls_merged(gpu.len(), merged);
+                            chunk_written += merged;
                         }
                         total_written.fetch_add(chunk_written, Ordering::Relaxed);
                     }) as Box<dyn FnOnce() + Send>
@@ -4247,7 +4468,9 @@ impl Host {
                 // SAFETY: the mapping of the fetched bytes, `total` of them;
                 // the copy into it has run.
                 let gpu = unsafe { std::slice::from_raw_parts((data + *at as usize) as *const u8, hi - lo) };
-                written += shadow.card_merge_relay(*lo, gpu, after, &mut title);
+                let merged = shadow.card_merge_relay(*lo, gpu, after, &mut title);
+                shadow.walls_merged(gpu.len(), merged);
+                written += merged;
             }
             written
         };
@@ -4512,7 +4735,9 @@ impl Host {
                                 // the copy into it has run, and the caller
                                 // waits for this job.
                                 let gpu = unsafe { std::slice::from_raw_parts((fetched + at as usize) as *const u8, hi - lo) };
-                                counts[slot].fetch_add(shadow.card_merge(lo, gpu, &mut title), Ordering::Relaxed);
+                                let merged = shadow.card_merge(lo, gpu, &mut title);
+                                shadow.walls_merged(gpu.len(), merged);
+                                counts[slot].fetch_add(merged, Ordering::Relaxed);
                             }
                         }) as Box<dyn FnOnce() + Send>
                     })
@@ -4529,7 +4754,9 @@ impl Host {
                     // SAFETY: the mapping of the fetched bytes, `total` of
                     // them; the copy into it has run.
                     let gpu = unsafe { std::slice::from_raw_parts((*data + at as usize) as *const u8, hi - lo) };
-                    written[k][i] += plans[k].ranges[i].shadow.card_merge(lo, gpu, &mut title);
+                    let merged = plans[k].ranges[i].shadow.card_merge(lo, gpu, &mut title);
+                    plans[k].ranges[i].shadow.walls_merged(gpu.len(), merged);
+                    written[k][i] += merged;
                 }
             }
         }
@@ -5017,8 +5244,8 @@ impl Host {
                     l.deferred()
                         .backs
                         .iter()
-                        .filter(|&&(_, _, [row, rows, _])| row > 0 && rows > 0)
-                        .map(|&(_, at, [row, rows, pitch])| {
+                        .filter(|&&(_, _, [row, rows, _], _, _)| row > 0 && rows > 0)
+                        .map(|&(_, at, [row, rows, pitch], _, _)| {
                             let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
                             (at, at.saturating_add(span))
                         })
@@ -6105,8 +6332,23 @@ impl HostList {
     /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::host_rows`)
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
     /// the list is reset.
-    pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
-        self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
+    /// `source`: the title texture read (the walls trace names it).
+    pub(crate) fn defer_read_back(
+        &self,
+        buffer: ID3D12Resource,
+        dst: *mut u8,
+        [row, rows, pitch]: [usize; 3],
+        source: crate::object::This,
+    ) {
+        let recorded = crate::frame::current();
+        self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch], source as usize, recorded));
+    }
+
+    /// Runs `work` once the list has run, with its read-backs
+    /// (diagnostics: logging what a read-back buffer of ours holds).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn defer_after(&self, work: impl Fn() + Send + 'static) {
+        self.deferred().after.push(Box::new(work));
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
@@ -7085,6 +7327,60 @@ struct Meter {
     logged: std::time::Instant,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
+    /// With [`caption_stats`]: the process's CPU time at the last report
+    /// (microseconds).
+    cpu_us: u64,
+}
+
+/// `VICTORY_CAPTION_STATS=1` (off by default): the caption also shows the
+/// share of the frame spent waiting for the card, the process's share of
+/// the machine's CPU and its working set, after the figures it always
+/// shows (`VIctory N fps M ms/frame D draws/frame`, which the harness's
+/// stall watchdog reads). From ZSlayerHQ/victory-world-runtime 99f8834,
+/// without its running-time clock: that clock changed the caption every
+/// second while no frame was presented, so a frozen caption no longer
+/// meant a stall. Like the rest of the caption, the figures change only
+/// when a frame is presented.
+fn caption_stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CAPTION_STATS").is_some_and(|v| v == "1"))
+}
+
+/// The process's CPU time in microseconds, kernel and user.
+fn process_cpu_us() -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    // SAFETY: plain C structs, zero is a valid value for each.
+    let mut times = unsafe { std::mem::zeroed::<[FILETIME; 4]>() };
+    let [creation, exit, kernel, user] = &mut times;
+    // SAFETY: the current-process pseudo handle and four writable FILETIMEs.
+    if unsafe { GetProcessTimes(GetCurrentProcess(), creation, exit, kernel, user) } == 0 {
+        return None;
+    }
+    let ticks = |f: &FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+    Some((ticks(kernel) + ticks(user)) / 10)
+}
+
+/// The process's working set in bytes.
+fn process_working_set() -> Option<u64> {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: a plain C struct, zero is a valid value.
+    let mut counters = unsafe { std::mem::zeroed::<PROCESS_MEMORY_COUNTERS>() };
+    counters.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    // SAFETY: the current-process pseudo handle and a counter of the size passed.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    (ok != 0).then_some(counters.WorkingSetSize as u64)
+}
+
+/// The figures [`caption_stats`] adds: `wait_ms` of a frame of `frame_ms`
+/// spent waiting for the card, `cpu_us` of process CPU time over `wall_s`
+/// seconds on `cores` logical processors, `ram` bytes of working set.
+fn caption_figures(wait_ms: f64, frame_ms: f64, cpu_us: u64, wall_s: f64, cores: usize, ram: u64) -> String {
+    let wait = if frame_ms > 0.0 { wait_ms / frame_ms * 100.0 } else { 0.0 };
+    let cpu = if wall_s > 0.0 { cpu_us as f64 / 1e6 / wall_s / cores.max(1) as f64 * 100.0 } else { 0.0 };
+    let ram = ram as f64 / f64::from(1u32 << 20);
+    format!(" | card wait {wait:.0}% cpu {cpu:.0}% ram {ram:.0} MB")
 }
 
 impl Meter {
@@ -7098,6 +7394,7 @@ impl Meter {
             drawn: crate::draw::drawn(),
             logged: now,
             caption: None,
+            cpu_us: if caption_stats() { process_cpu_us().unwrap_or(0) } else { 0 },
         }
     }
 
@@ -7125,6 +7422,12 @@ impl Meter {
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
+        });
+        let stats = caption_stats().then(|| {
+            let now = process_cpu_us().unwrap_or(self.cpu_us);
+            let used = now.saturating_sub(std::mem::replace(&mut self.cpu_us, now));
+            let cores = std::thread::available_parallelism().map_or(1, usize::from);
+            caption_figures(gpu, ms, used, elapsed.as_secs_f64(), cores, process_working_set().unwrap_or(0))
         });
         let [copy_ms, copy_mb, texture_ms, texture_mb] = [0, 1, 2, 3].map(|i| {
             let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
@@ -7324,7 +7627,8 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        let mut text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        text += stats.as_deref().unwrap_or_default();
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -8363,7 +8667,7 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
             // SAFETY: both buffers cover SIZE bytes and live through synchronous execution.
             unsafe { list.list.CopyBufferRegion(&readback, 0, &shadow.buffer, 0, SIZE as u64) };
             let mut data = vec![0u8; SIZE];
-            list.defer_read_back(readback, data.as_mut_ptr(), [SIZE, 1, SIZE]);
+            list.defer_read_back(readback, data.as_mut_ptr(), [SIZE, 1, SIZE], std::ptr::null_mut());
             list.close();
             host.execute(&[&list]);
             let markers = std::array::from_fn(|page| {

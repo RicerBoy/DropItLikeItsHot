@@ -14,6 +14,13 @@
 //!
 //! The default budget is half a second per title frame. A pass the title
 //! runs only once and whose pipeline takes longer is lost.
+//!
+//! `VICTORY_PIPELINE_WINDOW=1` (off by default) waits the way
+//! ZSlayerHQ/victory-world-runtime 99f8834 does: 12 s per title frame and
+//! kind (graphics, compute), a window the recording threads wait in
+//! together ([`Sharing::Window`]), so a draw is not dropped because another
+//! thread is waiting or because its pipeline is still being made after half
+//! a second.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -52,6 +59,11 @@ impl Pending {
             key,
             used: AtomicBool::new(false),
         }
+    }
+
+    /// Whether it is a compute pipeline.
+    fn computes(&self) -> bool {
+        matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
     }
 
     fn make(&self) {
@@ -100,18 +112,53 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
-/// Waiting allowed per title frame, over all threads.
+/// Waiting allowed per title frame, over all threads (with [`window`] on,
+/// per kind of pipeline).
 fn wait_budget() -> Duration {
+    #[cfg(test)]
+    if let Some(budget) = TEST_BUDGET.get() {
+        return budget;
+    }
     static BUDGET: OnceLock<Duration> = OnceLock::new();
     *BUDGET.get_or_init(|| {
         let millis = std::env::var("VICTORY_PIPELINE_WAIT_MS")
             .ok()
             .and_then(|value| value.trim().parse::<u64>().ok())
-            .unwrap_or(500);
-        tracing::info!(millis, "host pipeline wait budget per frame");
+            .unwrap_or(if window() { WINDOW_WAIT_MS } else { 500 });
+        tracing::info!(millis, window = window(), "host pipeline wait budget per frame");
         Duration::from_millis(millis)
     })
 }
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own frame budget, on its thread alone.
+    static TEST_BUDGET: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_PIPELINE_WINDOW=1`: the picture before frame rate. A frame
+/// waits for pipelines still being made rather than drop their draws and
+/// dispatches, up to [`WINDOW_WAIT_MS`] for each kind (graphics, compute),
+/// the threads together ([`Sharing::Window`]). Off by default.
+/// ZSlayerHQ/victory-world-runtime 99f8834 made this its default; on an
+/// RTX 5070 it gave three frames of 20-24 s while the world's graphics
+/// pipelines were made (that repository's issue 2).
+fn window() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WINDOW").is_some_and(|v| v == "1"))
+}
+
+/// The budget with [`window`] on (`VICTORY_PIPELINE_WAIT_MS` still sets
+/// it). At worst a frame waits twice this, both kinds' windows used up one
+/// after the other, which stays under the title's GPU watchdog: it ends a
+/// run whose frame takes more than 30 s (decision 0007).
+const WINDOW_WAIT_MS: u64 = 12_000;
+
+/// The title's GPU watchdog: one frame of more than this ends the run.
+const TITLE_WATCHDOG: Duration = Duration::from_secs(30);
+
+// Both kinds' windows, one after the other, stay under the watchdog.
+const _: () = assert!(2 * WINDOW_WAIT_MS < TITLE_WATCHDOG.as_millis() as u64);
 
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
@@ -158,17 +205,113 @@ pub(crate) fn early(p: &Arc<Pending>) {
     }
 }
 
-/// Whether the frame's budget is one for all threads together: a thread
-/// that waits takes what is left of it and gives back what it did not
-/// use. Counted only when a wait had ended, the budget was one per thread:
-/// each of the title's five recording threads began its first wait of a
-/// frame with nothing counted yet and waited the whole half second, 2.5 s
-/// of waiting in every frame in which pipelines were being made (runs
-/// 34-49: "2504 ms waiting for pipelines" in each such frame).
-/// On by default; `VICTORY_PIPELINE_WAIT_SHARED=0` counts as before.
-fn shared_budget() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
+/// How the threads that wait in one frame share its budget
+/// (`VICTORY_PIPELINE_WAIT_SHARED`). By default a thread that waits takes
+/// what is left of it and gives back what it did not use
+/// ([`Sharing::Reserve`]); with [`window`] on the budget is a window of
+/// waiting time ([`Sharing::Window`]); `window` and `reserve` pick either
+/// way, `0` the way before both. Counted only when a wait had ended, the
+/// budget was one per thread: each of the title's five recording threads
+/// began its first wait of a frame with nothing counted yet and waited the
+/// whole half second, 2.5 s of waiting in every frame in which pipelines
+/// were being made (runs 34-49: "2504 ms waiting for pipelines" in each
+/// such frame).
+fn shared_budget() -> Sharing {
+    static ON: OnceLock<Sharing> = OnceLock::new();
+    *ON.get_or_init(|| sharing_from(std::env::var("VICTORY_PIPELINE_WAIT_SHARED").ok().as_deref(), window()))
+}
+
+/// How the threads that wait in one frame count its budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sharing {
+    /// The budget is a window of waiting time: every thread may wait while
+    /// the time in which some thread has waited in this frame is shorter,
+    /// and nothing is reserved, so no thread drops a pipeline because
+    /// another is waiting. The threads' waits together take at most the
+    /// budget. Reserved, a thread that waited took the rest of the budget
+    /// and every other thread's new pipeline in that frame was dropped at
+    /// once (victory-world-runtime: a run of about 835 drops as "being
+    /// made" whose frame lines show at most 9 ms waited).
+    Window,
+    /// A thread that waits takes what is left of the budget and gives back
+    /// what it did not use; another thread asking meanwhile gets nothing.
+    Reserve,
+    /// `0`: each thread counts its waits once they have ended.
+    PerThread,
+}
+
+/// The way of counting the switch's value asks for; with [`window`] on
+/// the window is the default.
+fn sharing_from(value: Option<&str>, window: bool) -> Sharing {
+    match value.map(str::trim) {
+        Some("0") => Sharing::PerThread,
+        Some("reserve") => Sharing::Reserve,
+        Some("window") => Sharing::Window,
+        _ if window => Sharing::Window,
+        _ => Sharing::Reserve,
+    }
+}
+
+/// One frame's waiting (for one kind of pipeline, with [`window`] on).
+#[derive(Debug)]
+struct FrameWait {
+    frame: u64,
+    /// The waiting counted against the budget so far (the window: time in
+    /// which some thread waited, up to `since`).
+    spent: Duration,
+    /// The window: threads waiting now, and since when one has been.
+    waiting: u32,
+    since: Option<Instant>,
+}
+
+impl FrameWait {
+    const fn new() -> FrameWait {
+        FrameWait { frame: u64::MAX, spent: Duration::ZERO, waiting: 0, since: None }
+    }
+
+    /// A thread is to wait in `frame` at `now`: how long it may.
+    fn begin(&mut self, sharing: Sharing, frame: u64, budget: Duration, now: Instant) -> Duration {
+        if self.frame != frame {
+            *self = FrameWait { frame, ..FrameWait::new() };
+        }
+        if sharing == Sharing::Window {
+            let open = self.since.map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
+            let left = budget.saturating_sub(self.spent + open);
+            if !left.is_zero() {
+                if self.waiting == 0 {
+                    self.since = Some(now);
+                }
+                self.waiting += 1;
+            }
+            return left;
+        }
+        let left = budget.saturating_sub(self.spent);
+        if sharing == Sharing::Reserve {
+            self.spent += left;
+        }
+        left
+    }
+
+    /// The thread that [`begin`](Self::begin) gave `left` (more than
+    /// nothing) in `frame` has waited `waited`, and stops at `now`. A frame
+    /// that began meanwhile has its own budget.
+    fn end(&mut self, sharing: Sharing, frame: u64, left: Duration, waited: Duration, now: Instant) {
+        if self.frame != frame {
+            return;
+        }
+        match sharing {
+            Sharing::Window => {
+                self.waiting = self.waiting.saturating_sub(1);
+                if self.waiting == 0
+                    && let Some(at) = self.since.take()
+                {
+                    self.spent += now.saturating_duration_since(at);
+                }
+            }
+            Sharing::Reserve => self.spent = self.spent.saturating_sub(left - waited),
+            Sharing::PerThread => self.spent += waited,
+        }
+    }
 }
 
 /// Waits for `p` while frame `frame` has budget left.
@@ -178,24 +321,16 @@ fn wait(p: &Pending, frame: u64) {
         return;
     }
     // The frame the budget belongs to, and what was waited of it (or is
-    // taken by a thread waiting now).
-    static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
-    let shared = shared_budget();
-    let left = {
-        let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.0 != frame {
-            *spent = (frame, Duration::ZERO);
-        }
-        let left = budget.saturating_sub(spent.1);
-        if shared {
-            spent.1 += left;
-        }
-        left
-    };
+    // taken by a thread waiting now); with the window on, one for each kind
+    // (others, compute).
+    static FRAMES: [Mutex<FrameWait>; 2] = [const { Mutex::new(FrameWait::new()) }; 2];
+    let frame_wait = &FRAMES[usize::from(window() && p.computes())];
+    let sharing = shared_budget();
+    let started = Instant::now();
+    let left = frame_wait.lock().unwrap_or_else(|e| e.into_inner()).begin(sharing, frame, budget, started);
     if left.is_zero() {
         return;
     }
-    let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
@@ -207,17 +342,7 @@ fn wait(p: &Pending, frame: u64) {
     }
     drop(held);
     let waited = started.elapsed().min(left);
-    {
-        let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
-        // A frame that began meanwhile has its own budget.
-        if spent.0 == frame {
-            if shared {
-                spent.1 = spent.1.saturating_sub(left - waited);
-            } else {
-                spent.1 += waited;
-            }
-        }
-    }
+    frame_wait.lock().unwrap_or_else(|e| e.into_inner()).end(sharing, frame, left, waited, Instant::now());
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(
         crate::copystat::C::PipelineWaitUs,
@@ -457,6 +582,63 @@ fn drained() {
 }
 
 #[cfg(test)]
+mod window_tests {
+    use super::{FrameWait, Sharing, sharing_from};
+    use std::time::{Duration, Instant};
+
+    /// Two threads ask for pipelines still being made in one frame, the
+    /// second 1 ms after the first: with the window both may wait, inside
+    /// one window of the frame's budget, and neither drops its pipeline
+    /// because the other is waiting. The window bounds their waiting
+    /// together: once some thread has waited its whole length, a thread
+    /// that asks gets nothing. A new frame has a window of its own.
+    #[test]
+    fn two_threads_in_one_frame_both_wait_inside_the_window() {
+        let sharing = sharing_from(None, true);
+        assert_eq!(sharing, Sharing::Window);
+        let (budget, t0, ms) = (Duration::from_secs(12), Instant::now(), Duration::from_millis(1));
+        let mut w = FrameWait::new();
+        let a = w.begin(sharing, 7, budget, t0);
+        let b = w.begin(sharing, 7, budget, t0 + ms);
+        assert_eq!(a, budget);
+        assert_eq!(b, budget - ms, "the second thread drops its pipeline at once: {sharing:?} gives it {b:?}");
+        // Both made after 2 s: 2 s of the window gone.
+        w.end(sharing, 7, a, Duration::from_secs(2), t0 + Duration::from_secs(2));
+        w.end(sharing, 7, b, Duration::from_secs(2) - ms, t0 + Duration::from_secs(2));
+        assert_eq!(w.begin(sharing, 7, budget, t0 + Duration::from_secs(5)), Duration::from_secs(10));
+        // That thread waits out the rest: the window is used up.
+        w.end(sharing, 7, Duration::from_secs(10), Duration::from_secs(10), t0 + Duration::from_secs(15));
+        assert_eq!(w.begin(sharing, 7, budget, t0 + Duration::from_secs(16)), Duration::ZERO);
+        // The next frame.
+        assert_eq!(w.begin(sharing, 8, budget, t0 + Duration::from_secs(17)), budget);
+    }
+
+    /// By default (the window off) a thread that waits reserves the rest:
+    /// a second thread gets nothing while the first waits, and gets back
+    /// what the first did not use. `0`: each thread counts only waits that
+    /// have ended.
+    #[test]
+    fn the_default_way_of_counting_is_unchanged() {
+        assert_eq!(sharing_from(None, false), Sharing::Reserve);
+        assert_eq!(sharing_from(Some("1"), false), Sharing::Reserve);
+        assert_eq!(sharing_from(Some("window"), false), Sharing::Window);
+        assert_eq!(sharing_from(Some("reserve"), true), Sharing::Reserve);
+        assert_eq!(sharing_from(Some("0"), true), Sharing::PerThread);
+        let (budget, t0) = (Duration::from_millis(500), Instant::now());
+        let mut w = FrameWait::new();
+        assert_eq!(w.begin(Sharing::Reserve, 1, budget, t0), budget);
+        assert_eq!(w.begin(Sharing::Reserve, 1, budget, t0), Duration::ZERO);
+        w.end(Sharing::Reserve, 1, budget, Duration::from_millis(200), t0);
+        assert_eq!(w.begin(Sharing::Reserve, 1, budget, t0), Duration::from_millis(300));
+        let mut w = FrameWait::new();
+        assert_eq!(w.begin(Sharing::PerThread, 1, budget, t0), budget);
+        assert_eq!(w.begin(Sharing::PerThread, 1, budget, t0), budget);
+        w.end(Sharing::PerThread, 1, budget, Duration::from_millis(100), t0);
+        assert_eq!(w.begin(Sharing::PerThread, 1, budget, t0), Duration::from_millis(400));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -481,6 +663,10 @@ mod tests {
         // Simulate a worker that has taken the job but cannot finish it yet.
         p.queue_state.store(MAKING, Ordering::Relaxed);
         let p = Arc::new(p);
+        // No frame budget on this thread (`VICTORY_PIPELINE_WAIT_MS=0`): the
+        // request is not waited for, where `VICTORY_PIPELINE_WINDOW=1` would
+        // wait out a 12 s window for a pipeline that is never made.
+        super::TEST_BUDGET.set(Some(Duration::ZERO));
 
         assert!(!super::super::library::wanted_early(&p.key));
         assert!(ready(&p).is_none());
