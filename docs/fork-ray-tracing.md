@@ -12,7 +12,20 @@ traversal ends at the root and every ray misses. The emulated test below is the
 unit tests' reference; `VICTORY_RT_EMULATE=1` brings it back in a run only to
 compare with the old behaviour (it is in the shader cache key). The builder
 (`VICTORY_BVH_BUILDER=1`) is kept for capturing its inputs for a host
-structure, not as a way to play.
+structure, not as a way to play: on its own the switch is ignored, it runs
+only together with `VICTORY_RT_EMULATE=1` (#30).
+
+The title has no setting of its own for this: its pause menu's Settings
+(control scheme, controller, gameplay, display, UI, camera, audio,
+accessibility) has no graphics mode or ray-tracing option (#30).
+
+Stand-ins (#30, from ScarlettPort, off by default): `VICTORY_AMBIENT_STUB=1`
+makes the diffuse illumination's last pass
+(`indirect_diffuse_lighting:CS_ScreenProbes_TemporalResolve*`) write a grey
+floor (`VICTORY_AMBIENT_STUB_VALUE`, 0.1) and `VICTORY_SHADOWMASK_STUB=1`
+makes the ray-traced distant shadows write lit; the title's own programs
+translated with every image store writing the constant in the output's own
+encoding (`crates/victory-shader/src/emit/stand_in.rs`).
 
 ## What the title does
 

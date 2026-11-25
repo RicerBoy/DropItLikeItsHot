@@ -1045,6 +1045,13 @@ fn f16_nearest_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_F16_NEAREST").is_some_and(|v| v == "1"))
 }
 
+thread_local! {
+    /// While a stand-in is translated on this thread ([`super::stand_in`]):
+    /// what its image stores write instead of their data.
+    pub(super) static STORE_PLAN: std::cell::RefCell<Option<super::stand_in::Plan>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`f16_nearest_on`], for its thread only.
@@ -9632,9 +9639,23 @@ impl<'a> Lower<'a> {
             // width.
             let zero = self.s.m.f32(0);
             let mut vals = vec![zero; 4];
+            // A stand-in ([`super::stand_in`]): the plan's value in the
+            // output's own encoding, by the output's descriptor slot.
+            let slot = match src {
+                Source::Loaded { load, first } => match &self.x.p.blocks[load.0].insts[load.1].fields {
+                    Fields::Smem { offset, .. } => Some(*offset as u32 / 4 + u32::from(*first)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let planned = STORE_PLAN.with(|p| p.borrow_mut().as_mut().map(|p| p.bits(slot)));
             let mut packed = 0u8;
             for (ch, slot) in vals.iter_mut().enumerate() {
                 if (*dmask >> ch) & 1 == 0 {
+                    continue;
+                }
+                if let Some(bits) = planned {
+                    *slot = self.s.m.f32(bits[ch]);
                     continue;
                 }
                 // d16: two f16 channels per VGPR, low half first.

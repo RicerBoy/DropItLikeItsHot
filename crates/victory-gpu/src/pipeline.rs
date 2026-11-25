@@ -221,7 +221,8 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
 /// made" would be a dropped stage). One that cannot be made turns the
 /// builder off for the rest of the run.
 ///
-/// shortcut: and only with `VICTORY_BVH_BUILDER=1`, until a run has shown
+/// shortcut: and only with `VICTORY_BVH_BUILDER=1 VICTORY_RT_EMULATE=1`
+/// ([`builder_allowed`]), until a run has shown
 /// the whole builder and the host side of title memory by address
 /// (`memory.rs`) working on a card; nothing reads the structures before
 /// the programs that walk them translate.
@@ -287,12 +288,31 @@ pub(crate) fn builder_off(why: &'static str) {
     }
 }
 
+/// Whether a run may start the builder: `VICTORY_BVH_BUILDER=1` together
+/// with `VICTORY_RT_EMULATE=1`. With ray tracing off (the default, #27)
+/// the node test reads no structure, so building them only costs card
+/// time and stores into title memory (#30); the switch alone is ignored.
+/// It stays for comparing with the emulated test and, later, for
+/// capturing the builder's inputs for a host structure (#29).
+fn builder_allowed(builder: Option<&std::ffi::OsStr>, emulate: Option<&std::ffi::OsStr>) -> bool {
+    let on = |v: Option<&std::ffi::OsStr>| v.is_some_and(|v| v == "1");
+    on(builder) && on(emulate)
+}
+
 /// At a dispatch of a builder pipeline: whether the builder runs (see
 /// [`Builder`]).
 #[cfg(windows)]
 pub(crate) fn builder_runs() -> bool {
     static ALLOWED: OnceLock<bool> = OnceLock::new();
-    if !*ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
+    let allowed = *ALLOWED.get_or_init(|| {
+        let builder = std::env::var_os("VICTORY_BVH_BUILDER");
+        let allowed = builder_allowed(builder.as_deref(), std::env::var_os("VICTORY_RT_EMULATE").as_deref());
+        if !allowed && builder.as_deref().is_some_and(|v| v == "1") {
+            tracing::warn!("VICTORY_BVH_BUILDER=1 is ignored: ray tracing is off, nothing reads the structures (VICTORY_RT_EMULATE=1 to compare)");
+        }
+        allowed
+    });
+    if !allowed {
         return false;
     }
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -858,6 +878,17 @@ mod tests {
             super::parse_skip_hashes(" 0123456789ABCDEF, 0123456789abcde, xyz, 0011223344556677,"),
             ["0123456789abcdef", "0011223344556677"]
         );
+    }
+
+    #[test]
+    fn the_builder_runs_only_with_the_emulated_node_test() {
+        use std::ffi::OsStr;
+        let one = Some(OsStr::new("1"));
+        assert!(super::builder_allowed(one, one));
+        assert!(!super::builder_allowed(one, None));
+        assert!(!super::builder_allowed(one, Some(OsStr::new("0"))));
+        assert!(!super::builder_allowed(None, one));
+        assert!(!super::builder_allowed(None, None));
     }
 
     use super::*;

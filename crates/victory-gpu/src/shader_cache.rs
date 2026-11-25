@@ -199,6 +199,9 @@ fn has_entry(cache: &Cache, key: &[u8; 32], container: &[u8]) -> bool {
 
 /// Uses an in-memory translation when the disk cache cannot be written.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    if let Some(shader) = stand_in(container) {
+        return Ok(shader);
+    }
     let (result, status) = match CACHE.get() {
         Some(cache) => lookup(cache, container),
         None => (
@@ -219,6 +222,66 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
         counter.fetch_add(1, Ordering::Relaxed);
     }
     result
+}
+
+/// The stand-ins of `victory_shader::emit::stand_in` (#30), each opt-in:
+/// `VICTORY_AMBIENT_STUB=1` (the diffuse illumination's last pass writes
+/// `VICTORY_AMBIENT_STUB_VALUE`, 0.1 grey by default) and
+/// `VICTORY_SHADOWMASK_STUB=1` (the ray-traced distant shadows write
+/// `VICTORY_SHADOWMASK_STUB_VALUE`, 1 = lit); each output in its own
+/// encoding by slot (`VICTORY_AMBIENT_STUB_SLOTS="152=rgb9e5,208=mask,*=f"`
+/// adds to the measured layout), for the containers in
+/// `VICTORY_AMBIENT_STUB_HASHES` / `VICTORY_SHADOWMASK_STUB_HASHES` (the
+/// title's by default, by the hash the pipeline log names). With ray
+/// tracing off (#27) what those passes read never comes. Not cached: the
+/// cache keys by container. From ScarlettPort (runtime/victory, GPL-3.0).
+fn stand_in(container: &[u8]) -> Option<HostShader> {
+    use victory_shader::emit::stand_in as s;
+    let hash = blake3::hash(container).to_hex()[..16].to_owned();
+    let kinds = [
+        ("VICTORY_AMBIENT_STUB", s::AMBIENT_HASHES, s::AMBIENT_VALUE, s::ambient_slots(&hash)),
+        ("VICTORY_SHADOWMASK_STUB", s::SHADOWMASK_HASHES, s::SHADOWMASK_VALUE, s::SHADOWMASK_SLOTS),
+    ];
+    for (name, hashes, value, defaults) in kinds {
+        if std::env::var(name).ok().as_deref().map(str::trim) != Some("1") {
+            continue;
+        }
+        let listed = match std::env::var(format!("{name}_HASHES")) {
+            Ok(v) => v
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .any(|h| h.eq_ignore_ascii_case(&hash)),
+            Err(_) => hashes.contains(&hash.as_str()),
+        };
+        if !listed {
+            continue;
+        }
+        let value = std::env::var(format!("{name}_VALUE"))
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .unwrap_or(value);
+        let slots = std::env::var(format!("{name}_SLOTS")).unwrap_or_default();
+        let plan = s::Plan::new(value).with_overrides(defaults).with_overrides(&slots);
+        let made = s::storing_plan(canonical_container(container), plan)
+            .map_err(|e| e.to_string())
+            .and_then(|(mut shader, plan)| {
+                validate_translation(&mut shader)?;
+                Ok((shader, plan))
+            });
+        match made {
+            Ok((shader, plan)) => {
+                tracing::warn!(
+                    %hash,
+                    stand_in = name,
+                    value,
+                    outputs = ?plan.seen,
+                    "pass replaced by a stand-in writing each output in its own encoding"
+                );
+                return Some(shader);
+            }
+            Err(error) => tracing::warn!(%hash, stand_in = name, %error, "stand-in does not translate"),
+        }
+    }
+    None
 }
 
 /// Why a translation failed: the translator's refusal (an unsupported construct is
@@ -760,6 +823,7 @@ mod tests {
                     "VICTORY_WAVE_DEEP_SKIPS",
                     "VICTORY_WAVE_OWN_BITS",
                     "VICTORY_F16_NEAREST",
+                    "VICTORY_RT_EMULATE",
                 ]
                 .map(|name| (name, std::env::var_os(name))),
                 victory_shader::emit::shader_opt(),
