@@ -62,7 +62,7 @@ Speed and memory:
 - Waits for memory values, write-watch queries and page queries no longer walk page tables per call.
 - Large title buffers get a copy in card memory, with shader writes found by hashing on the card.
 - Submissions can be sent ahead of the wait for the card (`VICTORY_LATE_WAIT`), with a relay thread that lands results as the card finishes (`VICTORY_RELAY`, at stage 2 by default; `0` turns it off): in a first five-minute run the card's idle time behind the submitting thread fell from about 136 to 30 ms per frame.
-- Title memory can be opened as a graphics heap so that buffers are used in place instead of copied (`VICTORY_INPLACE`, first stage only; a probe confirmed the approach on the test GPU).
+- Title memory can be opened as a graphics heap so that buffers are used in place instead of copied (`VICTORY_INPLACE=1` windows outside buffers, `=2` title buffers too, `=3` also the big ones kept in the card's memory, off by default; buffers in place declare their shader writes so the relay waits for them and other copies see them; private memory, and the page pool with `VICTORY_POOL_COMMIT=1`, which makes its sections committed a chunk at a time (`VICTORY_POOL_CHUNK_MB`, 1024) so that a window there is a buffer in the section's heap; a probe confirmed the approach on the test GPU).
 - The bindless texture queue no longer uploads stale views; the view table no longer grows without bound; the pipeline library is mapped instead of read into memory.
 - An intermittent device loss was traced to the pipeline library file being replaced while mapped; fixed.
 

@@ -11,7 +11,7 @@ use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
@@ -342,18 +342,129 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 
 const PAGE: usize = 64 << 10;
 
-struct Section(HANDLE);
+/// A pagefile-backed section of physical pages: made at once (the
+/// default), or, for the pool in committed chunks ([`pool_chunk`]), when
+/// one of its pages is first mapped or written.
+struct Section {
+    /// The handle and whether the section was made committed; a handle of
+    /// 0 if making it failed.
+    made: OnceLock<(usize, bool)>,
+    /// Bytes.
+    size: usize,
+}
 
-// SAFETY: a section handle may be used from any thread.
-unsafe impl Send for Section {}
-// SAFETY: as above.
-unsafe impl Sync for Section {}
+impl Section {
+    /// A section made already.
+    fn ready(handle: HANDLE, size: usize, committed: bool) -> Section {
+        Section {
+            made: OnceLock::from((handle as usize, committed)),
+            size,
+        }
+    }
+
+    /// A section made committed when first needed.
+    fn lazy(size: usize) -> Section {
+        Section {
+            made: OnceLock::new(),
+            size,
+        }
+    }
+
+    fn made(&self) -> (usize, bool) {
+        *self.made.get_or_init(|| {
+            make_section(self.size, true).map_or((0, false), |(h, c)| (h as usize, c))
+        })
+    }
+
+    /// The handle (null if the section could not be made: mapping and
+    /// writing its pages fail).
+    fn handle(&self) -> HANDLE {
+        self.made().0 as HANDLE
+    }
+
+    /// Whether the section's pages are all committed already.
+    fn committed(&self) -> bool {
+        self.made().1
+    }
+}
 
 impl Drop for Section {
     fn drop(&mut self) {
-        // SAFETY: our handle; views keep the section alive on their own.
-        unsafe { CloseHandle(self.0) };
+        if let Some(&(handle, _)) = self.made.get()
+            && handle != 0
+        {
+            // SAFETY: our handle; views keep the section alive on their own.
+            unsafe { CloseHandle(handle as HANDLE) };
+        }
     }
+}
+
+/// A pagefile-backed section of `size` bytes, made with `SEC_COMMIT` if
+/// `commit` (all its commit charge at once, its pages free until touched),
+/// else with `SEC_RESERVE` (pages committed when first mapped or written,
+/// [`commit`]); a committed one the host cannot commit is made reserved
+/// instead. Told to the GPU side: only a committed section can be opened
+/// as a host heap (title memory in place). The handle, and whether it is
+/// committed.
+fn make_section(size: usize, commit: bool) -> Option<(HANDLE, bool)> {
+    let create = |flag| {
+        // SAFETY: plain section creation.
+        unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | flag,
+                (size as u64 >> 32) as u32,
+                size as u32,
+                std::ptr::null(),
+            )
+        }
+    };
+    let mut made = (
+        create(if commit { SEC_COMMIT } else { SEC_RESERVE }),
+        commit,
+    );
+    if made.0.is_null() && commit {
+        let error = std::io::Error::last_os_error();
+        tracing::warn!(size, %error, "a committed section of physical pages failed: made reserved");
+        made = (create(SEC_RESERVE), false);
+    }
+    if made.0.is_null() {
+        let error = std::io::Error::last_os_error();
+        tracing::warn!(size, %error, "a section of physical pages failed");
+        return None;
+    }
+    victory_gpu::title_memory_section(made.0 as usize, size as u64, made.1);
+    Some(made)
+}
+
+/// `VICTORY_POOL_COMMIT=1`: the title's physical pages in sections made
+/// committed, so that the GPU side can open what the card reads of them in
+/// place (`VICTORY_INPLACE`: a buffer over the section, no host copy). The
+/// title asks for 6.1 GiB at once, and a committed section takes all its
+/// commit charge when made, which this PC's world often does not have: the
+/// pages are cut in chunks of `VICTORY_POOL_CHUNK_MB` (1024), each made
+/// when the first of its pages is mapped or written, so the charge stays
+/// near what is mapped (a chunk at most more). A window in place must lie
+/// in one chunk. The pages per chunk if on; off under Wine, which commits
+/// whole sections anyway.
+fn pool_chunk() -> Option<usize> {
+    static CHUNK: LazyLock<Option<usize>> = LazyLock::new(|| {
+        if on_wine() || std::env::var("VICTORY_POOL_COMMIT").ok().as_deref() != Some("1") {
+            return None;
+        }
+        let mb = std::env::var("VICTORY_POOL_CHUNK_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&mb| mb > 0)
+            .unwrap_or(1024);
+        tracing::info!(
+            mb,
+            "physical pages in committed sections, made a chunk at a time"
+        );
+        Some((mb << 20).div_ceil(PAGE))
+    });
+    *CHUNK
 }
 
 /// Where a page lives, or what a view starts with: a section and a page
@@ -407,54 +518,56 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // A pagefile-backed section of `size` bytes, its pages committed when
-    // first mapped or written (`commit`): the title asks for 6.1
-    // GiB at once, which a busy host often cannot commit (error 1450).
-    // SAFETY: plain section creation.
-    let handle = unsafe {
-        CreateFileMappingW(
-            INVALID_HANDLE_VALUE,
-            std::ptr::null(),
-            // Under Wine a committed section is a sparse file, free until
-            // touched, and committing a reserved one page by page costs a
-            // wineserver request each that scans every range committed so
-            // far: commit it whole there.
-            PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
-            (size as u64 >> 32) as u32,
-            size as u32,
-            std::ptr::null(),
-        )
-    };
-    if handle.is_null() {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
+    let Some(first) = allocate_physical(n, size, pool_chunk()) else {
+        tracing::warn!(n, "XMemAllocatePhysicalPages failed");
         // SAFETY: checked non-null.
         unsafe { count.write(0) };
         return 0;
-    }
+    };
     tracing::debug!(
         n,
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages"
     );
-    // For the GPU side's in-place census: only a committed section can be
-    // opened as a host heap.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
-    let section = Arc::new(Section(handle));
+    for index in 0..n {
+        // SAFETY: the title passes room for `n` page numbers.
+        unsafe { pages.add(index).write(first + index * FRAMES) };
+    }
+    1
+}
+
+/// `n` new pages (`size` bytes), numbered from the one returned on, in
+/// steps of [`FRAMES`]: in one section made now, its pages committed when
+/// first mapped or written ([`commit`]: the title asks for 6.1 GiB at
+/// once, which a busy host often cannot commit, error 1450); or, with
+/// `chunk` pages to a chunk ([`pool_chunk`]), in committed sections made a
+/// chunk at a time.
+fn allocate_physical(n: usize, size: usize, chunk: Option<usize>) -> Option<usize> {
+    let sections: Vec<Arc<Section>> = match chunk {
+        None => {
+            // Under Wine a committed section is a sparse file, free until
+            // touched, and committing a reserved one page by page costs a
+            // wineserver request each that scans every range committed so
+            // far: commit it whole there.
+            let (handle, committed) = make_section(size, on_wine())?;
+            vec![Arc::new(Section::ready(handle, size, committed))]
+        }
+        Some(chunk) => (0..n.div_ceil(chunk))
+            .map(|k| Arc::new(Section::lazy((n - k * chunk).min(chunk) * PAGE)))
+            .collect(),
+    };
+    let per = chunk.unwrap_or(n).max(1);
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
     for index in 0..n {
         let slice = Slice {
-            section: section.clone(),
-            index,
+            section: sections[index / per].clone(),
+            index: index % per,
         };
-        let number = first + index * FRAMES;
-        physical.pages.insert(number, slice);
-        // SAFETY: the title passes room for `n` page numbers.
-        unsafe { pages.add(index).write(number) };
+        physical.pages.insert(first + index * FRAMES, slice);
     }
-    1
+    Some(first)
 }
 
 /// Page numbers count 4 KiB frames, so a 64 KiB page's is a multiple of
@@ -490,7 +603,7 @@ impl View {
         // SAFETY: slices of a section we own; the view is ours until dropped.
         let at = unsafe {
             MapViewOfFile(
-                slice.section.0,
+                slice.section.handle(),
                 FILE_MAP_WRITE,
                 (offset >> 32) as u32,
                 offset as u32,
@@ -501,7 +614,7 @@ impl View {
             return None;
         }
         let view = View { at, len };
-        commit(at.Value as usize, len).then_some(view)
+        commit(at.Value as usize, len, slice.section.committed()).then_some(view)
     }
 
     fn bytes(&mut self) -> &mut [u8] {
@@ -815,7 +928,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
             MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
         );
         MapViewOfFile3(
-            slice.section.0,
+            slice.section.handle(),
             GetCurrentProcess(),
             base as *const c_void,
             (slice.index * PAGE) as u64,
@@ -835,7 +948,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
         );
         return false;
     }
-    if !commit(base, len) {
+    if !commit(base, len, slice.section.committed()) {
         // SAFETY: the view just mapped, back to a placeholder.
         unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
         return false;
@@ -843,7 +956,12 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     // New contents, read-write: the GPU side's copies no longer guard it.
     victory_gpu::title_memory_remapped(base, len);
     // What the range shows now, for the GPU side's in-place census.
-    victory_gpu::title_memory_view(base, len, slice.section.0 as usize, (slice.index * PAGE) as u64);
+    victory_gpu::title_memory_view(
+        base,
+        len,
+        slice.section.handle() as usize,
+        (slice.index * PAGE) as u64,
+    );
     for k in 0..len / PAGE {
         let shown = physical.shown.entry(slice.key(k)).or_default();
         shown.push(base + k * PAGE);
@@ -852,9 +970,10 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     true
 }
 
-/// Commits the section pages a view shows (once per page, whichever view).
-fn commit(base: usize, len: usize) -> bool {
-    if on_wine() {
+/// Commits the section pages a view shows (once per page, whichever view);
+/// nothing to do for a section made `committed`.
+fn commit(base: usize, len: usize, committed: bool) -> bool {
+    if committed || on_wine() {
         return true; // sections are committed whole there
     }
     // SAFETY: `[base, base + len)` is a view of a reserved section.
@@ -1543,6 +1662,53 @@ mod tests {
         assert_eq!(shown(pages[3]), [at + 3 * PAGE]);
         XMemMapPhysicalPages(base, 8, std::ptr::null());
         assert!(pages.iter().all(|&p| shown(p).is_empty()));
+    }
+
+    /// The pool in committed chunks (`VICTORY_POOL_COMMIT`): a chunk's
+    /// section is made, committed, when one of its pages is first used; a
+    /// run of pages stops at a chunk's end; bytes written and mapped across
+    /// chunks are where they belong.
+    #[test]
+    fn committed_chunks_are_made_when_used_and_split_runs() {
+        let first = allocate_physical(5, 5 * PAGE, Some(2)).expect("allocated");
+        let pages: Vec<usize> = (0..5).map(|k| first + k * FRAMES).collect();
+        let section = |page: usize| physical().pages[&page].section.clone();
+        assert!(section(pages[0]).made.get().is_none(), "made before use");
+        assert_eq!(
+            (section(pages[1]).size, section(pages[4]).size),
+            (2 * PAGE, PAGE)
+        );
+        assert!(Arc::ptr_eq(&section(pages[0]), &section(pages[1])));
+        assert!(!Arc::ptr_eq(&section(pages[1]), &section(pages[2])));
+        let lengths =
+            runs(&pages, 0, 5 * PAGE).map(|r| r.iter().map(|&(_, n)| n).collect::<Vec<_>>());
+        assert_eq!(lengths, Some(vec![2, 2, 1]));
+        let data: Vec<u8> = (0..3 * PAGE).map(|i| (i * 13 % 251) as u8).collect();
+        assert!(write_physical(&pages, PAGE, &data));
+        assert!(section(pages[1]).committed() && section(pages[4]).committed());
+        let seen: Vec<u8> = pages.iter().flat_map(|&p| page_bytes(p)).collect();
+        assert!(seen[..PAGE].iter().all(|&b| b == 0));
+        assert_eq!(seen[PAGE..4 * PAGE], data[..]);
+        // Mapped into title memory across the chunks: one view each.
+        let kind = MEM_RESERVE | PAGES_64K;
+        let base = XMemVirtualAlloc(std::ptr::null_mut(), 8 * PAGE, kind, 3, PAGE_READWRITE);
+        assert!(!base.is_null());
+        assert_eq!(XMemMapPhysicalPages(base, 5, pages.as_ptr()), base);
+        assert_eq!(
+            physical()
+                .views
+                .range(base as usize..)
+                .take_while(|v| *v.0 < base as usize + 5 * PAGE)
+                .count(),
+            3
+        );
+        // SAFETY: five pages just mapped read-write at `base`.
+        let shown = unsafe { std::slice::from_raw_parts_mut(base.cast::<u8>(), 5 * PAGE) };
+        assert_eq!(shown[PAGE..4 * PAGE], data[..]);
+        shown[2 * PAGE - 1] = 0xa5;
+        assert_eq!(page_bytes(pages[1])[PAGE - 1], 0xa5);
+        XMemMapPhysicalPages(base, 8, std::ptr::null());
+        assert_eq!(XMemFreePhysicalPages(5, pages.as_ptr()), 1);
     }
 
     #[test]
