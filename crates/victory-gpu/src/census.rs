@@ -59,15 +59,18 @@ pub fn title_memory_reserved(at: usize, len: usize, kind: u32, flags: u64, prote
 pub(crate) fn skip_wc_back() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = skip_wc_compare() || split_wc() || std::env::var_os("VICTORY_SKIP_WC_BACK").is_some_and(|v| v == "1");
-        if on {
+        let asked = std::env::var_os("VICTORY_SKIP_WC_BACK").is_some_and(|v| v == "1");
+        let on = skip_wc_compare() || split_wc() || asked;
+        // Under stage 1 (the default) the merge closes the hazard: no warning.
+        if on && !split_wc() {
             tracing::warn!("VICTORY_SKIP_WC_BACK=1: shader writes to write-combining title memory are NOT copied back (experiment)");
         }
         on
     })
 }
 
-/// `VICTORY_SPLIT_MEM_WC=1`, split memory stage 1 (#48; off by default):
+/// Split memory stage 1 (#48; on by default, `VICTORY_SPLIT_MEM_WC=0` turns
+/// it off):
 /// what shaders wrote to a card copy of write-combining title memory stays
 /// on the card, as with [`skip_wc_back`] (which it turns on), and the
 /// stale-bytes hazard of that experiment is closed on the card: such a copy
@@ -75,15 +78,26 @@ pub(crate) fn skip_wc_back() -> bool {
 /// CPU's side sends up is merged into the card's side by `CARD_MERGE`
 /// ([`merge_rule`]) instead of copied over it, so only the bytes the CPU
 /// changed land and the card's own writes around them survive.
+///
+/// On by default since the read check (`crate::wccheck`) found no CPU read
+/// of those bytes on the prison route but the copy's own merged refresh,
+/// and the bench measured it ~20 ms a frame faster (#48).
 pub(crate) fn split_wc() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_SPLIT_MEM_WC").is_some_and(|v| v == "1");
+        let on = split_wc_from(std::env::var_os("VICTORY_SPLIT_MEM_WC").as_deref());
         if on {
-            tracing::warn!("VICTORY_SPLIT_MEM_WC=1: shader writes to write-combining title memory stay on the card; the CPU's changes are merged in there");
+            tracing::info!("split memory stage 1: shader writes to write-combining title memory stay on the card; the CPU's changes are merged in there (VICTORY_SPLIT_MEM_WC=0 turns it off)");
+        } else {
+            tracing::warn!("VICTORY_SPLIT_MEM_WC=0: shader writes to write-combining title memory are copied back (split memory stage 1 off)");
         }
         on
     })
+}
+
+/// [`split_wc`] from the switch's value: on unless it is `0`.
+fn split_wc_from(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
 }
 
 /// With [`split_wc`]: ranges merged on the card, their bytes, and twins
@@ -414,6 +428,14 @@ fn report_if_due() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage_1_is_on_unless_switched_off() {
+        use std::ffi::OsStr;
+        assert!(split_wc_from(None));
+        assert!(split_wc_from(Some(OsStr::new("1"))));
+        assert!(!split_wc_from(Some(OsStr::new("0"))));
+    }
 
     #[test]
     fn the_merge_keeps_the_cards_writes_where_the_cpu_changed_nothing() {
