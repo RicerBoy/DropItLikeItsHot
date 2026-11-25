@@ -62,6 +62,10 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// `D3D12_FEATURE_D3D12_OPTIONS5.RaytracingTier`: 0 none, 10 tier 1.0,
+    /// 11 tier 1.1 (inline ray queries, what the hardware ray-tracing path
+    /// needs; [`crate::rt`]).
+    raytracing_tier: i32,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -670,6 +674,17 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host wave lanes");
             victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
+        // Ray tracing on the RT cores (docs/rt-hardware-path.md): DXR tier
+        // 1.1 has inline ray queries, which the translated trace programs
+        // use behind VICTORY_RT_HW=1; without it ray tracing is off.
+        let raytracing_tier = crate::rt::raytracing_tier(&device);
+        tracing::info!(
+            tier = raytracing_tier,
+            inline_queries = raytracing_tier >= crate::rt::TIER_1_1,
+            device5 = device.cast::<ID3D12Device5>().is_ok(),
+            requested = crate::rt::requested(),
+            "host ray tracing (DXR) tier"
+        );
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -723,6 +738,7 @@ fn create() -> windows::core::Result<Host> {
             next_rtv: AtomicU32::new(0),
             presenter: Mutex::new(None),
             adapter,
+            raytracing_tier,
         })
     }
 }
@@ -3457,6 +3473,12 @@ impl Host {
             tracing::info!(mesh, "host mesh shader support");
             mesh
         })
+    }
+
+    /// The host's DXR tier (`D3D12_RAYTRACING_TIER`: 0, 10 or 11), queried
+    /// and logged at device creation.
+    pub(crate) fn raytracing_tier(&self) -> i32 {
+        self.raytracing_tier
     }
 
     /// Whether the host GPU supports the depth bounds test; logged once.
