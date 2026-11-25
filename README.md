@@ -190,6 +190,13 @@ cargo build --release -p victory
 target\release\victory.exe run <game dir>\<the title's exe> --execute
 ```
 
+Or, for normal play with the log in `%TEMP%\victory-play.log` (clears debugging
+switches such as `VICTORY_KEYS` / `VICTORY_CAPTURE` first):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\play.ps1 -Game "<game dir>\<the title's exe>"
+```
+
 The window caption shows the framerate. Saves, settings and `crashes.log`
 are kept under the data folder (default `%LOCALAPPDATA%\victory\data`), derived
 data under the cache folder.
