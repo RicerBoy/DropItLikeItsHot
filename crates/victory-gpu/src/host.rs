@@ -4551,6 +4551,7 @@ impl Host {
 
     /// A new list, open for recording.
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
+        crate::census::made(8, 0);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -4889,6 +4890,15 @@ impl Host {
                 }
             }
         }
+        // Experiment (`VICTORY_SKIP_WC_COMPARE=1`): copies of write-combining
+        // title memory are left out of the hashing and the compare; nothing
+        // of them is fetched back. Pending ranges are still closed by the
+        // flights' own declared writes (`declared_writes`).
+        if crate::census::skip_wc_compare() {
+            let before = declared.len();
+            declared.retain(|(shadow, _)| !crate::census::is_wc(shadow.title_start()));
+            crate::census::UNCOMPARED.fetch_add((before - declared.len()) as u64, Ordering::Relaxed);
+        }
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
@@ -4943,6 +4953,11 @@ impl Host {
                             crate::shadow::CARD_STATS[0].fetch_add((b - a) as u64, Ordering::Relaxed);
                         }
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+                        crate::census::sent(
+                            shadow.title_start(),
+                            ranges.iter().map(|&(a, b)| (b - a) as u64).sum(),
+                            ranges.len() as u64,
+                        );
                         let Some(before) = before else {
                             continue;
                         };
@@ -5324,6 +5339,9 @@ impl Host {
                         let shadow = &plan.ranges[i].shadow;
                         let key = (std::sync::Arc::as_ptr(shadow) as usize, lo, hi);
                         merged.insert(key);
+                        if crate::census::skip_back(shadow.title_start(), (hi - lo) as u64) {
+                            continue;
+                        }
                         if last.get(&key) != Some(&n) {
                             PUSH_STATS[3].fetch_add(1, Ordering::Relaxed);
                             continue;
@@ -5362,7 +5380,10 @@ impl Host {
                         // Only the 4 KiB parts flagged, each once; touching
                         // parts are fetched and merged as one.
                         for (lo, hi) in r.shadow.card_piece_parts(&r.span, p, mask) {
-                            if merged.contains(&(copy, lo, hi)) || !seen.insert((copy, lo, hi)) {
+                            if merged.contains(&(copy, lo, hi))
+                                || crate::census::skip_back(r.shadow.title_start(), (hi - lo) as u64)
+                                || !seen.insert((copy, lo, hi))
+                            {
                                 continue;
                             }
                             if plan.push.is_some() {
@@ -5376,6 +5397,7 @@ impl Host {
                         }
                     }
                     crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
+                    crate::census::compared(r.shadow.title_start(), u64::from(r.span.pieces));
                 }
             }
         }
@@ -5467,6 +5489,11 @@ impl Host {
             CARD_STATS[4].fetch_add(total, Ordering::Relaxed);
             CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
             CARD_STATS[6].fetch_add(us, Ordering::Relaxed);
+            if crate::census::on() {
+                for (shadow, lo, hi, _) in &pieces {
+                    crate::census::fetched(shadow.title_start(), (hi - lo) as u64);
+                }
+            }
         }
         if wide_merge() && pieces.len() >= 8 {
             // Every entry in `pieces` is deduplicated by `(copy, lo, hi)` on
@@ -5703,7 +5730,9 @@ impl Host {
                     // Only the 4 KiB parts the compare flagged, each once;
                     // touching parts are fetched and merged as one.
                     for (lo, hi) in r.shadow.card_piece_parts(&r.span, p, mask) {
-                        if !seen.insert((std::sync::Arc::as_ptr(&r.shadow) as usize, lo, hi)) {
+                        if crate::census::skip_back(r.shadow.title_start(), (hi - lo) as u64)
+                            || !seen.insert((std::sync::Arc::as_ptr(&r.shadow) as usize, lo, hi))
+                        {
                             continue;
                         }
                         match pieces.last_mut() {
@@ -5714,6 +5743,7 @@ impl Host {
                     }
                 }
                 crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
+                crate::census::compared(r.shadow.title_start(), u64::from(r.span.pieces));
             }
         }
         let mut written: Vec<Vec<usize>> = plans.iter().map(|p| vec![0usize; p.ranges.len()]).collect();
@@ -5758,6 +5788,11 @@ impl Host {
                 CARD_STATS[4].fetch_add(total, Ordering::Relaxed);
                 CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
                 CARD_STATS[6].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+                if crate::census::on() {
+                    for &(k, i, lo, hi, _) in &pieces {
+                        crate::census::fetched(plans[k].ranges[i].shadow.title_start(), (hi - lo) as u64);
+                    }
+                }
             }
             // (plan, range) -> its place in one flat list of counters
             let base: Vec<usize> = plans
@@ -8410,6 +8445,7 @@ impl Host {
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need.
     pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        crate::census::made(0, size);
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_READBACK,
             ..Default::default()
@@ -8491,6 +8527,7 @@ impl Host {
     }
 
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        crate::census::made(1, size);
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -9629,6 +9666,7 @@ impl Host {
     }
 
     fn shared_buffer_committed_in(&self, size: u64, card: bool) -> Option<(ID3D12Resource, *mut u8)> {
+        crate::census::made(2, size);
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = shared_heap_properties(card);
@@ -9663,6 +9701,7 @@ impl Host {
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state.
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        crate::census::made(3, size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {

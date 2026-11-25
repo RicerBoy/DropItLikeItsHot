@@ -55,6 +55,8 @@ pub mod root;
 #[cfg(windows)]
 pub mod rt;
 #[cfg(windows)]
+mod census;
+#[cfg(windows)]
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
@@ -87,6 +89,8 @@ pub fn gpu_info() -> Option<GpuInfo> {
 
 #[cfg(windows)]
 pub use host::on_failure;
+#[cfg(windows)]
+pub use census::title_memory_reserved;
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view};
 #[cfg(windows)]
