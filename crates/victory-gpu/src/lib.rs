@@ -25,6 +25,8 @@ pub mod device;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod diagstream;
 #[cfg(windows)]
+mod dirty;
+#[cfg(windows)]
 mod draw;
 #[cfg(windows)]
 mod dxc;

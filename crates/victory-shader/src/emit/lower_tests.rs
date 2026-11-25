@@ -977,6 +977,98 @@ mod fork_tests {
         assert!(l.root_uavs.contains(&crate::emit::SLOT_HEAP_MARKS));
     }
 
+    /// Split memory mode stage 2 (`VICTORY_DIRTY_BITMAP=1`, #48): stores and
+    /// atomic operations through the view heap's unordered buffer views
+    /// mark their title pages in the dirty bitmap (`u<SLOT_DIRTY>`), found
+    /// through the heap's dirty table (`t<SLOT_DIRTY>`); off, nothing of it
+    /// is made and the program is as before.
+    #[test]
+    fn heap_buffer_stores_mark_their_pages_only_with_dirty_marks() {
+        use crate::emit::{SLOT_DIRTY, TEST_DIRTY_MARKS};
+        let picked = |stores: &[u32]| {
+            let mut words = vec![
+                0xBE84_0300, // s_mov_b32 s4, s0 (resource heap base)
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF408_0202,
+                0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (UAV @ 0)
+                0x7E00_0280, // v_mov_b32 v0, 0
+                0x7E02_0280, // v_mov_b32 v1, 0
+            ];
+            words.extend_from_slice(stores);
+            words.push(S_ENDPGM);
+            lower_with(&words, vec![root(RootType::ResourceHeap, 0, 0)], vec![]).unwrap()
+        };
+        let marks = |l: &Lowered| (l.root_srvs.contains(&SLOT_DIRTY), l.root_uavs.contains(&SLOT_DIRTY));
+        let stores: [(&str, [u32; 2]); 4] = [
+            ("buffer_store_dword v1, v0, s[8:11], 0 offen offset:16", [0xE070_1010, 0x8002_0100]),
+            ("buffer_store_byte v1, v0, s[8:11], 0 offen", [0xE060_1000, 0x8002_0100]),
+            ("buffer_store_short v1, v0, s[8:11], 0 offen", [0xE068_1000, 0x8002_0100]),
+            ("buffer_atomic_add v1, v0, s[8:11], 0 offen", [0xE0C8_1000, 0x8002_0100]),
+        ];
+        for (what, store) in stores {
+            let was = TEST_DIRTY_MARKS.replace(Some(false));
+            let off = picked(&store);
+            TEST_DIRTY_MARKS.set(Some(true));
+            let on = picked(&store);
+            TEST_DIRTY_MARKS.set(was);
+            assert_eq!(marks(&off), (false, false), "{what}: nothing marked without the switch");
+            assert_eq!(marks(&on), (true, true), "{what}: the table and the bitmap");
+            assert_eq!(off.heap_props, on.heap_props, "{what}: the same heap handles");
+            assert!(on.dxil.len() > off.dxil.len(), "{what}: the marks are code");
+            validate_dxil(&on.dxil);
+        }
+        // Loads mark nothing.
+        let was = TEST_DIRTY_MARKS.replace(Some(true));
+        let load = picked(&[0xE030_1000, 0x8002_0100]); // buffer_load_dword v1, v0, s[8:11], 0 offen
+        TEST_DIRTY_MARKS.set(was);
+        assert_eq!(marks(&load), (false, false), "a load");
+    }
+
+    /// The same through a descriptor table: a structured view written by
+    /// index and a typed view written by element (its size is the dirty
+    /// table's), both marked.
+    #[test]
+    fn table_buffer_stores_mark_their_pages_with_dirty_marks() {
+        use crate::emit::{SLOT_DIRTY, TEST_DIRTY_MARKS};
+        let words = [
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0    (structured UAV)
+            0xF408_0302,
+            0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20  (typed UAV)
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0xE070_2000,
+            0x8002_0100, // buffer_store_dword v1, v0, s[8:11], 0 idxen
+            0xE00C_4000,
+            0x8003_0400, // buffer_load_format_xyzw v[4:7], v0, s[12:15], 0 glc
+            0xE01C_4000,
+            0x8003_0400, // buffer_store_format_xyzw v[4:7], v0, s[12:15], 0 glc
+            S_ENDPGM,
+        ];
+        let uav = |offset, stride| UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: offset,
+            lower_bound: 0,
+            stride,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        };
+        let lower = |on| {
+            let was = TEST_DIRTY_MARKS.replace(Some(on));
+            let l = lower_with(&words, vec![root(RootType::Table, 0, 0)], vec![uav(0, 16), uav(8, 0)]);
+            TEST_DIRTY_MARKS.set(was);
+            l.unwrap()
+        };
+        let (off, on) = (lower(false), lower(true));
+        assert!(!off.root_uavs.contains(&SLOT_DIRTY) && !off.root_srvs.contains(&SLOT_DIRTY));
+        assert!(on.root_uavs.contains(&SLOT_DIRTY) && on.root_srvs.contains(&SLOT_DIRTY));
+        validate_dxil(&on.dxil);
+    }
+
     #[test]
     fn glc_only_heap_spin_wait_and_table_uavs_are_globally_coherent() {
         // #725: a heap descriptor read only by a `glc` load in a spin loop is
