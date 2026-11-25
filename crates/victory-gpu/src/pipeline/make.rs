@@ -33,7 +33,7 @@ use super::host::{GraphicsState, HostPipeline};
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
-    pub(crate) graphics: Option<Box<GraphicsState>>,
+    pub(crate) graphics: Option<Arc<GraphicsState>>,
     queue_state: AtomicU8,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
@@ -50,7 +50,14 @@ unsafe impl Sync for Pending {}
 
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
-        let key = key(&shaders, graphics.as_deref());
+        let (graphics, desc) = match graphics {
+            Some(g) => {
+                let (shared, desc) = GraphicsState::intern(g);
+                (Some(shared), desc)
+            }
+            None => (None, String::new()),
+        };
+        let key = key_with_desc(&shaders, &desc);
         Pending {
             shaders,
             graphics,
@@ -77,12 +84,16 @@ impl Pending {
 
 /// Identifies the title pipeline by its shader containers and graphics state.
 pub(crate) fn key(shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) -> String {
+    key_with_desc(shaders, &graphics.map(GraphicsState::describe).unwrap_or_default())
+}
+
+fn key_with_desc(shaders: &[Arc<Shader>], graphics_desc: &str) -> String {
     let mut key = blake3::Hasher::new();
     for shader in shaders {
         key.update(shader.stage.as_bytes());
         key.update(shader.hash.as_bytes());
     }
-    key.update(graphics.map(GraphicsState::describe).unwrap_or_default().as_bytes());
+    key.update(graphics_desc.as_bytes());
     key.finalize().to_hex()[..32].to_owned()
 }
 
@@ -444,9 +455,7 @@ static EARLY_CAP: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 /// Whether every shader of `p` is translated already or in the shader cache.
 fn translations_ready(p: &Pending) -> bool {
-    p.shaders
-        .iter()
-        .all(|s| s.translated.get().is_some() || crate::shader_cache::is_cached(&s.container))
+    p.shaders.iter().all(|s| s.is_cached())
 }
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());

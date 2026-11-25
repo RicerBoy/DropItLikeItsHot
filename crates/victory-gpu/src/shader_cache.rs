@@ -203,16 +203,20 @@ fn has_entry(cache: &Cache, key: &[u8; 32], container: &[u8]) -> bool {
     cache.path_for(&shader_key(key, container)).exists()
 }
 
-/// Uses an in-memory translation when the disk cache cannot be written.
-pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+/// Uses an in-memory translation when the disk cache cannot be written, also
+/// returning the disk cache key when the entry is stored in [`CACHE`] (so the
+/// caller can evict `dxil` after PSO creation and reload it via [`load_dxil`]
+/// if another pipeline later shares the shader).
+pub(crate) fn host_shader_cached(container: &[u8]) -> Result<(HostShader, Option<CacheKey>), String> {
     if let Some(shader) = stand_in(container) {
-        return Ok(shader);
+        return Ok((shader, None));
     }
-    let (result, status) = match CACHE.get() {
-        Some(cache) => lookup(cache, container),
+    let (result, status, cache_key) = match CACHE.get() {
+        Some(cache) => lookup_with_key(cache, container),
         None => (
             translate(canonical_container(container)).map_err(|e| e.to_string()),
             CacheStatus::Unstored,
+            None,
         ),
     };
     if let CacheStatus::Failed(error) = &status {
@@ -227,7 +231,20 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
-    result
+    result.map(|shader| (shader, cache_key))
+}
+
+/// Reloads translated DXIL bytecode from the on-disk shader cache for `key`.
+pub(crate) fn load_dxil(key: &CacheKey) -> Option<Vec<u8>> {
+    load_dxil_from(CACHE.get()?, key)
+}
+
+fn load_dxil_from(cache: &Cache, key: &CacheKey) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(cache.path_for(key)).ok()?;
+    match decode_record(&bytes)? {
+        Ok(shader) => Some(shader.dxil),
+        Err(_) => None,
+    }
 }
 
 /// The stand-ins of `victory_shader::emit::stand_in` (#30), each on by
@@ -456,11 +473,16 @@ type Translation = Result<HostShader, String>;
 /// (and storing) it on a miss. The limits are read again after translating: an
 /// adapter probe that changes them meanwhile keys the entry anew.
 fn lookup(cache: &Cache, container: &[u8]) -> (Translation, CacheStatus) {
+    let (result, status, _) = lookup_with_key(cache, container);
+    (result, status)
+}
+
+fn lookup_with_key(cache: &Cache, container: &[u8]) -> (Translation, CacheStatus, Option<CacheKey>) {
     let container = canonical_container(container);
     let limits = victory_shader::emit::translation_limits;
     for _ in 0..2 {
         let expected = limits();
-        let translated = cached(
+        let (result, status, key) = cached_with_key(
             cache,
             &current_key(expected),
             container,
@@ -468,11 +490,11 @@ fn lookup(cache: &Cache, container: &[u8]) -> (Translation, CacheStatus) {
             || limits() == expected,
         );
         if limits() == expected {
-            return translated;
+            return (result, status, key);
         }
     }
     let error = "host shader capabilities changed during translation".to_owned();
-    (Err(error.clone()), CacheStatus::Failed(error))
+    (Err(error.clone()), CacheStatus::Failed(error), None)
 }
 
 /// The entry of `container` in context `key` (translator, settings, host limits:
@@ -482,6 +504,7 @@ fn shader_key(key: &[u8; 32], container: &[u8]) -> CacheKey {
     CacheKey::from_parts("shader.dxil", 2, &[key, container])
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn cached(
     cache: &Cache,
     key: &[u8; 32],
@@ -489,6 +512,17 @@ fn cached(
     translate: impl FnOnce(&[u8]) -> Result<HostShader, Failure>,
     still_current: impl FnOnce() -> bool,
 ) -> (Translation, CacheStatus) {
+    let (result, status, _) = cached_with_key(cache, key, container, translate, still_current);
+    (result, status)
+}
+
+fn cached_with_key(
+    cache: &Cache,
+    key: &[u8; 32],
+    container: &[u8],
+    translate: impl FnOnce(&[u8]) -> Result<HostShader, Failure>,
+    still_current: impl FnOnce() -> bool,
+) -> (Translation, CacheStatus, Option<CacheKey>) {
     let key = shader_key(key, container);
     let path = cache.path_for(&key);
     let read = || {
@@ -498,20 +532,21 @@ fn cached(
     };
     if let Some(entry) = read() {
         tracing::trace!(path = %path.display(), "shader from the cache");
-        return (entry, CacheStatus::Hit);
+        return (entry, CacheStatus::Hit, Some(key));
     }
     let translated = translate(container);
     let persist = translated.as_ref().map_or_else(Failure::persists, |_| true);
     let result = translated.map_err(|e| e.to_string());
     if !persist || !still_current() {
-        return (result, CacheStatus::Unstored);
+        return (result, CacheStatus::Unstored, None);
     }
     let status = match cache.write(&key, &encode_record(&result)) {
         Ok(()) => CacheStatus::Stored,
         Err(_) if read().is_some() => CacheStatus::Hit,
         Err(e) => CacheStatus::Failed(format!("{}: {e:#}", path.display())),
     };
-    (result, status)
+    let stored = matches!(status, CacheStatus::Hit | CacheStatus::Stored).then_some(key);
+    (result, status, stored)
 }
 
 const REFUSED: &[u8; 4] = b"VSHE";
@@ -934,5 +969,24 @@ mod tests {
         assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
         assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);
         assert_eq!(decode(b"VSH0"), None);
+    }
+
+    #[test]
+    fn load_dxil_from_reads_evicted_bytecode_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let ctx_key = ctx([9u8; 32], [32, 999_999]);
+        let (result, status, cache_key) = cached_with_key(&cache, &ctx_key, b"shader-dxil", |_| Ok(shader()), || true);
+        assert!(result.is_ok());
+        assert_eq!(status, CacheStatus::Stored);
+        let cache_key = cache_key.expect("stored entry must return cache key");
+        assert_eq!(load_dxil_from(&cache, &cache_key), Some(shader().dxil));
+        // Refused entries return None from load_dxil_from.
+        let err = ShaderError::Unsupported {
+            offset: 0,
+            what: "test",
+        };
+        let (_, _, err_key) = cached_with_key(&cache, &ctx_key, b"shader-refused", |_| Err(err.into()), || true);
+        assert_eq!(load_dxil_from(&cache, &err_key.unwrap()), None);
     }
 }

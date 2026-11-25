@@ -1418,17 +1418,23 @@ impl HostHeap {
     /// that way until the title writes it again, and a shader that picks it
     /// reads black. One whose memory no newer view describes otherwise goes
     /// back into the queue; the others are counted ([`SWEPT`]).
-    /// `VICTORY_TEXTURE_SWEEP=0` turns it off, `count` only counts.
-    pub(crate) fn texture_sweep(&self, heap: &super::Heap, frame: u64) {
+    /// `VICTORY_HEAP_SWEEP=0` (or `VICTORY_TEXTURE_SWEEP=0`) turns it off,
+    /// `count` only counts. Re-queueing unmade views pauses while `!room` so
+    /// the sweep does not fight eviction when VRAM is full.
+    pub(crate) fn texture_sweep(&self, heap: &super::Heap, frame: u64, room: bool) {
         use std::sync::atomic::Ordering::Relaxed;
         /// Slots looked at at a time, and the least time between.
         const SLOTS: u32 = 1 << 15;
         const EVERY_MS: u64 = 100;
         static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-        let mode = *MODE.get_or_init(|| match std::env::var("VICTORY_TEXTURE_SWEEP").as_deref() {
-            Ok("0") => 0,
-            Ok("count") => 1,
-            _ => 2,
+        let mode = *MODE.get_or_init(|| {
+            let raw = std::env::var("VICTORY_HEAP_SWEEP")
+                .or_else(|_| std::env::var("VICTORY_TEXTURE_SWEEP"));
+            match raw.as_deref() {
+                Ok("0") => 0,
+                Ok("count") => 1,
+                _ => 2,
+            }
         });
         if mode == 0 || self.sampler {
             return;
@@ -1443,7 +1449,7 @@ impl HostHeap {
         sweep.2 = now;
         let (from, mut counts) = (sweep.0.min(self.count), sweep.1);
         let to = from.saturating_add(SLOTS).min(self.count);
-        self.sweep_part(from..to, |index| heap.handle(index), frame, mode == 2, &mut counts);
+        self.sweep_part(from..to, |index| heap.handle(index), frame, mode == 2 && room, &mut counts);
         sweep.0 = to;
         sweep.1 = counts;
         if to >= self.count {

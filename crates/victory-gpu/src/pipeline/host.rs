@@ -35,6 +35,11 @@ pub(crate) struct GraphicsState {
     samples: DXGI_SAMPLE_DESC,
 }
 
+// SAFETY: once constructed, `GraphicsState` is immutable; `inputs` raw pointers
+// point into its own owned `names: Vec<CString>` heap buffers.
+unsafe impl Send for GraphicsState {}
+unsafe impl Sync for GraphicsState {}
+
 impl Default for GraphicsState {
     fn default() -> Self {
         let target = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -92,6 +97,24 @@ impl Default for GraphicsState {
 }
 
 impl GraphicsState {
+    /// Interns an immutable `GraphicsState` by the BLAKE3 hash of its canonical
+    /// description, collapsing ~60k title pipeline states into a few hundred
+    /// shared `Arc`s (~50–70 MB Rust heap saved). Also returns the description
+    /// string so callers do not format it twice.
+    pub(crate) fn intern(state: Box<GraphicsState>) -> (Arc<GraphicsState>, String) {
+        static INTERNED: std::sync::Mutex<Option<std::collections::HashMap<[u8; 32], Arc<GraphicsState>>>> =
+            std::sync::Mutex::new(None);
+        let desc = state.describe();
+        let digest = *blake3::hash(desc.as_bytes()).as_bytes();
+        let mut map = INTERNED.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = map
+            .get_or_insert_with(std::collections::HashMap::new)
+            .entry(digest)
+            .or_insert_with(|| Arc::from(state))
+            .clone();
+        (shared, desc)
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers).
     ///
@@ -510,12 +533,18 @@ impl HostPipeline {
                 return None;
             }
         };
+        // Fetch DXIL transiently for PSO creation; cached shaders evict their
+        // in-RAM copy once taken and drop it when this function returns.
+        let stage_dxil: Vec<Option<Vec<u8>>> = stages
+            .iter()
+            .map(|(s, _)| s.translated().and_then(|t| t.take_or_load_dxil()))
+            .collect();
         let code = |i: usize| {
-            stages.get(i).and_then(|(s, _)| s.translated()).map_or(
+            stage_dxil.get(i).and_then(|d| d.as_deref()).map_or(
                 D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
+                |bytes| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: bytes.as_ptr().cast(),
+                    BytecodeLength: bytes.len(),
                 },
             )
         };
@@ -618,9 +647,9 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|(s, _)| s.translated());
-            let vs = &stages[0].0.translated()?.host.dxil;
-            match victory_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            let vs = stage_dxil.first().and_then(|d| d.as_deref())?;
+            let ps = stage_dxil.get(1).and_then(|d| d.as_deref());
+            match victory_shader::emit::rect_list_gs(vs, ps) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
@@ -1427,5 +1456,20 @@ mod tests {
         let mut t = rt_targets(&[DXGI_FORMAT_R8G8B8A8_UNORM]);
         t.RTFormats[1] = DXGI_FORMAT_R8_UINT;
         assert_eq!(host_blend(&rt_blending(false), &t), rt_blending(false));
+    }
+
+    #[test]
+    fn identical_graphics_states_intern_to_one_arc() {
+        let (a, desc_a) = GraphicsState::intern(Box::default());
+        let (b, desc_b) = GraphicsState::intern(Box::default());
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(desc_a, desc_b);
+
+        let other = GraphicsState {
+            sample_mask: 0x1234,
+            ..Default::default()
+        };
+        let (c, _) = GraphicsState::intern(Box::new(other));
+        assert!(!Arc::ptr_eq(&a, &c));
     }
 }

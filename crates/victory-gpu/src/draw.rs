@@ -1723,7 +1723,7 @@ impl State {
         // Slots whose texture's memory the runtime mapped, unmapped or
         // wrote since the last pass are due again.
         host.texture_slots_remapped(frame);
-        host.texture_sweep(heap, frame);
+        host.texture_sweep(heap, frame, room);
         if heap_recheck() {
             let [same, changed, waiting] = host.texture_slots_rechecked(frame);
             HEAP_TEXTURES_RECHECKED[0].fetch_add(same, Ordering::Relaxed);
