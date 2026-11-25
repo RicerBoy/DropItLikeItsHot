@@ -126,6 +126,28 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     result
 }
 
+/// [`host_shader`] for a pipeline whose mesh and pixel shaders are
+/// translated together with `link`: an entry of its own, keyed by the
+/// link too.
+pub(crate) fn host_shader_linked(
+    container: &[u8],
+    link: &victory_shader::emit::Link,
+) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| victory_shader::emit::translate_linked(c, link);
+    let Some(cache) = CACHE.get() else {
+        return translate(container).map_err(|e| e.to_string());
+    };
+    let key = *blake3::hash(&[&build()[..], b"link", &link.key()].concat()).as_bytes();
+    let container = canonical_container(container);
+    let expected = target();
+    let (result, status) = cached(cache, &key, expected, container, translate, || target() == expected);
+    if result.is_ok() {
+        let counter = if status == CacheStatus::Hit { &HITS } else { &MISSES };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+    result
+}
+
 fn target() -> [u32; 2] {
     [
         victory_shader::emit::host_max_wave(),
