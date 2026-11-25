@@ -264,6 +264,23 @@ cargo build --profile diag -p victory --features diagnostics   # target\diag\vic
 Every build appends crashes and host GPU failures to `crashes.log` in the
 title's data folder.
 
+### Switches from the victory-fork VIwork port (#32)
+
+On by default (each can be turned off): `VICTORY_VIEW_GUARD=0` (a write
+through one view of a page is seen at its others), `VICTORY_HEAP_RECHECK=0`
+(textures picked by index looked at again after their upload),
+`VICTORY_TEXTURE_SWEEP=0` (lost views put back), `VICTORY_MOUSE=0` (mouse
+look: a click in the window captures the mouse, Alt or focus loss lets it
+go; `VICTORY_MOUSE_FULL`, `_SMOOTH_MS`, `_DEADZONE`, `_INVERT=1`).
+
+Off by default, for A/B runs: `VICTORY_FILL_ON_CARD=1`,
+`VICTORY_SPLIT_UNWATCHED=1`, `VICTORY_CARD_BATCH=1`, `VICTORY_COPY_COMPARE=1`,
+`VICTORY_FULL_REFRESH=1|check`, `VICTORY_EARLY_TEXTURES_MS=12`,
+`VICTORY_BAKE_TEXTURES_MS=1500`, `VICTORY_TEXTURE_ROOM_PERCENT=<50..97>`,
+`VICTORY_PLACED_FILLER=0`, `VICTORY_RT_OFF=1` (the ray-tracing passes not
+run at all, for comparison with the default clean-miss tracing off). Each
+is described where it is read.
+
 
 ## Fork notes: measured progress on one RTX 3060 12 GB (2026-11-24)
 
