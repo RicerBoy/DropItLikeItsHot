@@ -3076,6 +3076,70 @@ mod late_tests {
         );
         assert_eq!(release(resource), 0);
     }
+
+    /// `HostList::prelude` only reports staging buffers that actually recorded
+    /// a `CopyTextureRegion` upload, so an unchanged bound texture does not
+    /// mark its staging buffer in-flight on subsequent submissions.
+    #[test]
+    fn prelude_only_reports_actually_uploaded_staging() {
+        let Some(host) = super::host() else { return };
+        let heap_words: [u32; 5] = [1, 0, 0, 1, 1];
+        let desc_words: [u32; 14] = [3, 0, 0, 0, 16, 0, 4, 65537, 28, 1, 0, 256, 0, 0];
+        // SAFETY: plain repr(C) structs matching D3D12 layouts.
+        let (heap, desc) = unsafe {
+            (
+                std::mem::transmute::<[u32; 5], crate::resource::HeapProperties>(heap_words),
+                std::mem::transmute::<[u32; 14], crate::resource::ResourceDesc>(desc_words),
+            )
+        };
+        let iid = crate::object::guid(
+            0x696442be,
+            0xa72e,
+            0x4059,
+            [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
+        );
+        let mut resource = std::ptr::null();
+        assert_eq!(
+            crate::resource::create_committed(
+                std::ptr::null(),
+                &heap,
+                0,
+                &desc,
+                0,
+                std::ptr::null(),
+                &iid,
+                &mut resource,
+            ),
+            crate::object::S_OK
+        );
+        let tex = crate::resource::host_resource(resource).expect("host texture");
+        let list1 = host.new_list().expect("host list 1");
+        crate::texture::upload(&list1, resource, tex);
+        let mut uploaded1 = Vec::new();
+        assert!(list1.prelude(&mut uploaded1).is_some());
+        assert_eq!(uploaded1.len(), 1);
+        uploaded1[0].mark_in_flight(10);
+        assert!(super::staging_in_flight_at(&[&list1], 9));
+        assert!(!super::staging_in_flight_at(&[&list1], 10));
+
+        // Second submission binding the same unchanged texture records no copy
+        // and must not extend `in_flight`.
+        let list2 = host.new_list().expect("host list 2");
+        crate::texture::upload(&list2, resource, tex);
+        let mut uploaded2 = Vec::new();
+        assert!(list2.prelude(&mut uploaded2).is_none());
+        assert!(uploaded2.is_empty());
+        assert!(!super::staging_in_flight_at(&[&list2], 10));
+
+        list1.close();
+        list2.close();
+        drop(list1);
+        drop(list2);
+        let release = crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(
+            resource, 0x10,
+        );
+        assert_eq!(release(resource), 0);
+    }
 }
 
 /// Whether a title buffer copy that continues the one recorded before it
@@ -4591,10 +4655,11 @@ impl Host {
             self.settle(&mut submitted, WHY_STALE);
             settled += settling.elapsed();
         }
+        let mut uploaded_staging = Vec::new();
         for list in runs {
             list.run_deferred(&mut batch);
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude() {
+            if let Some(prelude) = list.prelude(&mut uploaded_staging) {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
@@ -4626,12 +4691,12 @@ impl Host {
         }
         let prepared = std::time::Instant::now();
         if late {
-            for list in runs {
-                for step in &list.deferred().copies {
-                    if let Step::Texture(staging) = step {
-                        staging.mark_in_flight(this_submission);
-                    }
-                }
+            // Only staging buffers whose prelude actually recorded a GPU copy
+            // will be read by this submission; unchanged bound textures do not
+            // touch their staging buffer on the GPU and must not stall later
+            // submissions.
+            for staging in &uploaded_staging {
+                staging.mark_in_flight(this_submission);
             }
             *submitted += 1;
             // SAFETY: closed lists; the fence is ours.
@@ -5362,7 +5427,10 @@ impl HostList {
     /// title-written textures whose staging buffer was refreshed (or has
     /// not been uploaded yet) it copies the staging buffer into the host
     /// texture before the list uses it.
-    fn prelude(&self) -> Option<ID3D12CommandList> {
+    fn prelude(
+        &self,
+        uploaded: &mut Vec<std::sync::Arc<crate::texture::Staging>>,
+    ) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -5498,6 +5566,7 @@ impl HostList {
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
+        uploaded.extend(uploads.into_iter().map(|(_, staging)| staging));
         list.cast().ok()
     }
 
