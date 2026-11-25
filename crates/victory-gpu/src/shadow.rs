@@ -1068,6 +1068,15 @@ pub(crate) fn wide_back() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_BACK").is_some_and(|v| v == "1"))
 }
 
+/// Whether a range `GetWriteWatch` refuses is halved until the pieces it
+/// takes are found, instead of marking the whole buffer unwatched and
+/// copying it whole every pass (`VICTORY_SPLIT_UNWATCHED=1`; victory-fork
+/// VIwork dce5b97). Off by default until benched (#32).
+fn split_unwatched() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPLIT_UNWATCHED").is_some_and(|v| v == "1"))
+}
+
 type Job = Box<dyn FnOnce() + Send>;
 
 /// Threads kept for [`wide`]: what they are to do, and the word that there
@@ -2575,7 +2584,26 @@ impl Shadow {
                 }
                 return copied;
             }
-            self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+            // `GetWriteWatch` refuses a range that spans two reservations as
+            // a whole (`watch::writes` returns None). Splitting it keeps the
+            // rest of the buffer watched instead of copying all of it every
+            // frame: only the piece that cannot be watched is copied.
+            // Opt-in (`VICTORY_SPLIT_UNWATCHED=1`): a buffer that cannot be
+            // watched anywhere is then asked about page by page each pass.
+            if split_unwatched() {
+                if to - from > PAGE {
+                    let mid = ((from + to) / 2) & !(PAGE - 1);
+                    if mid > from && mid < to {
+                        let left = self.update_free(from, mid);
+                        return left + self.update_free(mid, to);
+                    }
+                }
+                if to - from > PAGE {
+                    self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+                }
+            } else {
+                self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+            }
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
