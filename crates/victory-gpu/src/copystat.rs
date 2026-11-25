@@ -843,6 +843,12 @@ fn log_memory() {
         made[4],
         mb(made[5]),
     );
+    if !crate::resource::placed_filler_kept() {
+        tracing::info!(
+            "memory, placed textures: {} of them were asked for again with other filler words in their description              (one resource and host copy each since VICTORY_PLACED_FILLER=0 left the filler out of the key)",
+            crate::resource::placed_filler_twins()
+        );
+    }
     // What the line above leaves open: what is alive of the buffers "made
     // so far", what the windows hold and what holds them, and what our own
     // code has allocated.
