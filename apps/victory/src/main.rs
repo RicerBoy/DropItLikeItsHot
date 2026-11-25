@@ -146,6 +146,12 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    // DILIH's names for the switches: `DILIH_X` sets `VICTORY_X` (before any
+    // thread starts or any switch is read).
+    for (k, v) in victory_core::config::dilih_aliases(std::env::vars_os()) {
+        // SAFETY: first thing in main, while this is the process's only thread.
+        unsafe { std::env::set_var(k, v) };
+    }
     // Diagnostics: `VICTORY_DIAG_PORT` adds the PalmVI dashboard's stream.
     #[cfg(all(windows, feature = "diagnostics"))]
     victory_core::logging::init_with("info", victory_gpu::diagstream::layer());

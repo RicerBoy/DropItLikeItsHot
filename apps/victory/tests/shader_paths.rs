@@ -11,7 +11,7 @@ fn shader_commands_report_missing_roots_and_scan_the_rest() {
     std::fs::write(dir.path().join("one"), container).unwrap();
 
     for command in ["shader-info", "translate"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_victory"))
+        let output = Command::new(env!("CARGO_BIN_EXE_dilih"))
             .current_dir(dir.path())
             .env("VICTORY_DATA_DIR", dir.path().join("data"))
             .env("VICTORY_CACHE_DIR", dir.path().join("cache"))

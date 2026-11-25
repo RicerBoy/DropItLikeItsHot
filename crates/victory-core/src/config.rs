@@ -126,20 +126,78 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// `%LOCALAPPDATA%/victory/<name>` (elsewhere the XDG or home cache).
+/// `%LOCALAPPDATA%/dilih/<name>` (elsewhere the XDG or home cache).
 fn default_dir(name: &str) -> Result<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .context("cannot determine a user directory; set VICTORY_CACHE_DIR and VICTORY_DATA_DIR")?;
-    Ok(base.join("victory").join(name))
+    Ok(product_dir(&base).join(name))
+}
+
+/// DILIH's folder under the user directory: `dilih`. A `victory` folder
+/// from before the rename is moved there once, so saves, the shader cache
+/// and the pipeline library carry over; if it cannot be moved (in use), it
+/// is used where it is.
+fn product_dir(base: &Path) -> PathBuf {
+    let new = base.join("dilih");
+    let old = base.join("victory");
+    if !new.exists() && old.is_dir() && std::fs::rename(&old, &new).is_err() {
+        return old;
+    }
+    new
+}
+
+/// The `VICTORY_*` settings that `DILIH_*` variables stand for: DILIH's
+/// names for the same switches (`DILIH_X=1` sets `VICTORY_X=1`, and wins
+/// over it). The code reads the `VICTORY_*` names, as upstream does.
+pub fn dilih_aliases(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    vars.into_iter()
+        .filter_map(|(k, v)| {
+            let rest = k.to_str()?.strip_prefix("DILIH_")?;
+            (!rest.is_empty()).then(|| (format!("VICTORY_{rest}").into(), v))
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::ffi::OsString;
+
+    #[test]
+    fn dilih_names_stand_for_victory_switches() {
+        let vars = [
+            (OsString::from("DILIH_PRESS_FILE"), OsString::from("a.txt")),
+            (OsString::from("VICTORY_LOG"), OsString::from("info")),
+            (OsString::from("DILIH_"), OsString::from("x")),
+            (OsString::from("PATH"), OsString::from("p")),
+        ];
+        assert_eq!(
+            dilih_aliases(vars),
+            vec![(
+                OsString::from("VICTORY_PRESS_FILE"),
+                OsString::from("a.txt")
+            )]
+        );
+    }
+
+    #[test]
+    fn product_dir_moves_the_old_folder_once() {
+        let base = std::env::temp_dir().join(format!("dilih-product-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("victory").join("data")).unwrap();
+        std::fs::write(base.join("victory").join("data").join("save"), b"s").unwrap();
+        let dir = product_dir(&base);
+        assert_eq!(dir, base.join("dilih"));
+        assert!(dir.join("data").join("save").is_file());
+        assert!(!base.join("victory").exists());
+        assert_eq!(product_dir(&base), base.join("dilih"));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
     #[test]
     fn environment_overrides_file() {

@@ -1,21 +1,30 @@
-> **DropItLikeItsHot** is based on [victory-fork](https://github.com/fxceless/victory-fork) (formerly
-> victory-gta6) by fxceless, itself a fork of [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and
-> contributors, licensed GPL-3.0-or-later (see `LICENSE`); their full history is kept below. It also merges
-> MyVictory-Fork (MaDeInCCCP2), asdaasdsaddf/VIctory `test/fx-prs` and FulGerNet/macca-cl (see the merge
-> commits). This repository's earlier line, based on [XCL](https://github.com/ivall/xcl) (GPL-2.0-only), is
-> kept unchanged on the `xcl` branch and is not mixed into this one. No game files are included.
+# DILIH — DropItLikeItsHot
 
-# VIctory fork (work in progress)
+**DILIH** runs the Xbox Series build of a console title natively on Windows, from
+files you supply yourself. It started as a fork of VIctory and is now its own
+project. Its main work in progress is a split-memory mode that treats the
+console's single shared memory as two (system RAM and the graphics card's VRAM),
+so data moves only when the other side actually needs it; alongside it, our own
+speed and graphics work.
 
-A work-in-progress fork of [VIctory](https://github.com/Marvisak/VIctory), a
-compatibility layer that runs an Xbox Series title natively on Windows from
-files the user supplies. This fork follows upstream
-`main` and adds fixes aimed at one goal: getting the game's world to render
-correctly and playably on one particular PC.
+- The executable is **`dilih.exe`** (`cargo build --release -p victory`).
+- Switches can be set as **`DILIH_*`**: `DILIH_X=1` sets `VICTORY_X=1` (and wins
+  over it). The code and its documentation keep upstream's `VICTORY_*` names and
+  the `victory-*` crates, so ports from upstream VIctory and its forks merge cleanly.
+- Saves, the shader cache and the pipeline library live in `%LOCALAPPDATA%\dilih`
+  (an existing `%LOCALAPPDATA%ictory` is moved there on the first start).
 
 **This repository contains no game files, code or assets.** You need your own
-copy of the game. It is not affiliated with or endorsed by the game's
-developer or publisher.
+copy of the game. Not affiliated with or endorsed by the game's developer or
+publisher.
+
+> **Based on** [victory-fork](https://github.com/fxceless/victory-fork) (formerly
+> victory-gta6) by fxceless, itself a fork of [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and
+> contributors, licensed GPL-3.0-or-later (see `LICENSE`); their full history is kept below. It also merges
+> MyVictory-Fork (MaDeInCCCP2), asdaasdsaddf/VIctory `test/fx-prs`, FulGerNet/macca-cl, Trexies/victory-fork
+> VIwork, ZSlayerHQ/victory-world-runtime, WillyboPeep/victory-all-forks and others (see the merge commits).
+> This repository's earlier line, based on [XCL](https://github.com/ivall/xcl) (GPL-2.0-only), is kept
+> unchanged on the `xcl` branch and is not mixed into this one.
 
 ## Credits
 
@@ -27,9 +36,9 @@ developer or publisher.
 - **[XCL](https://github.com/ivall/xcl)** by ivall and its contributors
   (GPL-2.0-only) was used as a reference for how the same title behaves under
   another layer. Fixes inspired by it were written anew in VIctory's code.
-- This fork's changes were developed with [Claude Code](https://claude.com/claude-code).
+- DILIH's changes were developed with [Claude Code](https://claude.com/claude-code).
 
-## Status of this fork (2026-11-25)
+## Status (2026-11-25)
 
 **Not playable yet: 2.5 to 5 frames per second, and shadowed areas are lit only by a flat stand-in.**
 Tested on one machine: Windows 11, Intel i7-14700KF, NVIDIA RTX 4070 12 GB,

@@ -12,7 +12,7 @@ $toml = Join-Path $root 'victory.toml'
 if (-not $GameDir -and (Test-Path $toml) -and ((Get-Content $toml -Raw) -match "(?m)^\s*game_dir\s*=\s*['""]([^'""]+)['""]")) { $GameDir = $Matches[1] }
 if (-not $GameDir) { $GameDir = Read-Host "Full path of the game folder" }
 if (-not (Test-Path (Join-Path $GameDir 'shaders.rpf'))) { Write-Host "No shaders.rpf in $GameDir" -ForegroundColor Red; exit 1 }
-$exe = Join-Path $root "target\$Profile\victory.exe"
+$exe = Join-Path $root "target\$Profile\dilih.exe"
 if (-not (Test-Path $exe)) { Write-Host "No build at $exe" -ForegroundColor Red; exit 1 }
 if (Get-Process victory -ErrorAction SilentlyContinue) { Write-Host 'VIctory is running. Close the game first.' -ForegroundColor Red; exit 1 }
 if (Test-Path (Join-Path $root 'victory.toml')) { $env:VICTORY_CONFIG = Join-Path $root 'victory.toml' }

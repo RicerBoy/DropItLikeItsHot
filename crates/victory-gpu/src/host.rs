@@ -1598,7 +1598,7 @@ pub(crate) fn name(object: &impl Interface, text: impl FnOnce() -> String) {
 /// The debug name of a host list, matched against the device-removed
 /// report's list names.
 fn list_name(list: &ID3D12GraphicsCommandList) -> String {
-    format!("VIctory command list {:p}", list.as_raw())
+    format!("DILIH command list {:p}", list.as_raw())
 }
 
 /// One in [`ALIVE`]`[0]` while it lives (a host list), and one in
@@ -4237,7 +4237,7 @@ impl Landings {
 #[cfg(test)]
 mod caption_tests {
     /// The added figures come after the ones the harness's stall watchdog
-    /// reads (`VIctory N fps M ms/frame`), and the process's figures are
+    /// reads (`DILIH N fps M ms/frame`), and the process's figures are
     /// real numbers.
     #[test]
     fn caption_figures_follow_the_frame_rate_and_are_real() {
@@ -4246,8 +4246,8 @@ mod caption_tests {
             " | card wait 75% cpu 25% ram 3072 MB"
         );
         assert_eq!(super::caption_figures(0.0, 0.0, 0, 0.0, 0, 0), " | card wait 0% cpu 0% ram 0 MB");
-        let caption = format!(" | VIctory 5 fps 200.0 ms/frame 1500 draws/frame{}", super::caption_figures(1.0, 2.0, 0, 1.0, 1, 0));
-        assert!(caption.contains("VIctory 5 fps 200.0 ms/frame"), "{caption}");
+        let caption = format!(" | DILIH 5 fps 200.0 ms/frame 1500 draws/frame{}", super::caption_figures(1.0, 2.0, 0, 1.0, 1, 0));
+        assert!(caption.contains("DILIH 5 fps 200.0 ms/frame"), "{caption}");
         assert!(super::process_cpu_us().is_some());
         assert!(super::process_working_set().is_some_and(|bytes| bytes > 0));
     }
@@ -4650,7 +4650,7 @@ impl Host {
                     self.device
                         .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                 list.Close()?;
-                name(&list, || "VIctory prelude".into());
+                name(&list, || "DILIH prelude".into());
                 Ok((allocator, list))
             })()
         };
@@ -8952,7 +8952,7 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let mut text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        let mut text = format!(" | DILIH {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
         text += stats.as_deref().unwrap_or_default();
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
@@ -9615,7 +9615,7 @@ impl Host {
                     // SAFETY: plain creation of a CPU-accessible buffer heap.
                     let made = unsafe { self.device.CreateHeap(&heap_desc, &mut heap) };
                     let heap = made.ok().and(heap)?;
-                    name(&heap, || "VIctory shared buffer slab (16 MiB)".into());
+                    name(&heap, || "DILIH shared buffer slab (16 MiB)".into());
                     let mut bitmap = SlabBitmap::default();
                     let start = bitmap.alloc(blocks)?;
                     let slab = std::sync::Arc::new(SharedSlab {
@@ -9864,7 +9864,7 @@ extern "system" fn window_proc(
 }
 
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
-    const CLASS: PCWSTR = w!("VIctory");
+    const CLASS: PCWSTR = w!("DILIH");
     // SAFETY: registers our class once and creates a window of it.
     unsafe {
         let instance = GetModuleHandleW(None)?;
@@ -9887,7 +9887,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("VIctory"),
+            w!("DILIH"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
