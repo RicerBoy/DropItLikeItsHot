@@ -59,12 +59,50 @@ pub fn title_memory_reserved(at: usize, len: usize, kind: u32, flags: u64, prote
 pub(crate) fn skip_wc_back() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = skip_wc_compare() || std::env::var_os("VICTORY_SKIP_WC_BACK").is_some_and(|v| v == "1");
+        let on = skip_wc_compare() || split_wc() || std::env::var_os("VICTORY_SKIP_WC_BACK").is_some_and(|v| v == "1");
         if on {
             tracing::warn!("VICTORY_SKIP_WC_BACK=1: shader writes to write-combining title memory are NOT copied back (experiment)");
         }
         on
     })
+}
+
+/// `VICTORY_SPLIT_MEM_WC=1`, split memory stage 1 (#48; off by default):
+/// what shaders wrote to a card copy of write-combining title memory stays
+/// on the card, as with [`skip_wc_back`] (which it turns on), and the
+/// stale-bytes hazard of that experiment is closed on the card: such a copy
+/// keeps a twin of the bytes last sent up (`Card::sent`), and a range the
+/// CPU's side sends up is merged into the card's side by `CARD_MERGE`
+/// ([`merge_rule`]) instead of copied over it, so only the bytes the CPU
+/// changed land and the card's own writes around them survive.
+pub(crate) fn split_wc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_SPLIT_MEM_WC").is_some_and(|v| v == "1");
+        if on {
+            tracing::warn!("VICTORY_SPLIT_MEM_WC=1: shader writes to write-combining title memory stay on the card; the CPU's changes are merged in there");
+        }
+        on
+    })
+}
+
+/// With [`split_wc`]: ranges merged on the card, their bytes, and twins
+/// made (each with one plain send, the bytes before being unknown).
+pub(crate) static MERGED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The merge rule of [`split_wc`], byte by byte, as `CARD_MERGE` applies it
+/// on the card to one range sent up: where the CPU's side `now` holds
+/// another byte than was last sent (`sent`), the card takes the CPU's byte
+/// and the twin notes it as sent; elsewhere the card keeps its own (maybe
+/// written by a shader). The reference the tests hold `CARD_MERGE` to.
+#[cfg(test)]
+pub(crate) fn merge_rule(now: &[u8], sent: &mut [u8], card: &mut [u8]) {
+    for ((n, s), c) in now.iter().zip(sent.iter_mut()).zip(card.iter_mut()) {
+        if n != s {
+            *c = *n;
+            *s = *n;
+        }
+    }
 }
 
 /// `VICTORY_SKIP_WC_COMPARE=1`, the second half of the same EXPERIMENT
@@ -114,6 +152,14 @@ pub(crate) fn skip_back(start: u64, bytes: u64) -> bool {
         let b = SKIPPED[1].fetch_add(bytes, Ordering::Relaxed) + bytes;
         if n.is_power_of_two() {
             tracing::info!("VICTORY_SKIP_WC_BACK: {n} pieces ({} MB) of write-combining memory left on the card so far", b >> 20);
+            if split_wc() {
+                tracing::info!(
+                    "VICTORY_SPLIT_MEM_WC: {} ranges ({} MB) merged on the card so far, {} twins made",
+                    MERGED[0].load(Ordering::Relaxed),
+                    MERGED[1].load(Ordering::Relaxed) >> 20,
+                    MERGED[2].load(Ordering::Relaxed)
+                );
+            }
         }
     }
     wc
@@ -366,6 +412,67 @@ fn report_if_due() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_merge_keeps_the_cards_writes_where_the_cpu_changed_nothing() {
+        // Last sent: 0..8. The card's shaders wrote bytes 1 and 5; the CPU
+        // then changed bytes 5 and 6 of its side.
+        let now = [0u8, 1, 2, 3, 4, 50, 60, 7];
+        let mut sent = [0u8, 1, 2, 3, 4, 5, 6, 7];
+        let mut card = [0u8, 91, 2, 3, 4, 95, 6, 7];
+        merge_rule(&now, &mut sent, &mut card);
+        // The card's write at 1 survives; the CPU's 5 and 6 land (it wrote
+        // after the shader there).
+        assert_eq!(card, [0, 91, 2, 3, 4, 50, 60, 7]);
+        assert_eq!(sent, now);
+        // Sent again unchanged: nothing moves, the card's write still holds.
+        merge_rule(&now, &mut sent, &mut card);
+        assert_eq!(card, [0, 91, 2, 3, 4, 50, 60, 7]);
+    }
+
+    /// `CARD_MERGE`'s steps on the CPU: dwords from `lo` rounded down to 16,
+    /// a byte mask per dword of the bytes that changed inside `[lo, hi)`.
+    fn card_merge_words(now: &[u8], sent: &mut [u8], card: &mut [u8], lo: usize, hi: usize) {
+        let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+        let mut at = lo & !15;
+        while at < hi {
+            for at in (at..at + 16).step_by(4) {
+                let (n, o, c) = (word(now, at), word(sent, at), word(card, at));
+                let d = n ^ o;
+                let mut m = 0u32;
+                for b in 0..4 {
+                    let x = at + b;
+                    if (d >> (b * 8)) & 0xFF != 0 && x >= lo && x < hi {
+                        m |= 0xFF << (b * 8);
+                    }
+                }
+                card[at..at + 4].copy_from_slice(&((n & m) | (c & !m)).to_le_bytes());
+                sent[at..at + 4].copy_from_slice(&((n & m) | (o & !m)).to_le_bytes());
+            }
+            at += 16;
+        }
+    }
+
+    #[test]
+    fn the_cards_merge_by_words_is_the_rule_inside_its_range_and_leaves_the_rest() {
+        let size = 64;
+        let now: Vec<u8> = (0..size).map(|i| (i * 7 % 251) as u8).collect();
+        let sent: Vec<u8> = (0..size).map(|i| if i % 3 == 0 { (i * 7 % 251) as u8 } else { 200 }).collect();
+        let card: Vec<u8> = (0..size).map(|i| (255 - i) as u8).collect();
+        for (lo, hi) in [(0, 64), (5, 23), (16, 32), (17, 18), (60, 64)] {
+            let (mut want_sent, mut want_card) = (sent.clone(), card.clone());
+            merge_rule(&now[lo..hi], &mut want_sent[lo..hi], &mut want_card[lo..hi]);
+            let (mut got_sent, mut got_card) = (sent.clone(), card.clone());
+            card_merge_words(&now, &mut got_sent, &mut got_card, lo, hi);
+            assert_eq!(got_card, want_card, "card, range {lo}..{hi}");
+            assert_eq!(got_sent, want_sent, "twin, range {lo}..{hi}");
+        }
+    }
+
+    #[test]
+    fn the_cards_merge_compiles() {
+        crate::host::compile(crate::host::CARD_MERGE, windows::core::s!("main"), windows::core::s!("cs_5_1")).expect("CARD_MERGE compiles");
+    }
 
     #[test]
     fn write_combining_is_found_by_the_reservation_a_buffer_lies_in() {

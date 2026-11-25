@@ -1799,6 +1799,9 @@ struct CardWork {
     fetch: Prelude,
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    /// With `crate::census::split_wc`: [`CARD_MERGE`] (same root
+    /// signature), if it was made.
+    merge: Option<ID3D12PipelineState>,
     /// One dword per piece compared, set where the piece differs: PC
     /// memory, mapped (buffer, mapping, bytes).
     differs: (ID3D12Resource, usize, u64),
@@ -2006,6 +2009,74 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (live && part == 0u && compare != 0u) differs.Store(out_at + index * 4u, masks[gi >> 4]);
 }
 "#;
+
+/// `VICTORY_SPLIT_MEM_WC=1` (`crate::census::split_wc`): a range the CPU's
+/// side of a copy of write-combining title memory sends up, merged into
+/// the card's side byte by byte as `crate::census::merge_rule` says: where
+/// `now` (the CPU's side) holds another byte than `sent` (the twin of what
+/// was last sent up), the card's side and the twin take it; elsewhere the
+/// card keeps its own bytes, which shaders may have written. Sixteen bytes
+/// per thread from `base` (`lo` rounded down to 16; buffers are multiples
+/// of 64 KiB), only bytes in `[lo, hi)` taken.
+pub(crate) const CARD_MERGE: &str = r#"
+#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0), UAV(u1)"
+cbuffer Span : register(b0) {
+    uint lo;
+    uint hi;
+    uint base;
+    uint unused0;
+    uint unused1;
+    uint unused2;
+};
+ByteAddressBuffer now : register(t0);
+RWByteAddressBuffer sent : register(u0);
+RWByteAddressBuffer card : register(u1);
+// The bytes of the dword at `at` that changed and lie in [lo, hi), as a mask.
+uint changed(uint at, uint n, uint o) {
+    uint d = n ^ o;
+    uint m = 0u;
+    [unroll]
+    for (uint b = 0u; b < 4u; b++) {
+        uint x = at + b;
+        if (((d >> (b * 8u)) & 0xFFu) != 0u && x >= lo && x < hi) m |= 0xFFu << (b * 8u);
+    }
+    return m;
+}
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint at = base + id.x * 16u;
+    if (at >= hi) return;
+    uint4 n = now.Load4(at);
+    uint4 o = sent.Load4(at);
+    uint4 m = uint4(changed(at, n.x, o.x), changed(at + 4u, n.y, o.y), changed(at + 8u, n.z, o.z), changed(at + 12u, n.w, o.w));
+    if (all(m == 0u)) return;
+    uint4 c = card.Load4(at);
+    card.Store4(at, (n & m) | (c & ~m));
+    sent.Store4(at, (n & m) | (o & ~m));
+}
+"#;
+
+/// Dispatch [`CARD_MERGE`] over offsets `[lo, hi)`, chunking at D3D12's
+/// 65,535-group limit.
+///
+/// # Safety
+/// The caller must have bound [`CARD_MERGE`]'s root signature, pipeline,
+/// SRV and UAVs on `list`, and `list` must be open for recording.
+unsafe fn dispatch_card_merge(list: &ID3D12GraphicsCommandList, lo: u32, hi: u32) {
+    const CHUNK: u32 = 65_535 * 64 * 16;
+    let mut base = lo & !15;
+    while base < hi {
+        let bytes = (hi - base).min(CHUNK);
+        let constants = [lo, hi, base, 0, 0, 0];
+        // SAFETY: caller guarantees `list` is open with CARD_MERGE bound.
+        unsafe {
+            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            list.Dispatch(bytes.div_ceil(16 * 64), 1, 1);
+        }
+        base = base.saturating_add(CHUNK);
+    }
+}
 
 /// Dispatch [`CARD_COMPARE`] for `pieces` pieces (sixteen threads per piece,
 /// four pieces per 64-thread group), chunking at D3D12's 65,535-group
@@ -4775,12 +4846,31 @@ impl Host {
                 },
                 ..Default::default()
             })?;
+            let merge = if crate::census::split_wc() {
+                let made = compile(CARD_MERGE, windows::core::s!("main"), windows::core::s!("cs_5_1")).and_then(|code| {
+                    self.device.CreateComputePipelineState::<ID3D12PipelineState>(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: code.as_ptr().cast(),
+                            BytecodeLength: code.len(),
+                        },
+                        ..Default::default()
+                    })
+                });
+                if let Err(e) = &made {
+                    tracing::warn!(error = %e, "VICTORY_SPLIT_MEM_WC: the merge on the card was not made; ranges are sent up whole");
+                }
+                made.ok()
+            } else {
+                None
+            };
             Ok(CardWork {
                 sync: vec![list()?],
                 check: vec![list()?],
                 fetch: list()?,
                 root,
                 pso,
+                merge,
                 differs: (differs, data as usize, RESULTS),
                 fetched: None,
                 taken: 0,
@@ -4948,9 +5038,47 @@ impl Host {
                         let Some((staging, before, size)) = shadow.card_sides() else {
                             continue;
                         };
-                        for &(a, b) in ranges {
-                            list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
-                            crate::shadow::CARD_STATS[0].fetch_add((b - a) as u64, Ordering::Relaxed);
+                        // Split memory stage 1: a copy of write-combining
+                        // memory keeps the card's writes; what the CPU
+                        // changed is merged in against the twin of what
+                        // was sent (made the first time from the CPU's side,
+                        // after a plain send).
+                        let twin = match &work.merge {
+                            Some(_) if !ranges.is_empty() && crate::census::is_wc(shadow.title_start()) => {
+                                shadow.card_sent_twin(|size| {
+                                    let twin = self.uav_buffer(size)?;
+                                    name(&twin, || "title buffer on the card, what was last sent up".into());
+                                    Some(twin)
+                                })
+                            }
+                            _ => None,
+                        };
+                        let mut card_state = D3D12_RESOURCE_STATE_COPY_DEST;
+                        match (&twin, &work.merge) {
+                            (Some((twin, false)), Some(merge)) => {
+                                list.SetComputeRootSignature(&work.root);
+                                list.SetPipelineState(merge);
+                                list.SetComputeRootShaderResourceView(1, staging.GetGPUVirtualAddress());
+                                list.SetComputeRootUnorderedAccessView(2, twin.GetGPUVirtualAddress());
+                                list.SetComputeRootUnorderedAccessView(3, shadow.buffer.GetGPUVirtualAddress());
+                                for &(a, b) in ranges {
+                                    dispatch_card_merge(list, a as u32, b as u32);
+                                    crate::shadow::CARD_STATS[0].fetch_add((b - a) as u64, Ordering::Relaxed);
+                                    crate::census::MERGED[1].fetch_add((b - a) as u64, Ordering::Relaxed);
+                                }
+                                crate::census::MERGED[0].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+                                card_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                            }
+                            _ => {
+                                for &(a, b) in ranges {
+                                    list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
+                                    crate::shadow::CARD_STATS[0].fetch_add((b - a) as u64, Ordering::Relaxed);
+                                }
+                                if let Some((twin, true)) = &twin {
+                                    list.CopyBufferRegion(twin, 0, staging, 0, size);
+                                    crate::census::MERGED[2].fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
                         }
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
                         crate::census::sent(
@@ -4970,7 +5098,7 @@ impl Host {
                         if !ranges.is_empty() {
                             list.ResourceBarrier(&[transition(
                                 &shadow.buffer,
-                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                card_state,
                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                             )]);
                         }

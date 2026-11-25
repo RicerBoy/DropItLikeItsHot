@@ -103,6 +103,10 @@ struct Card {
     /// first declared for the copy, and compared with the card's side, on
     /// the card, after each submission that declares some.
     before: Mutex<Option<ID3D12Resource>>,
+    /// With `crate::census::split_wc`, for write-combining title memory: a
+    /// twin of the bytes last sent up, in the card's memory, that what the
+    /// CPU changed is merged in against (`crate::host::CARD_MERGE`).
+    twin: Mutex<Option<ID3D12Resource>>,
     /// Pending uploads and comparison-hash refreshes, in offsets into this copy.
     dirty: Mutex<CardUpdates>,
     /// With [`relay`]: the offsets that went from `dirty` to the card's
@@ -3431,6 +3435,21 @@ impl Shadow {
         Some((&card.staging, before, card.size))
     }
 
+    /// Split memory stage 1 (`crate::census::split_wc`): the twin of what
+    /// was last sent up to the card's side, made with `make` (bytes to
+    /// buffer) if it has none; with whether it was made now (the caller
+    /// then sends this time's ranges whole and fills the twin from the
+    /// CPU's side). `None` if it could not be made.
+    pub(crate) fn card_sent_twin(&self, make: impl FnOnce(u64) -> Option<ID3D12Resource>) -> Option<(ID3D12Resource, bool)> {
+        let card = self.card.as_ref()?;
+        let mut twin = card.twin.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(twin) = twin.as_ref() {
+            return Some((twin.clone(), false));
+        }
+        *twin = make(card.size);
+        twin.clone().map(|twin| (twin, true))
+    }
+
     /// Shader writes are declared for a copy in the card's memory: makes
     /// its "before" twin with `make` (bytes to buffer) if it has none.
     /// Whether one was made now: the caller fills it, whole, from the
@@ -3867,6 +3886,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 let card = Card {
                     staging: buffer,
                     before: Mutex::default(),
+                    twin: Mutex::default(),
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
                     merge_lock: std::sync::RwLock::new(()),
@@ -4088,6 +4108,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             let card = Card {
                 staging: buffer,
                 before: Mutex::default(),
+                twin: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 merge_lock: std::sync::RwLock::new(()),
