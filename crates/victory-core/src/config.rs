@@ -136,17 +136,34 @@ fn default_dir(name: &str) -> Result<PathBuf> {
     Ok(product_dir(&base).join(name))
 }
 
-/// DILIH's folder under the user directory: `dilih`. A `victory` folder
-/// from before the rename is moved there once, so saves, the shader cache
-/// and the pipeline library carry over; if it cannot be moved (in use), it
-/// is used where it is.
+/// DILIH's folder under the user directory: `dilih`, or a `victory` folder
+/// from before the rename while it has not been moved
+/// ([`move_victory_folder`] does that, once, at startup). No side effects:
+/// tests and tools that only ask where the folder is never move anything.
 fn product_dir(base: &Path) -> PathBuf {
     let new = base.join("dilih");
     let old = base.join("victory");
-    if !new.exists() && old.is_dir() && std::fs::rename(&old, &new).is_err() {
-        return old;
+    if !new.exists() && old.is_dir() {
+        old
+    } else {
+        new
     }
-    new
+}
+
+/// Moves `%LOCALAPPDATA%/victory` (saves, shader cache, pipeline library)
+/// to `%LOCALAPPDATA%/dilih` if only the old one exists. Called by the
+/// executable at startup; left where it is if it cannot be moved (in use).
+pub fn move_victory_folder() {
+    if let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        move_folder_in(&base);
+    }
+}
+
+fn move_folder_in(base: &Path) {
+    let (old, new) = (base.join("victory"), base.join("dilih"));
+    if !new.exists() && old.is_dir() {
+        let _ = std::fs::rename(old, new);
+    }
 }
 
 /// The `VICTORY_*` settings that `DILIH_*` variables stand for: DILIH's
@@ -186,16 +203,20 @@ mod tests {
     }
 
     #[test]
-    fn product_dir_moves_the_old_folder_once() {
+    fn the_old_folder_moves_only_when_asked() {
         let base = std::env::temp_dir().join(format!("dilih-product-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("victory").join("data")).unwrap();
         std::fs::write(base.join("victory").join("data").join("save"), b"s").unwrap();
-        let dir = product_dir(&base);
-        assert_eq!(dir, base.join("dilih"));
-        assert!(dir.join("data").join("save").is_file());
+        // asking where the folder is moves nothing
+        assert_eq!(product_dir(&base), base.join("victory"));
+        assert!(base.join("victory").is_dir());
+        move_folder_in(&base);
+        assert!(base.join("dilih").join("data").join("save").is_file());
         assert!(!base.join("victory").exists());
         assert_eq!(product_dir(&base), base.join("dilih"));
+        move_folder_in(&base);
+        assert!(base.join("dilih").is_dir());
         std::fs::remove_dir_all(&base).unwrap();
     }
 

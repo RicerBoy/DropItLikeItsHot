@@ -225,6 +225,10 @@ fn main() -> Result<()> {
             console,
             title_args: _,
         } => {
+            // Saves and caches from before the DILIH rename move to
+            // %LOCALAPPDATA%\dilih, once (only when a title runs: tools and
+            // tests that start this executable never move anything).
+            victory_core::config::move_victory_folder();
             let result = run::run(&exe, unimplemented, strict, execute, console);
             // The process's own end, as `main`'s Result maps it: Ok is 0,
             // Err is 1. A title that ends the process itself logs its own
