@@ -1015,6 +1015,24 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == victory_shader::emit::SLOT_WORDS {
+                        // Ours: the console descriptor dwords by view heap
+                        // slot, for descriptors read as numbers
+                        // (`VICTORY_SCARLETT_FORMS=1`).
+                        match self.heap_words(list) {
+                            // SAFETY: an open list; the table lives as long
+                            // as the heap the list holds.
+                            Some(gpu) => unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                                }
+                            },
+                            None => once!("a shader reads descriptor dwords from a view heap that is not set"),
+                        }
+                        continue;
+                    }
                     if srv && slot == victory_shader::emit::SLOT_STRIDES {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
@@ -1308,6 +1326,26 @@ impl State {
             }
         }
         true
+    }
+
+    /// The GPU address of the bound view heap's table of console
+    /// descriptor dwords (`victory_shader::emit::SLOT_WORDS`), which `list`
+    /// then holds. (ScarlettPort's descriptor-words table.)
+    fn heap_words(&self, list: &HostList) -> Option<u64> {
+        let heap = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())?;
+        let host = heap.host()?;
+        let (gpu, buffer) = host.words_table()?;
+        // One key per list, as for the table of strides.
+        const ONCE: usize = usize::MAX - 0x5f;
+        if list.first_use(ONCE) {
+            list.keep(buffer);
+        }
+        Some(gpu)
     }
 
     /// For a shader that picks buffers from the view heap by an index it

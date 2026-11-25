@@ -24,6 +24,11 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
 pub(super) mod intersect;
+/// The forms ported from ScarlettPort ([`super::scarlett_forms`]), a child
+/// module so this file stays under the asset limit.
+#[path = "scarlett.rs"]
+mod scarlett;
+use scarlett::{lane_uniform_waves, no_lane_takes};
 
 type Why = &'static str;
 
@@ -78,6 +83,9 @@ pub(crate) struct Parts<'a> {
     pub prims: Vec<SigElement>,
     /// Mesh: what the group id arrives multiplied by.
     pub mesh_stride: u32,
+    /// Mesh outputs or pixel inputs left out for a linked stage (`link`):
+    /// exports to them store nothing; the program never reads them.
+    pub dropped: Vec<SigElement>,
 }
 
 enum Stop {
@@ -207,9 +215,16 @@ struct Lower<'a> {
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
+    /// The last sampler handle made for a sampler that control flow picks from the heap or
+    /// as a constant ([`Lower::sampler_phi`]): (the heap handle given out, the static
+    /// sampler's handle, whether the constant was picked). The sample is made with both.
+    dual_sampler: Option<(V, Vec<(V, V)>)>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
+    /// Every value an instruction or phi reads ([`Lower::is_read`]), found
+    /// on first use.
+    read_values: Option<HashSet<Value>>,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -332,6 +347,11 @@ pub(super) const LANE_MASK: Why = "a lane mask read as data";
 /// A mask with lanes outside EXEC where it is written, read as a number where the lanes that
 /// run that block are not all of the wave.
 pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read as data";
+/// Operand code of `src_pops_exiting_wave_id`.
+const POPS_EXITING: u8 = 239;
+/// A first half of an interpolation read other than by its second half.
+const FIRST_HALF: Why = "the first half of an interpolation";
+
 
 /// Instructions that read a lane mask (not EXEC implicitly, not a lane's
 /// bit) as a number.
@@ -445,6 +465,7 @@ fn need(block: usize) {
         }
     });
 }
+
 
 /// VGPR values that are the same in every lane holding them (`all` is [`all_lane_blocks`]):
 /// written by an instruction every arriving lane runs (no guard), lane by lane, from scalars,
@@ -1058,7 +1079,7 @@ fn own_bits_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_OWN_BITS").is_none_or(|v| v != "0"))
 }
 
-/// The maximum wave width selected for shader translation.
+/// What [`set_host_max_wave`] was told (0: nothing).
 pub fn host_max_wave() -> u32 {
     #[cfg(test)]
     if let Some(lanes) = TEST_HOST_WAVE.get() {
@@ -1166,6 +1187,12 @@ fn packed_layout(elements: &[SigElement], packs: &[(u8, Option<u8>)]) -> PackedL
 /// whose first 16-bit row is `a` comes from: a register and column of
 /// `elements`, none for padding ([`packed_layout`]; `packs` lists every
 /// parameter packing two 16-bit rows per dword).
+/// `kept` and the elements left out for a linked stage (`link`), for the
+/// layouts that follow the title's whole signature.
+fn with_dropped(kept: &[SigElement], dropped: &[SigElement]) -> Vec<SigElement> {
+    kept.iter().chain(dropped).cloned().collect()
+}
+
 fn packed_half(
     elements: &[SigElement],
     packs: &[(u8, Option<u8>)],
@@ -1525,6 +1552,13 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        // A geometry program (the half of a merged ES-GS stage after the
+        // handover): one host invocation per console lane.
+        if let Some(g) = &x.io.geometry {
+            s.geometry = Some(super::shader::Geometry {
+                max_vertices: g.max_vertices,
+            });
+        }
         Lower {
             s,
             x,
@@ -1572,7 +1606,9 @@ impl<'a> Lower<'a> {
                 m
             },
             handles: HashMap::new(),
+            dual_sampler: None,
             strides: HashMap::new(),
+            read_values: None,
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
@@ -1586,7 +1622,17 @@ impl<'a> Lower<'a> {
             local_ok: false,
             local_any: LOCAL_ANY.get(),
             uniform: match &exchange {
-                Some((_, false, all)) if !LOCAL_WAVES.get() => lane_uniform(p, x.st, all),
+                Some((_, false, all)) if !LOCAL_WAVES.get() => {
+                    let threads = match x.native.io {
+                        StageIo::Cs(cs) => Some(cs.threads),
+                        _ => None,
+                    };
+                    if super::scarlett_forms() {
+                        lane_uniform_waves(p, x.st, all, threads)
+                    } else {
+                        lane_uniform(p, x.st, all)
+                    }
+                }
                 _ => HashSet::new(),
             },
             own_bits: match &exchange {
@@ -1603,10 +1649,10 @@ impl<'a> Lower<'a> {
             flat: None,
             no_barrier,
             fence_only,
-            half_outputs: half_outputs(&x.native.io, &x.outputs),
+            half_outputs: half_outputs(&x.native.io, &with_dropped(&x.outputs, &x.dropped)),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
-                HwStage::Ps | HwStage::Vs => MaskData::Host,
+                HwStage::Ps | HwStage::Vs | HwStage::Gs => MaskData::Host,
                 _ => MaskData::None,
             },
             mask_ok: false,
@@ -2112,6 +2158,7 @@ impl<'a> Lower<'a> {
         self.f16_nearest(f)
     }
 
+
     /// `WaveActiveSum` of 16-bit floats (`x`: each lane's term in its low half, +0 in the
     /// lanes outside the mask), bit for bit as the console adds it: every addition rounds to
     /// 16 bits, so the order counts, and the compiler's is the balanced tree over the lanes
@@ -2144,10 +2191,20 @@ impl<'a> Lower<'a> {
             all_lane_blocks(self.x.st).is_some_and(|all| all.get(self.cur_ir).copied().unwrap_or(false))
         };
         if !every {
-            if halves {
-                need(self.cur_ir);
+            if halves || !super::scarlett_forms() {
+                if halves {
+                    need(self.cur_ir);
+                }
+                return Err(WHERE);
             }
-            return Err(WHERE);
+            // One host wave of 64, some of its lanes elsewhere: their terms
+            // are +0 on the console, so the sum of the lanes here is the
+            // sum.
+            // shortcut: in single precision, rounded once; the console
+            // rounds every addition to 16 bits. (the title's
+            // neural networks, CS_TransposeVecMatMulAlignedOperation, in a
+            // block only the lanes inside the matrix reach.)
+            return Ok(self.half_sum_here(x));
         }
         let c = self.cur;
         let i32t = self.s.t.i32;
@@ -2289,6 +2346,7 @@ impl<'a> Lower<'a> {
             .any(|i| self.exports.get(&(b, i)).is_some_and(|e| e.done))
     }
 
+
     /// Values of the program's input registers.
     fn inputs(&mut self) -> Result<(), Stop> {
         let io_inputs: HashMap<Value, Input> = self.x.io.inputs.iter().copied().collect();
@@ -2314,6 +2372,11 @@ impl<'a> Lower<'a> {
                     // paths only seem to allow it before any save: the lane of a VGPR
                     // nobody wrote, and VGPRs nobody set read as zero.
                     None if n >= crate::ir::PARKED => Val::I32(self.s.m.i32(0)),
+                    // Primitive-ordered pixel shading (POPS): the collision SGPR the hardware
+                    // sets up, whose bit 31 says an earlier wave overlaps this one's pixels.
+                    // shortcut: 0, no overlap, so the program skips its wait for the earlier
+                    // waves; overlapping pixels of one draw are not ordered on the host.
+                    None if super::scarlett_forms() && self.pops() => Val::I32(self.s.m.i32(0)),
                     None => Val::Missing("a hardware SGPR input"),
                 },
                 Reg::Scc => Val::Missing("SCC on entry"),
@@ -2341,7 +2404,19 @@ impl<'a> Lower<'a> {
                 };
             }
             Input::Barycentric { kind, index } => return self.barycentric(kind, index),
+            Input::PrimitiveId if self.s.geometry.is_some() => {
+                let entry = self.s.entry;
+                let i32t = self.s.t.i32;
+                return Val::I32(self.s.op(entry, "primitiveID.i32", Attr::ReadNone, i32t, 108, &[]));
+            }
             Input::PrimitiveId => return Val::Missing("the primitive id"),
+            Input::EsVertexOffsets(n) => {
+                // Input vertices 2n and 2n + 1 ([`crate::io::ES_VERTEX_SPACING`]).
+                let k = crate::io::ES_VERTEX_SPACING;
+                let n = u32::from(n);
+                return Val::I32(self.s.m.i32(((2 * n + 1) * k) << 16 | (2 * n * k)));
+            }
+            Input::GsInstance | Input::Zero => return Val::I32(self.s.m.i32(0)),
             // The console code tests it against 0 (`v_cmp_ne_u32`), as the
             // host's value can be.
             Input::FrontFace => (13, 0),
@@ -2491,7 +2566,15 @@ impl<'a> Lower<'a> {
         let is_mask = self.x.st.masks.contains_key(&v) || self.x.st.highs.contains_key(&v);
         match self.vals.get(&v) {
             Some(&Val::Missing(_)) | None if self.mask_ok && is_mask => {
-                return self.mask_dword(v).map(Val::I32);
+                return match self.mask_dword(v) {
+                    // Not the ballot of lanes that are here: the number the scalar code
+                    // computes, from the numbers of what it reads.
+                    Err(MASK_ELSEWHERE) if super::scarlett_forms() => self
+                        .mask_as_number(v, &mut Vec::new())
+                        .map(Val::I32)
+                        .map_err(|_| MASK_ELSEWHERE),
+                    r => r.map(Val::I32),
+                };
             }
             Some(&Val::Missing(_)) | None
                 if self.mask_ok
@@ -2589,6 +2672,8 @@ impl<'a> Lower<'a> {
         self.s.flags |= flags::BARYCENTRICS;
         self.load_any_input(id, index + 1)
     }
+
+
 
     fn i32_of(&mut self, v: Value) -> Result<V, Why> {
         match self.get(v)? {
@@ -3173,6 +3258,9 @@ impl<'a> Lower<'a> {
                 let v = inst.read(Reg::V(reg)).ok_or("an unread operand")?;
                 self.i32_of(v)
             }
+            // The newest wave of the POPS queue that has left: 0, every earlier one is
+            // ([`Lower::pops`]).
+            Operand::Const(POPS_EXITING) if super::scarlett_forms() => Ok(self.s.m.i32(0)),
             Operand::Const(c) => crate::resource::inline(c)
                 .map(|x| self.s.m.i32(x))
                 .ok_or("a special operand (vccz, execz, scc, lds_direct)"),
@@ -3798,6 +3886,14 @@ impl<'a> Lower<'a> {
             return Ok(some);
         }
         if !made.is_none_or(|b| self.all_lanes(b)) {
+            // Every lane that runs there has the same bit (a compare of values all lanes
+            // share, ANDed with EXEC): the lanes of this host wave answer for the console's.
+            if let Some(b) = made
+                && super::scarlett_forms()
+                && self.same_bit_where(m, b)
+            {
+                return Ok(some);
+            }
             need(made.unwrap_or(0));
             return Err("a lane mask exchanged where not every lane runs");
         }
@@ -3807,6 +3903,7 @@ impl<'a> Lower<'a> {
         let z = self.s.m.i32(0);
         Ok(self.s.m.cmp(at, pred::NE, both, z))
     }
+
 
     fn wave_wide(&mut self, b: usize, when: Bool) -> Result<V, Why> {
         const WHY: Why = "a wave-wide branch where not every lane runs";
@@ -4368,6 +4465,9 @@ impl<'a> Lower<'a> {
         if *gds {
             return Err("GDS");
         }
+        if self.s.geometry.is_some() {
+            return self.gs_lds(inst, b, i);
+        }
         let name = inst.name();
         let guard = self.guard(b, i)?;
         let c = self.cur;
@@ -4523,7 +4623,7 @@ impl<'a> Lower<'a> {
                     x
                 } else {
                     let old = match inst.read(Reg::V(reg)) {
-                        Some(v) => self.i32_of(v)?,
+                        Some(v) => self.kept_half(v)?,
                         None => self.s.m.i32(0),
                     };
                     let half = self.s.m.i32(0xFFFF);
@@ -4814,6 +4914,9 @@ impl<'a> Lower<'a> {
                     .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
                 Ok(())
             }
+            Fields::Sopp { .. } if name == "s_sendmsg" && self.s.geometry.is_some() => {
+                return self.gs_message(b, i).map_err(|why| unsupported(offset, why));
+            }
             Fields::Sopp { .. } => Ok(()),
             Fields::Smem { .. } => self.smem(inst, (b, i)),
             Fields::Valu(_) if name.starts_with("v_interp_") => self.interp(inst, (b, i)),
@@ -4824,9 +4927,7 @@ impl<'a> Lower<'a> {
             // program where its results are needed, and two trace programs
             // came out without their test that way.
             Fields::Image { .. } if name.starts_with("image_bvh") => {
-                return self
-                    .bvh(inst, b, i)
-                    .map_err(|why| unsupported(offset, why));
+                return self.bvh(inst, b, i).map_err(|why| unsupported(offset, why));
             }
             Fields::Image { .. } => self.image(inst, b, i),
             Fields::Buffer { .. } => self.buffer(inst, b, i),
@@ -5724,6 +5825,24 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
+            // Never used as a resource, and no twin load is: nothing tells
+            // the view's kind (a bindless entry the code only sizes). The
+            // host's descriptor-words table holds its dwords whatever the
+            // kind (`SLOT_WORDS`). Not for a program with a ray-tracing node
+            // test: what such a program reads as data is its structure's
+            // address, to walk the memory behind it, and ray tracing runs on
+            // the host's RT cores or not at all (#27, #28); it keeps its
+            // refusal.
+            if super::scarlett_forms() && self.in_view_heap(site) && self.x.res.bvh.is_empty() {
+                for k in 0..count {
+                    let reg = Reg::S(code + k as u8);
+                    if inst.write(reg).is_some_and(|v| self.is_read(v)) {
+                        let x = self.table_word(site, k)?;
+                        self.write(inst, reg, x, None);
+                    }
+                }
+                return Ok(());
+            }
             // A sampler's descriptor: no program reads its dwords as numbers, so where one
             // meets numbers at a join the register is dead on that path (`dead`), as a
             // descriptor's address or format is.
@@ -5899,6 +6018,18 @@ impl<'a> Lower<'a> {
             let rel = k.wrapping_sub(u32::from(first));
             match words.iter().find(|w| w.0 == rel) {
                 Some(&(_, x)) => self.write(inst, Reg::S(code + k as u8), x, None),
+                // The fields the host view has no value for (addresses,
+                // formats), as the descriptor-words table holds them.
+                None if super::scarlett_forms()
+                    && self.in_view_heap(site)
+                    && self.x.res.bvh.is_empty()
+                    && inst
+                        .write(Reg::S(code + k as u8))
+                        .is_some_and(|v| self.is_read(v)) =>
+                {
+                    let x = self.table_word(site, k)?;
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
                 None => {
                     if let Some(v) = inst.write(Reg::S(code + k as u8)) {
                         self.vals.insert(v, Val::Missing(OTHER));
@@ -6266,6 +6397,25 @@ impl<'a> Lower<'a> {
                     _ => Err("a typed root view"),
                 }
             }
+            Source::Phi { block, args }
+                if sampler
+                    && super::scarlett_forms()
+                    && args.iter().any(|a| matches!(a, Source::Constant(_))) =>
+            {
+                let (index, constants) = self.sampler_phi(*block, args)?;
+                let mut others = Vec::new();
+                for (words, picked) in constants {
+                    let h = self.handle(site, &Source::Constant(words), true, props)?;
+                    others.push((h, picked));
+                }
+                // The heap sampler where one is among the choices, else the first constant.
+                let main = match index {
+                    Some(index) => self.s.heap_handle(self.cur, index, true, false, props),
+                    None => others.remove(0).0,
+                };
+                self.dual_sampler = Some((main, others));
+                Ok(main)
+            }
             Source::Phi { block, args } => {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
@@ -6298,6 +6448,7 @@ impl<'a> Lower<'a> {
             }
         }
     }
+
 
     /// The heap index a descriptor phi picks. Each predecessor computes its
     /// heap index at its end and the join picks one with a phi; a
@@ -6505,6 +6656,7 @@ impl<'a> Lower<'a> {
         Ok(Some(v))
     }
 
+
     /// The heap index of a descriptor that may differ between lanes,
     /// computed in the current block (or, chosen by control flow, at the
     /// join).
@@ -6609,6 +6761,9 @@ impl<'a> Lower<'a> {
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         Ok(self.s.m.bin(c, Bin::LShr, at, shift))
     }
+
+
+
 
     /// The heap index of the descriptor at dword `first` of what the scalar
     /// load at `load` reads, computed in the current block.
@@ -7362,7 +7517,7 @@ impl<'a> Lower<'a> {
                     return Err("a mixed-precision result");
                 };
                 let old = match inst.read(Reg::V(reg)) {
-                    Some(o) => self.i32_of(o)?,
+                    Some(o) => self.kept_half(o)?,
                     None => self.s.m.i32(0),
                 };
                 let h = self
@@ -9131,7 +9286,7 @@ impl<'a> Lower<'a> {
 
     fn interp(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
         let Some(&interp) = self.interps.get(&site) else {
-            return Err("the first half of an interpolation");
+            return Err(FIRST_HALF);
         };
         let name = inst.name();
         let (dst, src) = match &inst.fields {
@@ -9238,7 +9393,7 @@ impl<'a> Lower<'a> {
                 .find(|i| i.row == attribute.row && i.fp16)
                 .map(|i| {
                     let packs = if i.pack2 {
-                        input_packs(&self.x.native.io, &self.s.inputs)
+                        input_packs(&self.x.native.io, &with_dropped(&self.s.inputs, &self.x.dropped))
                     } else {
                         Vec::new()
                     };
@@ -9267,10 +9422,18 @@ impl<'a> Lower<'a> {
                 // per dword (`packed_half`); the host's are 32-bit floats.
                 let half = |l: &mut Self, h: u8| -> Result<Option<V>, Why> {
                     let src = if pack2 {
-                        packed_half(&l.s.inputs, &packs, attribute.row, h)
+                        packed_half(&with_dropped(&l.s.inputs, &l.x.dropped), &packs, attribute.row, h)
                     } else {
                         h.is_multiple_of(2).then_some((attribute.row, h / 2))
                     };
+                    // (a half of an input left out for a linked mesh shader:
+                    // one the program's own translation never reads)
+                    let held = |row: u8, ch: u8| {
+                        l.s.inputs.iter().any(|e| {
+                            e.row == Some(u32::from(row)) && ch >= e.col && ch < e.col + e.cols
+                        })
+                    };
+                    let src = src.filter(|&(row, ch)| held(row, ch) || l.x.dropped.is_empty());
                     match src {
                         Some((row, ch)) => total(l, row, ch).map(Some),
                         None => Ok(None),
@@ -9453,6 +9616,7 @@ impl<'a> Lower<'a> {
             dmask
         };
         let site = (b, i);
+        self.dual_sampler = None;
         let guard = self.guard(b, i)?;
         let c = self.cur;
         let (kind, coords) = match dim {
@@ -9816,11 +9980,27 @@ impl<'a> Lower<'a> {
                 }
             }
             if op == 81 {
-                // The clamped then the unclamped level of detail.
+                // The clamped then the unclamped level of detail. An array's
+                // slice is not part of the coordinates here: the host's
+                // `calculateLOD` wants it undef (a 2D array's third
+                // coordinate, a 1D array's second and third).
+                let forms = super::scarlett_forms();
+                let (x0, x1, x2) = match kind {
+                    6 if forms => (cs[0], fu, fu),
+                    7 if forms => (cs[0], cs[1], fu),
+                    _ => (cs[0], cs[1], cs[2]),
+                };
                 let Operand::Vector { reg, .. } = *data else {
                     return Err("an image result");
                 };
                 let f32t = self.s.t.f32;
+                // Spatial coordinates only: an array's slice is undef there
+                // ("out of bound coord must be undef").
+                if forms {
+                    for slot in cs.iter_mut().skip(spatial) {
+                        *slot = fu;
+                    }
+                }
                 for (k, ch) in (0..2u32).filter(|ch| dmask >> ch & 1 != 0).enumerate() {
                     let clamped = self.s.m.bool(ch == 0);
                     let lod = self.s.op(
@@ -9829,7 +10009,7 @@ impl<'a> Lower<'a> {
                         Attr::ReadOnly,
                         f32t,
                         81,
-                        &[h, sh, cs[0], cs[1], cs[2], clamped],
+                        &[h, sh, x0, x1, x2, clamped],
                     );
                     let x = self.as_int(lod);
                     self.write(inst, Reg::V(reg + k as u8), x, guard);
@@ -10173,11 +10353,27 @@ impl<'a> Lower<'a> {
         } else {
             (0..4).filter(|ch| dmask >> ch & 1 != 0).collect()
         };
+        // A sampler control flow picks from the heap or as a static sampler: the same
+        // sample with the static one, and per channel the one picked (both run).
+        let others: Vec<(V, V)> = match self.dual_sampler.take() {
+            Some((main, others)) if gathered.is_none() => others
+                .into_iter()
+                .map(|(h, picked)| (self.s.m.recall(c, r, main, h), picked))
+                .collect(),
+            _ => Vec::new(),
+        };
         let mut xs = Vec::new();
         for ch in channels {
             let x = match gathered {
                 Some(g) => g[ch as usize],
-                None => self.s.m.extract(c, r, ch),
+                None => {
+                    let mut x = self.s.m.extract(c, r, ch);
+                    for &(r2, picked) in &others {
+                        let y = self.s.m.extract(c, r2, ch);
+                        x = self.s.m.select(c, picked, y, x);
+                    }
+                    x
+                }
             };
             xs.push(if *d16 {
                 // shortcut: d16 results are taken as floats (rounded to
@@ -10735,6 +10931,9 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+
+
+
     fn export(&mut self, b: usize, i: usize) -> Result<(), Why> {
         let e = *self
             .exports
@@ -10798,7 +10997,7 @@ impl<'a> Lower<'a> {
                 for high in [false, true] {
                     let h = 2 * ch + u8::from(high);
                     let src = if pack2 {
-                        packed_half(outputs, &packs, row, h)
+                        packed_half(&with_dropped(outputs, if primitive { &[] } else { &self.x.dropped }), &packs, row, h)
                     } else {
                         (!high).then_some((row, ch))
                     };
@@ -11037,10 +11236,13 @@ impl<'a> Lower<'a> {
                 .iter()
                 .any(|o| o.param & 0x80 == 0 && o.usage != Usage::Other(0) && u32::from(o.row) == r)
         };
+        // (outputs left out for a linked pixel shader count: the row is
+        // the title's)
         let free: std::collections::BTreeSet<u32> = self
             .s
             .outputs
             .iter()
+            .chain(&self.x.dropped)
             .filter(|o| o.kind == 0)
             .filter_map(|o| o.row)
             .filter(|&r| !named(r))
@@ -11395,6 +11597,18 @@ impl<'a> Lower<'a> {
                     (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => x,
                     (Some(Val::Missing(_)) | None, false)
                         if numbers && self.dead(arg, &mut Vec::new()) =>
+                    {
+                        self.s.m.i32(0)
+                    }
+                    // A lane mask over an edge no lane takes (the skip of an `s_cbranch_execz`
+                    // around code every arriving lane runs, a scalar register loaded inside and
+                    // read after the join as a number): no thread brings it, so it is no number.
+                    (Some(Val::Missing(_)) | None, false)
+                        if super::scarlett_forms()
+                            && self.read_phis.contains(&phi.value)
+                            && self.mask_data == MaskData::Console
+                            && (st.masks.contains_key(&arg) || st.highs.contains_key(&arg))
+                            && no_lane_takes(st, q, b) =>
                     {
                         self.s.m.i32(0)
                     }

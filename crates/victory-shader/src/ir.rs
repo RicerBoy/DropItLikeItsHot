@@ -835,6 +835,70 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
     Some(rename(blocks, p.wave64, p.vgprs))
 }
 
+/// The program with the end of each whole-wave section that the compiler shared between
+/// branches copied into them. `cond ? WaveActiveMax(x) : WaveActiveMin(x)` with a uniform
+/// `cond` becomes two sections (`s_or_saveexec -1` ... DPP steps) that jump to one shared
+/// tail (the last `v_readlane` and the restore of EXEC); the simulation of a section
+/// (`emit::wave`) follows one block. A block that starts a section it does not end, and
+/// jumps to a block that writes EXEC, gets a copy of that block's instructions and its
+/// exit; a tail no block jumps to any more is emptied. `None` if there is no such tail.
+pub(crate) fn with_section_tails(p: &Program) -> Option<Program> {
+    let opens = |b: &Block| {
+        let last = b.insts.iter().rposition(|i| i.writes.iter().any(|w| w.0 == Reg::S(EXEC)))?;
+        let i = &b.insts[last];
+        let all = match (i.name(), &i.fields) {
+            ("s_or_saveexec_b64" | "s_or_saveexec_b32", Fields::Sop { src, .. }) => {
+                src.first() == Some(&Operand::Const(193))
+            }
+            ("s_nand_saveexec_b64" | "s_nand_saveexec_b32", Fields::Sop { src, .. }) => {
+                src.first() == Some(&Operand::Const(128))
+            }
+            _ => false,
+        };
+        all.then_some(())
+    };
+    let closes = |b: &Block| b.insts.iter().any(|i| i.writes.iter().any(|w| w.0 == Reg::S(EXEC)));
+    let mut blocks = p.blocks.clone();
+    let mut merged = Vec::new();
+    for b in 0..blocks.len() {
+        let Exit::Jump(j) = blocks[b].exit else {
+            continue;
+        };
+        if j == b || opens(&blocks[b]).is_none() || !closes(&p.blocks[j]) || opens(&p.blocks[j]).is_some() {
+            continue;
+        }
+        // (a loop's back edge is not a shared tail)
+        if p.blocks[j].offset <= p.blocks[b].offset {
+            continue;
+        }
+        let tail = p.blocks[j].clone();
+        let block = &mut blocks[b];
+        if block.insts.last().is_some_and(|i| i.name() == "s_branch") {
+            block.insts.pop();
+        }
+        block.insts.extend(tail.insts);
+        block.exit = tail.exit;
+        merged.push(j);
+    }
+    if merged.is_empty() {
+        return None;
+    }
+    for block in &mut blocks {
+        block.phis.clear();
+    }
+    link(&mut blocks);
+    for j in merged {
+        if blocks[j].preds.is_empty() {
+            blocks[j].insts.clear();
+            blocks[j].exit = Exit::End;
+        }
+    }
+    link(&mut blocks);
+    split_irreducible(&mut blocks).ok()?;
+    Some(rename(blocks, p.wave64, p.vgprs))
+}
+
+
 /// As [`without_early_outs`], and also without the branches that only skip a
 /// region when no lane is left for it: an `s_cbranch_execz` whose target is
 /// where the skipped code ends up anyway (`if (c) { ... }` with nothing
