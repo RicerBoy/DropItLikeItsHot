@@ -226,6 +226,23 @@ pub(crate) fn wrote(at: usize, len: usize) {
     }
 }
 
+/// The card wrote title memory `[at, at + len)` in place (a submission's
+/// shaders through a buffer placed over it, `crate::inplace`), and the
+/// submission has run: write watching does not see such writes, so its
+/// pages count as written now, whether or not an asking stands, and every
+/// copy and texture over them copies them again at its next refresh.
+pub(crate) fn card_wrote(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    j.asked += 1;
+    let now = j.asked;
+    for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
+        j.written.insert(page, now);
+    }
+}
+
 /// One kernel asking for `pieces` (page ranges in order); by halves if it
 /// fails, as a run across two reservations or into memory that is not
 /// write-watched does. A piece alone is left to [`writes`].
@@ -1037,6 +1054,38 @@ mod tests {
         );
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// What the card wrote in place (no write-watch bit set) counts as
+    /// written after every asking before it, for the pages it touched only,
+    /// and an asking after the note still reports it.
+    #[test]
+    fn card_writes_in_place_count_as_written() {
+        // SAFETY: a fresh write-watched allocation, freed at the end.
+        let p = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                4 * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(p, 0);
+        let (start, end) = (p, p + 4 * PAGE);
+        let (asked, before) = writes(start, end, false).expect("watched");
+        assert!(before.is_empty());
+        // Bytes from the end of page 1 into page 2: both pages.
+        card_wrote(p + 2 * PAGE - 16, 32);
+        card_wrote(p + 3 * PAGE, 0);
+        let (now, after) = writes(start, end, false).expect("watched");
+        assert_eq!(after.iter().map(|w| w.0).collect::<Vec<_>>(), [p / PAGE + 1, p / PAGE + 2]);
+        assert!(after.iter().all(|&(_, w)| w > asked && w < now), "{after:?} after {asked}, before {now}");
+        // As a copy last taken at `now` sees it: nothing new.
+        let (_, again) = writes(start, end, false).expect("watched");
+        assert!(again.iter().all(|&(_, w)| w < now));
+        // Not freed: the journal keeps these pages as written, and a test
+        // running beside this one that got the same addresses would find
+        // them so (as a title reusing them would, at the cost of a copy).
     }
 
     /// A kernel read into a guarded view block fails; opened first, it

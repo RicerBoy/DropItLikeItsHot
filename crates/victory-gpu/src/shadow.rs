@@ -2070,15 +2070,25 @@ impl Shadow {
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         // In place the shaders write title memory itself: no snapshot, no
-        // compare, nothing to copy back, and no wait on its account.
-        // shortcut: another host copy of the same bytes (a title buffer
-        // inside this one with a copy of its own, a texture in it) is not
-        // told: the card's writes are not seen by write watching.
-        if self.place.is_some() {
-            return;
-        }
+        // compare, nothing to copy back ([`Shadow::writing`],
+        // [`Shadow::copy_back_with`] and [`Shadow::copy_back_done`] do
+        // nothing for it). The range is declared all the same: with
+        // flights in the air (`crate::host::late`, on by default with the
+        // relay) it is what keeps a later submission from reading those
+        // bytes on the CPU (another host copy over them, a texture in
+        // them, a title buffer copy) before the card has written them, and
+        // what a wait for a memory value there settles for. Once the
+        // flight has landed the bytes count as written for the other
+        // copies (`crate::watch::card_wrote`): the card's writes are not
+        // seen by write watching.
         let len = len.min(self.left(address));
         list.defer_gpu_write(self, address as usize, len as usize);
+    }
+
+    /// Whether this is title memory in place ([`Shadow::placed`]), not a
+    /// copy.
+    pub(crate) fn in_place(&self) -> bool {
+        self.place.is_some()
     }
 
     /// At submission, after the range's refresh: a submitted list's shaders
