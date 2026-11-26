@@ -11,13 +11,17 @@ publish.workspace = true
 blake3.workspace = true
 tracing.workspace = true
 victory-formats.workspace = true
+victory-pipeline.workspace = true
+victory-shader.workspace = true
+# The diagnostics stats stream's log layer (`diagstream`).
+tracing-subscriber = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
 
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
-diagnostics = []
+diagnostics = ["dep:tracing-subscriber"]
 
 [lints]
 workspace = true
@@ -26,8 +30,6 @@ workspace = true
 # Capture, the shader cache and its translation only exist on Windows.
 anyhow.workspace = true
 zlib-rs.workspace = true
-victory-pipeline.workspace = true
-victory-shader.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 windows = { workspace = true, features = [
     "Win32_Graphics_Direct3D",

@@ -54,6 +54,12 @@ pub(crate) struct Staging {
     /// after `refresh` has already checked title memory for this submission.
     dirty: std::sync::atomic::AtomicBool,
     uploaded: std::sync::atomic::AtomicBool,
+    /// Whether a prelude recorded a copy out of the staging buffer that has
+    /// not been sent yet, and the fence of the last submission sent ahead
+    /// (not waited for) whose prelude copies out of it: a detile waits for
+    /// that one first ([`Staging::upload_sent`]).
+    upload_queued: std::sync::atomic::AtomicBool,
+    last_upload: std::sync::atomic::AtomicU64,
     /// When a list last recorded a use of it (`crate::host::moment`).
     used: std::sync::atomic::AtomicU64,
     /// Highest late-submission number (`crate::host::STARTED`) that may
@@ -69,10 +75,67 @@ struct Last {
     asked: u64,
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
-    /// The hash found it changed while the guard said unwritten: it is
-    /// written through another view (the video decoder's frames), so it is
-    /// hashed at every refresh from then on, not every eighth frame.
-    aliased: bool,
+    /// The frame a hash last found the texture's memory changed in (see
+    /// [`guard_skips`]).
+    changed: Option<u64>,
+}
+
+impl Last {
+    /// Takes `hash` as the hash of the texture's memory; true when it
+    /// differs from the last one. The frame is noted only when there was a
+    /// last one: a texture's first hash is not a change, so a texture just
+    /// read takes turns as before until a hash finds it changed (a static
+    /// one is not hashed at every check for its first frames).
+    fn rehash(&mut self, hash: blake3::Hash) -> bool {
+        if self.hash == Some(hash) {
+            return false;
+        }
+        if self.hash.is_some() {
+            self.changed = Some(crate::frame::current());
+        }
+        self.hash = Some(hash);
+        true
+    }
+
+    /// Whether a partly mapped texture is due a read: at most every 30
+    /// frames (reading around unmapped pages is slow, and the guard reports
+    /// sparse blocks it cannot protect as written even when unchanged).
+    fn partial_due(&self, frame: u64) -> bool {
+        self.partial.is_none_or(|at| frame.saturating_sub(at) >= 30)
+    }
+
+    /// Takes a read of a partly mapped texture: true when it is to be
+    /// detiled. An all-zero read (nothing mapped yet) is not uploaded, and
+    /// its hash is not kept either: kept, a later fully mapped texture of
+    /// zeros would compare equal to bytes the staging buffer never held.
+    fn accept_partial(&mut self, bytes: &[u8]) -> bool {
+        if bytes.iter().all(|&b| b == 0) {
+            return false;
+        }
+        self.rehash(blake3::hash(bytes))
+    }
+}
+
+/// A guarded texture in view memory is hashed every eighth frame only, by
+/// its address so that textures take turns.
+const HASH_EVERY: u64 = 8;
+/// For this many frames after a hash found a guarded texture changed, it is
+/// hashed at every check. A texture the title rewrites through another
+/// view (startup screens, video frames) changes where the guard cannot see
+/// it; hashed every eighth frame only, it showed repeated and stale frames
+/// and flickered (#269). Two turns, so a texture that keeps changing never
+/// leaves this state while one that stops goes back to taking turns.
+const RECENTLY_CHANGED: u64 = 2 * HASH_EVERY;
+
+/// Whether a guarded texture in view memory is passed over at a check in
+/// `frame`: the guard saw no write to it (`unwritten`), it is not its turn
+/// to be hashed, and no hash found it changed lately.
+fn guard_skips(unwritten: bool, frame: u64, start: usize, changed: Option<u64>) -> bool {
+    let turn = frame
+        .wrapping_add((start >> 16) as u64)
+        .is_multiple_of(HASH_EVERY);
+    let recent = changed.is_some_and(|at| frame.wrapping_sub(at) < RECENTLY_CHANGED);
+    unwritten && !turn && !recent
 }
 
 // SAFETY: the staging mapping is written only at submission, under
@@ -664,6 +727,20 @@ impl Staging {
         first || dirty
     }
 
+    /// A prelude recorded a copy out of the staging buffer ([`Staging::take_upload`]).
+    pub(crate) fn upload_queued(&self) {
+        self.upload_queued.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The submission whose prelude copies out of the staging buffer is
+    /// sent: with `fence` (sent ahead, not waited for) a later detile waits
+    /// for it; without (waited for) nothing is left to wait for.
+    pub(crate) fn upload_sent(&self, fence: Option<u64>) {
+        use std::sync::atomic::Ordering::AcqRel;
+        if self.upload_queued.swap(false, AcqRel) {
+            self.last_upload.store(fence.unwrap_or(0), std::sync::atomic::Ordering::Release);
+        }
+    }
     /// Records the copy of every subresource from the staging buffer into
     /// `texture` (which must be in `D3D12_RESOURCE_STATE_COPY_DEST`).
     pub(crate) fn record_copy(
@@ -740,23 +817,19 @@ impl Staging {
         // happened the texture is as it was. What the guard cannot see (a
         // write to the same pages through another view) is still found by
         // the hash, which is taken every eighth frame only, by the
-        // texture's address, so the textures take turns. A texture the hash
-        // once found changed that way (`Last::aliased`: the intro video's
-        // frames) is hashed at every check from then on.
+        // texture's address, so the textures take turns; and at every
+        // check for a while once it found the texture changed
+        // ([`guard_skips`]).
         // `VICTORY_TEXTURE_GUARD=0` hashes at every check, as before.
         static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let mut guard_missed = false;
         if *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
         {
-            const HASH_EVERY: u64 = 8;
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
             last.asked = now;
-            let turn = crate::frame::current().wrapping_add((start >> 16) as u64).is_multiple_of(HASH_EVERY);
-            if unwritten && !turn && !last.aliased {
+            if guard_skips(unwritten, crate::frame::current(), start, last.changed) {
                 return 0;
             }
-            guard_missed = unwritten;
         }
         // From here on the texture's memory may be read in place. Held until
         // that read is done: the runtime changes what title memory shows
@@ -784,7 +857,7 @@ impl Staging {
             // unmapped pages is slow, and nothing tells us when pages
             // arrive): a mip that streams in shows up to 30 frames late.
             let frame = crate::frame::current();
-            if last.partial.is_some_and(|at| frame < at + 30) {
+            if !last.partial_due(frame) {
                 return 0;
             }
             last.partial = Some(frame);
@@ -792,12 +865,7 @@ impl Staging {
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                let hash = blake3::hash(read);
-                if last.hash == Some(hash) {
-                    return false;
-                }
-                last.hash = Some(hash);
-                if read.iter().all(|&b| b == 0) {
+                if !last.accept_partial(read) {
                     return false;
                 }
                 self.detile(read);
@@ -810,18 +878,16 @@ impl Staging {
             let _ = changed;
             return size;
         }
+        // Fully mapped again: a later partial mapping starts a new poll.
+        last.partial = None;
         if through_copy() {
             return with_title(self.memory, size, |tiled| {
                 let hash = blake3::hash(tiled);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
-                if last.hash == Some(hash) {
+                if !last.rehash(hash) {
                     return size;
                 }
-                if guard_missed && last.hash.is_some() {
-                    last.aliased = true;
-                }
-                last.hash = Some(hash);
                 self.detile(tiled);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
@@ -834,13 +900,9 @@ impl Staging {
         let hash = blake3::hash(tiled);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
-        if last.hash == Some(hash) {
+        if !last.rehash(hash) {
             return size;
         }
-        if guard_missed && last.hash.is_some() {
-            last.aliased = true;
-        }
-        last.hash = Some(hash);
         self.detile(tiled);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
@@ -859,9 +921,7 @@ impl Staging {
             if !crate::host::read_into(self.memory, read) {
                 return false;
             }
-            let hash = blake3::hash(read);
-            if last.hash != Some(hash) {
-                last.hash = Some(hash);
+            if last.rehash(blake3::hash(read)) {
                 self.detile(read);
             }
             true
@@ -891,6 +951,15 @@ impl Staging {
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
+        // A submission sent ahead may still be copying out of the staging
+        // buffer: detiled over now, the texture would take part of the
+        // newer contents (PalmVIDev fc836695).
+        let fence = self.last_upload.swap(0, std::sync::atomic::Ordering::AcqRel);
+        if fence != 0
+            && let Some(host) = crate::host::host()
+        {
+            host.wait_for_staging(fence);
+        }
         self.dirty.store(true, std::sync::atomic::Ordering::Release);
         #[cfg(feature = "diagnostics")]
         if tiled.iter().all(|&b| b == 0) {
@@ -1077,6 +1146,16 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
 
 /// Whether a title texture has a staging buffer: a list recorded its
 /// upload, and the lists that sample it check it at submission.
+/// For the frame listing: whether a list has uploaded `resource`'s staging
+/// buffer, and whether it was detiled since. None: it has none.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn staged_state(resource: This) -> Option<(bool, bool)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let staging = map.as_ref()?.get(&(resource as usize))?;
+    Some((staging.uploaded.load(Relaxed), staging.dirty.load(Relaxed)))
+}
+
 pub(crate) fn is_staged(resource: This) -> bool {
     let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     map.as_ref().is_some_and(|map| map.contains_key(&(resource as usize)))
@@ -1392,6 +1471,8 @@ fn staging(resource: This, texture: &ID3D12Resource, first: u32) -> Option<Arc<S
         last: Mutex::default(),
         dirty: std::sync::atomic::AtomicBool::new(true),
         uploaded: std::sync::atomic::AtomicBool::new(false),
+        upload_queued: std::sync::atomic::AtomicBool::new(false),
+        last_upload: std::sync::atomic::AtomicU64::new(0),
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
         in_flight: std::sync::atomic::AtomicU64::new(0),
     });
@@ -1400,8 +1481,105 @@ fn staging(resource: This, texture: &ID3D12Resource, first: u32) -> Option<Arc<S
 }
 
 #[cfg(test)]
+mod guard_tests {
+    use super::{HASH_EVERY, Last, RECENTLY_CHANGED, guard_skips};
+
+    /// A texture's first hash is not a change: only a hash that differs
+    /// from an earlier one notes the frame that starts hashing at every
+    /// check, so a static texture just read keeps the guard's cadence.
+    #[test]
+    fn only_a_second_differing_hash_is_a_change() {
+        let (a, b) = (blake3::hash(b"a"), blake3::hash(b"b"));
+        let mut last = Last::default();
+        assert!(last.rehash(a), "a first hash is new contents to detile");
+        assert_eq!(last.changed, None);
+        assert!(!last.rehash(a));
+        assert_eq!(last.changed, None);
+        assert!(last.rehash(b));
+        assert!(last.changed.is_some());
+    }
+
+    /// Of `frames`, the ones a guarded texture at `start` is hashed in.
+    fn hashed(
+        frames: std::ops::Range<u64>,
+        unwritten: bool,
+        start: usize,
+        changed: Option<u64>,
+    ) -> Vec<u64> {
+        frames
+            .filter(|&f| !guard_skips(unwritten, f, start, changed))
+            .collect()
+    }
+
+    /// Unwritten and unchanged, a texture is hashed on its turn only, one
+    /// frame in eight; a write the guard saw has it hashed at once.
+    #[test]
+    fn a_still_texture_takes_its_turn() {
+        assert_eq!(hashed(100..132, true, 0x3_0000, None), [101, 109, 117, 125]);
+        assert_eq!(hashed(100..132, true, 0x4_0000, None), [100, 108, 116, 124]);
+        assert_eq!(hashed(100..108, false, 0x3_0000, None).len(), 8);
+    }
+
+    /// A texture a hash found changed is hashed at every check for the
+    /// next 16 frames, so one rewritten every frame through another view
+    /// (where the guard cannot see the writes) is never shown stale; after
+    /// that it goes back to taking turns (#269).
+    #[test]
+    fn a_changing_texture_is_hashed_at_every_frame() {
+        let changed = Some(101);
+        let after = 101 + RECENTLY_CHANGED;
+        assert_eq!(
+            hashed(101..after, true, 0x3_0000, changed),
+            (101..after).collect::<Vec<_>>()
+        );
+        let later = hashed(after..after + 2 * HASH_EVERY, true, 0x3_0000, changed);
+        assert_eq!(later, [117, 125]);
+        // A change noted in the frame counter's last values still counts.
+        assert!(!guard_skips(true, 3, 0x3_0000, Some(u64::MAX - 2)));
+    }
+}
+
+#[cfg(test)]
 mod title_memory_tests {
-    use super::with_title;
+    use super::{Last, with_title};
+
+    #[test]
+    fn repeated_sparse_guard_reports_do_not_bypass_partial_throttle() {
+        let mut last = Last::default();
+        let mut reads = Vec::new();
+        // Every submission reaching the sparse read path (several times a
+        // frame): one read per 30 frames.
+        for frame in 100..191 {
+            for _ in 0..32 {
+                if last.partial_due(frame) {
+                    reads.push(frame);
+                    last.partial = Some(frame);
+                }
+            }
+        }
+        assert_eq!(reads, [100, 130, 160, 190]);
+        // A fully mapped read clears the polling state.
+        last.partial = None;
+        assert!(last.partial_due(191));
+    }
+
+    #[test]
+    fn skipped_zero_partial_read_does_not_replace_staged_hash() {
+        let mut last = Last::default();
+        let data = [0x51; 64];
+        let zero = [0; 64];
+        assert!(!last.accept_partial(&zero));
+        assert_eq!(last.hash, None);
+        assert!(last.accept_partial(&data));
+        assert_eq!(last.hash, Some(blake3::hash(&data)));
+        assert!(!last.accept_partial(&zero));
+        assert_eq!(last.hash, Some(blake3::hash(&data)));
+        // A later fully mapped zero texture must not be skipped as equal
+        // to the nonzero contents still in staging.
+        assert_ne!(last.hash, Some(blake3::hash(&zero)));
+        assert!(!last.accept_partial(&data));
+        assert!(last.accept_partial(&[0xa2; 64]));
+    }
 
     /// Title memory whose tail is reserved and not committed reads through
     /// the copy as its bytes and then zeros, without a fault; so does
@@ -1592,7 +1770,6 @@ mod title_memory_tests {
             assert_ne!(VirtualFree(rw, 0, MEM_RELEASE), 0);
         }
     }
-
     /// Creates a small committed 2D `R8G8B8A8_UNORM` linear texture backed by
     /// title memory, for exercising submission-time prelude uploads on the
     /// host D3D12 device.
@@ -1754,7 +1931,6 @@ mod title_memory_tests {
         );
         assert_eq!(release(resource), 0);
     }
-
     #[test]
     fn staged_bytes_matches_staged_and_clears_on_unstage() {
         let Some(host) = crate::host::host() else {

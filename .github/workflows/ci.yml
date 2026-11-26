@@ -70,5 +70,5 @@ jobs:
       - name: Check the Windows tree
         run: cargo win-check
 
-      - name: Build victory.exe
+      - name: Build dilih.exe
         run: cargo win

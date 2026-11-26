@@ -230,7 +230,7 @@ impl<'a> Lower<'a> {
     /// shortcut: that half is 0 here, the low or high bits of the partial sum on the console.
     pub(super) fn kept_half(&mut self, v: Value) -> Result<V, Why> {
         match self.i32_of(v) {
-            Err(FIRST_HALF) if super::super::scarlett_forms() => Ok(self.s.m.i32(0)),
+            Err(FIRST_HALF) if super::super::scarlett_form(super::super::scarlett::HALF) => Ok(self.s.m.i32(0)),
             r => r,
         }
     }

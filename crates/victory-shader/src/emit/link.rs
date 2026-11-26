@@ -197,6 +197,7 @@ mod tests {
             cols,
             usage,
             half: false,
+            packed: false,
         }
     }
 

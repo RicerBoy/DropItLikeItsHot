@@ -16,9 +16,15 @@
 //! - `VICTORY_WAVE_DEEP_SKIPS_ONLY=<hash>,...`: off for every program not
 //!   listed.
 //!
-//! A program's decision is part of its shader cache key (`victory-gpu`'s
-//! `shader_cache`), not the lists: changing a list translates again only
-//! the programs whose decision it changes.
+//! The other: the ScarlettPort forms (#33, [`super::scarlett`]), on with
+//! `VICTORY_SCARLETT_FORMS`, per program:
+//! - `VICTORY_SCARLETT_FORMS_NOT=<hash>,...`: off for the listed programs;
+//! - `VICTORY_SCARLETT_FORMS_ONLY=<hash>,...`: off for every program not
+//!   listed.
+//!
+//! A program's decisions are part of its shader cache key (`victory-gpu`'s
+//! `shader_cache`, [`super::program_choices`]), not the lists: changing a
+//! list translates again only the programs whose decisions it changes.
 
 use std::cell::RefCell;
 use std::sync::OnceLock;
@@ -42,6 +48,8 @@ pub fn for_program<T>(hash: &str, f: impl FnOnce() -> T) -> T {
         }
     }
     let _restore = Restore(PROGRAM.replace(Some(hash.to_owned())));
+    // (what this program's translation takes, from here: `take_scarlett_used`)
+    let _ = super::take_scarlett_used();
     f()
 }
 
@@ -69,6 +77,26 @@ pub fn deep_skips_allowed(hash: Option<&str>) -> bool {
         }
     });
     decide(s.on, s.not.as_deref(), s.only.as_deref(), hash)
+}
+
+/// Whether the ScarlettPort forms may be used for the program whose hash is
+/// `hash` (`None`: not known), by `VICTORY_SCARLETT_FORMS_NOT`/`_ONLY` (the
+/// module notes); which forms, `VICTORY_SCARLETT_FORMS` says
+/// ([`super::scarlett_families`]).
+pub(crate) fn scarlett_allowed(hash: Option<&str>) -> bool {
+    struct Lists {
+        not: Option<Vec<String>>,
+        only: Option<Vec<String>>,
+    }
+    static LISTS: OnceLock<Lists> = OnceLock::new();
+    let l = LISTS.get_or_init(|| {
+        let list = |name| std::env::var(name).ok().map(|v| parse_hash_list(&v));
+        Lists {
+            not: list("VICTORY_SCARLETT_FORMS_NOT"),
+            only: list("VICTORY_SCARLETT_FORMS_ONLY"),
+        }
+    });
+    decide(true, l.not.as_deref(), l.only.as_deref(), hash)
 }
 
 /// Whether the wave64 forms, and so the deep-skips switches, can matter for
@@ -168,6 +196,16 @@ mod tests {
         let both = list(&format!("{A},{B}"));
         assert!(!decide(true, Some(&only), Some(&both), Some(A)));
         assert!(decide(true, Some(&only), Some(&both), Some(B)));
+    }
+
+    #[test]
+    fn the_scarlett_lists_follow_the_deep_skips_rules() {
+        // (`scarlett_allowed` reads the lists once per process: `decide` on them, as it does)
+        let not = list(B);
+        assert!(decide(true, Some(&not), None, Some(A)));
+        assert!(!decide(true, Some(&not), None, Some(B)));
+        assert!(scarlett_allowed(Some(A)), "no list set in the tests");
+        assert!(scarlett_allowed(None));
     }
 
     #[test]

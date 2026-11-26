@@ -392,6 +392,18 @@ pub fn warm(
                                         break;
                                     }
                                 };
+                                // The ScarlettPort forms (#33) a new translation took, by the
+                                // hash the run's log names the shader by: the programs to
+                                // try in `VICTORY_SCARLETT_FORMS_NOT`/`_ONLY`.
+                                let used = victory_shader::emit::take_scarlett_used();
+                                if used != 0 {
+                                    eprintln!(
+                                        "SCARLETT-FORMS #{} {}: {}",
+                                        &hash.to_hex()[..16],
+                                        if k == 1 { "translated" } else { "refused" },
+                                        victory_shader::emit::scarlett::names(used),
+                                    );
+                                }
                                 counts[k].fetch_add(1, Ordering::Relaxed);
                             }
                         })

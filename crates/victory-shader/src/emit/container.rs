@@ -22,9 +22,52 @@ pub(crate) struct SigElement {
     pub usage: u8,
     /// 16-bit on the console (declared 32-bit here).
     pub half: bool,
+    /// A 16-bit element the host declares packed ([`SigElement::host`]):
+    /// a mesh shader and the pixel shader it feeds, translated together
+    /// (`emit::Link`), carry two of its channels per 32-bit column. While
+    /// lowering, `cols`, `usage` and the channels stores and reads name
+    /// stay the console's 16-bit ones.
+    pub packed: bool,
 }
 
 impl SigElement {
+    /// The columns the host declares: two 16-bit channels per column when
+    /// `packed`.
+    pub(crate) fn host_cols(&self) -> u8 {
+        if self.packed {
+            self.cols.div_ceil(2)
+        } else {
+            self.cols
+        }
+    }
+
+    /// The host column (relative to `col`, as `ch` is) that holds channel
+    /// `ch` of a packed element, and whether the channel is its high half.
+    pub(crate) fn packed_column(ch: u8) -> (u8, bool) {
+        (ch / 2, ch % 2 == 1)
+    }
+
+    /// The element as the host declares it: a packed one is an unsigned
+    /// integer, constant (each pixel weighs its three vertices' halves
+    /// itself), of half the columns.
+    pub(crate) fn host(&self) -> SigElement {
+        if !self.packed {
+            return self.clone();
+        }
+        let usage = (0..self.cols)
+            .filter(|c| self.usage >> c & 1 != 0)
+            .fold(0, |u, c| u | 1 << Self::packed_column(c).0);
+        SigElement {
+            comp: 5,
+            interp: 1,
+            cols: self.host_cols(),
+            usage,
+            half: false,
+            packed: false,
+            ..self.clone()
+        }
+    }
+
     fn system_value(&self) -> u32 {
         match self.kind {
             1 => 6,  // vertex id
@@ -152,7 +195,9 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
 /// they differ (an input read per vertex is constant, while the title's
 /// unread row-mate stays linear). A float takes any mode, an integer only
 /// constant; rows with two modes among used elements stay as they are.
-pub(crate) fn settle_row_modes(elements: &mut [SigElement]) {
+/// Whether it changed any.
+pub(crate) fn settle_row_modes(elements: &mut [SigElement]) -> bool {
+    let mut changed = false;
     for i in 0..elements.len() {
         let (row, mode) = (elements[i].row, elements[i].interp);
         if row.is_none() || elements[i].usage == 0 || mode == 0 {
@@ -167,9 +212,11 @@ pub(crate) fn settle_row_modes(elements: &mut [SigElement]) {
                 && (mode == 1 || e.comp == 9)
             {
                 e.interp = mode;
+                changed = true;
             }
         }
     }
+    changed
 }
 
 /// The most a mesh shader's outputs may take, in bytes (D3D12).
@@ -178,13 +225,15 @@ pub(crate) const MESH_OUTPUT_LIMIT: u64 = 32 * 1024;
 /// A mesh shader's output size as the DXIL validator measures it against
 /// [`MESH_OUTPUT_LIMIT`]: 4 bytes per component of every vertex element
 /// and primitive element, times the maxima rounded up to multiples of 32.
+/// A 16-bit value costs the same 4 bytes (#283): only packing two per
+/// column ([`SigElement::packed`]) halves what they take.
 pub(crate) fn mesh_output_bytes(
     vertex: &[SigElement],
     primitive: &[SigElement],
     max_vertices: u32,
     max_primitives: u32,
 ) -> u64 {
-    let scalars = |els: &[SigElement]| els.iter().map(|e| u64::from(e.cols)).sum::<u64>();
+    let scalars = |els: &[SigElement]| els.iter().map(|e| u64::from(e.host_cols())).sum::<u64>();
     let align = |n: u32| u64::from(n).next_multiple_of(32);
     4 * (scalars(vertex) * align(max_vertices) + scalars(primitive) * align(max_primitives))
 }
@@ -292,15 +341,12 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
     let mut indices: Vec<u32> = Vec::new();
     let mut elements = Vec::new();
     for e in p.inputs.iter().chain(p.outputs).chain(p.prims) {
-        let name = if e.kind == 0 {
-            let needle: Vec<u8> = e.name.bytes().chain([0]).collect();
-            match find(&strings, &needle) {
-                Some(at) => at,
-                None => {
-                    strings.extend(&needle);
-                    strings.len() - needle.len()
-                }
-            }
+        // As the PSV writer does: each arbitrary semantic name, repeats
+        // included; system values and empty names at offset 0.
+        let name = if e.kind == 0 && !e.name.is_empty() {
+            let at = strings.len();
+            strings.extend(e.name.bytes().chain([0]));
+            at
         } else {
             0
         };
@@ -357,10 +403,6 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
         }
     }
     out
-}
-
-fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    hay.windows(needle.len()).position(|w| w == needle)
 }
 
 /// The container: parts in order, hashed.
@@ -469,6 +511,7 @@ mod tests {
             cols,
             usage: 0,
             half: false,
+            packed: false,
         }
     }
 
@@ -546,6 +589,7 @@ mod tests {
             cols: 1,
             usage: 1,
             half: false,
+            packed: false,
         };
         let elements = [
             element("LATER", 1, 0),
@@ -602,6 +646,7 @@ mod tests {
             cols: 4,
             usage: 0b0011,
             half: false,
+            packed: false,
         };
         // Declared first in HLSL (`TEXCOORD0`, 1 float packed at `.w`), before
         // `TEXCOORD1` (3 floats packed at `.xyz`) in the same register row.
@@ -616,6 +661,7 @@ mod tests {
             cols: 1,
             usage: 0b0001,
             half: false,
+            packed: false,
         };
         let tc1 = SigElement {
             name: "TEXCOORD".into(),
@@ -628,6 +674,7 @@ mod tests {
             cols: 3,
             usage: 0b0111,
             half: false,
+            packed: false,
         };
         let unallocated = SigElement {
             name: "sv_sampleindex".into(),
@@ -640,6 +687,7 @@ mod tests {
             cols: 1,
             usage: 0b0001,
             half: false,
+            packed: false,
         };
         let bytes = signature(&[pos, tc0, tc1, unallocated], true);
         let parsed = crate::emit::signature(&bytes).unwrap();
@@ -653,5 +701,24 @@ mod tests {
         assert_eq!((parsed[3].row, parsed[3].col, parsed[3].cols), (None, 0, 1));
         assert_eq!(bytes[8 + 32 * 3 + 24], 0b0001);
         assert_eq!(bytes[8 + 32 * 3 + 25], 0b0001);
+    }
+
+    #[test]
+    fn psv_repeats_arbitrary_semantic_names() {
+        let bytes = psv(&Psv {
+            stage: 1,
+            flag: false,
+            inputs: &[],
+            outputs: &[element("TEXCOORD", 0, 0, 0, 4), element("TEXCOORD", 1, 1, 0, 4)],
+            prims: &[],
+            mesh: None,
+            bindings: &[],
+            threads: [0; 3],
+            wave_size: None,
+            geometry: None,
+        });
+        let strings = b"\0TEXCOORD\0TEXCOORD\0\0";
+        assert_eq!(bytes[56..60], (strings.len() as u32).to_le_bytes());
+        assert_eq!(&bytes[60..60 + strings.len()], strings);
     }
 }

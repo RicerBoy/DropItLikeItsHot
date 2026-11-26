@@ -32,7 +32,7 @@ use super::host::{GraphicsState, HostPipeline};
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
-    shaders: Vec<Arc<Shader>>,
+    pub(crate) shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Arc<GraphicsState>>,
     queue_state: AtomicU8,
     made: OnceLock<Option<HostPipeline>>,
@@ -40,6 +40,79 @@ pub(crate) struct Pending {
     /// whether a draw or dispatch has requested it yet.
     pub(super) key: String,
     used: AtomicBool,
+    /// Why it is not made, if it is not ([`left_out`]).
+    left_out: Option<&'static str>,
+    /// When a worker began it ([`slow`]).
+    begun: OnceLock<Instant>,
+}
+
+/// Why a pipeline with these shaders is not made, if it is not.
+fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+    if without_structures(shaders) {
+        Some("shades ray-tracing hits, left out")
+    } else if too_dear(shaders) {
+        Some("too dear to compile, left out")
+    } else {
+        None
+    }
+}
+
+/// Whether some compute shader of `shaders` holds `name`.
+fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
+    shaders
+        .iter()
+        .any(|s| s.stage == "compute" && s.container_contains(name))
+}
+
+/// Whether a shader is left out for what it costs the host's driver:
+/// `CS_ScreenProbes_ActivateRays` of the title
+/// (39f0e9aeb156a61c, 66,501 instructions, 9,948 branches). As translated
+/// before the clean-up passes (`emit::shader_opt`), AMD's took a core and
+/// 0.8 GB more every 10 s for it and did not finish (RX 7800 XT: 47 GB after
+/// 8 minutes); cleaned up, it takes 85 s and 1.3 GB, once.
+///
+/// Left out by default: on an RTX 5080 with ray tracing off it cost ~20 ms
+/// a frame on the card (bench, warmup 150: 250.9 ms with it, 231.4 without;
+/// 164.7 / 142.2 ms on the GPU) and the prison window looked the same.
+/// `VICTORY_ACTIVATE_RAYS=1` makes it.
+fn too_dear(shaders: &[Arc<Shader>]) -> bool {
+    static OUT: OnceLock<bool> = OnceLock::new();
+    let out = *OUT
+        .get_or_init(|| activate_rays_out(std::env::var_os("VICTORY_ACTIVATE_RAYS").as_deref()));
+    out && named(shaders, b"CS_ScreenProbes_ActivateRays")
+}
+
+/// Whether `VICTORY_ACTIVATE_RAYS` (its value, if set) leaves the program
+/// out: unless it is `1`.
+fn activate_rays_out(var: Option<&std::ffi::OsStr>) -> bool {
+    var.is_none_or(|v| v != "1")
+}
+
+#[cfg(test)]
+mod activate_rays_tests {
+    use super::activate_rays_out;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn left_out_unless_one() {
+        assert!(activate_rays_out(None));
+        assert!(activate_rays_out(Some(OsStr::new("0"))));
+        assert!(activate_rays_out(Some(OsStr::new(""))));
+        assert!(!activate_rays_out(Some(OsStr::new("1"))));
+    }
+}
+
+/// Whether a shader only shades what the console's ray-tracing structures
+/// were hit by: about 1,000 compute programs of the title, all bound
+/// at the world's first frame, each 5 to 9 s of AMD's compiler. They stood in
+/// the queue before the passes that make the picture, and with the structure
+/// builder off there is no hit to shade.
+/// `VICTORY_RT_RESOLVE=1` makes them, as does the builder being on.
+fn without_structures(shaders: &[Arc<Shader>]) -> bool {
+    static MADE: OnceLock<bool> = OnceLock::new();
+    let on = |name| std::env::var_os(name).is_some_and(|v| v == "1");
+    let made = *MADE.get_or_init(|| on("VICTORY_RT_RESOLVE") || on("VICTORY_BVH_BUILDER"));
+    !made && named(shaders, b"CS_RaytracingResolve")
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -49,6 +122,11 @@ unsafe impl Send for Pending {}
 unsafe impl Sync for Pending {}
 
 impl Pending {
+    /// Whether it is a compute pipeline.
+    fn computes(&self) -> bool {
+        matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
+    }
+
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
         let (graphics, desc) = match graphics {
             Some(g) => {
@@ -58,9 +136,12 @@ impl Pending {
             None => (None, String::new()),
         };
         let key = key_with_desc(&shaders, &desc);
+        let left_out = left_out(&shaders);
         Pending {
             shaders,
             graphics,
+            left_out,
+            begun: OnceLock::new(),
             queue_state: AtomicU8::new(NOT_QUEUED),
             made: OnceLock::new(),
             key,
@@ -68,12 +149,8 @@ impl Pending {
         }
     }
 
-    /// Whether it is a compute pipeline.
-    fn computes(&self) -> bool {
-        matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
-    }
-
     fn make(&self) {
+        let _ = self.begun.set(Instant::now());
         self.made
             .get_or_init(|| HostPipeline::new(&self.shaders, self.graphics.as_deref()));
         let (lock, done) = &DONE;
@@ -103,7 +180,10 @@ fn key_with_desc(shaders: &[Arc<Shader>], graphics_desc: &str) -> String {
 pub(crate) fn missing(p: &Pending) -> Option<String> {
     match p.made.get() {
         Some(Some(_)) => None,
-        None => Some("being made".into()),
+        None => Some(p.left_out.map_or_else(
+            || format!("being made {:?}", p.shaders),
+            str::to_owned,
+        )),
         Some(None) => {
             let failed: Vec<String> = p
                 .shaders
@@ -141,6 +221,39 @@ fn wait_budget() -> Duration {
     })
 }
 
+/// Whether the host's driver has been at `p` for longer than most take
+/// (one of the title's takes 85 s): no frame waits for it.
+fn slow(p: &Pending) -> bool {
+    // A pass a title runs once (it unpacks a model, say) is lost if its
+    // pipeline is not there; a draw comes again in the next frame.
+    let most = if p.computes() { 10 } else { 3 };
+    p.begun.get().is_some_and(|at| at.elapsed() > Duration::from_secs(most))
+}
+
+/// What a frame may wait while a world loads: pipelines are asked for by
+/// the hundred then, and a pass the title runs once is lost if its
+/// pipeline is not there. All such waits of a run together are bounded;
+/// the title's GPU watchdog bounds one frame's (30 s).
+const LOADING_FRAME: Duration = Duration::from_secs(4);
+/// The same for compute pipelines, waited for apart: the passes that unpack
+/// a world's models are dispatched once, and in a run whose pipelines were
+/// all still to be loaded 130 of them were dropped, and with them walls,
+/// floor, ceiling and faces (they never came back).
+const LOADING_FRAME_COMPUTE: Duration = Duration::from_secs(12);
+
+/// `VICTORY_PIPELINE_GATE_S`: the bound on all of them (0: none of them).
+fn loading_left(spent: Duration) -> Duration {
+    static TOTAL: OnceLock<Duration> = OnceLock::new();
+    let total = *TOTAL.get_or_init(|| {
+        let seconds = std::env::var("VICTORY_PIPELINE_GATE_S")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(120);
+        Duration::from_secs(seconds)
+    });
+    total.saturating_sub(spent)
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's own frame budget, on its thread alone.
@@ -170,7 +283,6 @@ const TITLE_WATCHDOG: Duration = Duration::from_secs(30);
 
 // Both kinds' windows, one after the other, stay under the watchdog.
 const _: () = assert!(2 * WINDOW_WAIT_MS < TITLE_WATCHDOG.as_millis() as u64);
-
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
@@ -182,6 +294,9 @@ pub(crate) fn waiting() -> u64 {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if p.left_out.is_some() {
+        return None;
+    }
     // A still-pending pipeline was requested by the title too. Prewarm it
     // on the next launch, even if this run never got to use it.
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
@@ -197,6 +312,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
 /// that is making it); whether it has a host pipeline.
 pub(crate) fn now(p: &Arc<Pending>) -> bool {
+    if p.left_out.is_some() {
+        return false;
+    }
     p.make();
     p.made.get().is_some_and(|made| made.is_some())
 }
@@ -204,10 +322,10 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it).
 pub(crate) fn early(p: &Arc<Pending>) {
-    // A pipeline `VICTORY_SKIP_PIPELINES` names is not started early
-    // either: the early list keeps what an earlier run drew with, skipped
-    // or not, and the host compile the skip avoids would run here.
-    if super::skipped_shader(&p.shaders).is_some() {
+    // A pipeline `VICTORY_SKIP_PIPELINES` names (or marked `left_out`) is not
+    // started early either: the early list keeps what an earlier run drew with,
+    // skipped or not, and the host compile the skip avoids would run here.
+    if p.left_out.is_some() || super::skipped_shader(&p.shaders).is_some() {
         return;
     }
     if !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
@@ -327,15 +445,21 @@ impl FrameWait {
 
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
-    let budget = wait_budget();
-    if budget.is_zero() {
+    let base_budget = wait_budget();
+    if base_budget.is_zero() || slow(p) {
         return;
     }
+    // What was waited past the budget since the start, in milliseconds; the
+    // second of each is the compute pipelines'.
+    static LOADINGS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let compute = p.computes();
+    let past_total = &LOADINGS[usize::from(compute)];
+    let loading = loading_left(Duration::from_millis(past_total.load(Ordering::Relaxed)));
+    let budget = base_budget.max((if compute { LOADING_FRAME_COMPUTE } else { LOADING_FRAME }).min(loading));
     // The frame the budget belongs to, and what was waited of it (or is
-    // taken by a thread waiting now); with the window on, one for each kind
-    // (others, compute).
+    // taken by a thread waiting now); one for each kind (others, compute).
     static FRAMES: [Mutex<FrameWait>; 2] = [const { Mutex::new(FrameWait::new()) }; 2];
-    let frame_wait = &FRAMES[usize::from(window() && p.computes())];
+    let frame_wait = &FRAMES[usize::from(compute)];
     let sharing = shared_budget();
     let started = Instant::now();
     let left = frame_wait.lock().unwrap_or_else(|e| e.into_inner()).begin(sharing, frame, budget, started);
@@ -344,15 +468,19 @@ fn wait(p: &Pending, frame: u64) {
     }
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
+    while p.made.get().is_none() && !slow(p) {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
         }
+        // Woken now and then to see whether it has become a slow one.
+        let rest = rest.min(Duration::from_millis(250));
         held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
     }
     drop(held);
     let waited = started.elapsed().min(left);
+    let past = waited.saturating_sub(base_budget);
+    past_total.fetch_add(past.as_millis() as u64, Ordering::Relaxed);
     frame_wait.lock().unwrap_or_else(|e| e.into_inner()).end(sharing, frame, left, waited, Instant::now());
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(

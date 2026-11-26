@@ -22,6 +22,8 @@ pub mod console;
 mod copystat;
 pub mod descriptor;
 pub mod device;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub mod diagstream;
 #[cfg(windows)]
 mod draw;
 #[cfg(windows)]
@@ -29,6 +31,10 @@ mod dxc;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod heap_pass;
+#[cfg(windows)]
+mod heap_marks;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
@@ -48,6 +54,10 @@ pub mod resource;
 pub mod root;
 #[cfg(windows)]
 pub mod rt;
+#[cfg(windows)]
+mod census;
+#[cfg(windows)]
+mod wccheck;
 #[cfg(windows)]
 mod sampler;
 #[cfg(windows)]
@@ -81,6 +91,8 @@ pub fn gpu_info() -> Option<GpuInfo> {
 
 #[cfg(windows)]
 pub use host::on_failure;
+#[cfg(windows)]
+pub use census::title_memory_reserved;
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view};
 #[cfg(windows)]

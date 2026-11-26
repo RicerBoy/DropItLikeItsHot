@@ -1,21 +1,30 @@
-> **DropItLikeItsHot** is based on [victory-fork](https://github.com/fxceless/victory-fork) (formerly
-> victory-gta6) by fxceless, itself a fork of [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and
-> contributors, licensed GPL-3.0-or-later (see `LICENSE`); their full history is kept below. It also merges
-> MyVictory-Fork (MaDeInCCCP2), asdaasdsaddf/VIctory `test/fx-prs` and FulGerNet/macca-cl (see the merge
-> commits). This repository's earlier line, based on [XCL](https://github.com/ivall/xcl) (GPL-2.0-only), is
-> kept unchanged on the `xcl` branch and is not mixed into this one. No game files are included.
+# DILIH — DropItLikeItsHot
 
-# VIctory fork (work in progress)
+**DILIH** runs the Xbox Series build of a console title natively on Windows, from
+files you supply yourself. It started as a fork of VIctory and is now its own
+project. Its main work in progress is a split-memory mode that treats the
+console's single shared memory as two (system RAM and the graphics card's VRAM),
+so data moves only when the other side actually needs it; alongside it, our own
+speed and graphics work.
 
-A work-in-progress fork of [VIctory](https://github.com/Marvisak/VIctory), a
-compatibility layer that runs an Xbox Series title natively on Windows from
-files the user supplies. This fork follows upstream
-`main` and adds fixes aimed at one goal: getting the game's world to render
-correctly and playably on one particular PC.
+- The executable is **`dilih.exe`** (`cargo build --release -p victory`).
+- Switches can be set as **`DILIH_*`**: `DILIH_X=1` sets `VICTORY_X=1` (and wins
+  over it). The code and its documentation keep upstream's `VICTORY_*` names and
+  the `victory-*` crates, so ports from upstream VIctory and its forks merge cleanly.
+- Saves, the shader cache and the pipeline library live in `%LOCALAPPDATA%\dilih`
+  (an existing `%LOCALAPPDATA%ictory` is moved there on the first start).
 
 **This repository contains no game files, code or assets.** You need your own
-copy of the game. It is not affiliated with or endorsed by the game's
-developer or publisher.
+copy of the game. Not affiliated with or endorsed by the game's developer or
+publisher.
+
+> **Based on** [victory-fork](https://github.com/fxceless/victory-fork) (formerly
+> victory-gta6) by fxceless, itself a fork of [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and
+> contributors, licensed GPL-3.0-or-later (see `LICENSE`); their full history is kept below. It also merges
+> MyVictory-Fork (MaDeInCCCP2), asdaasdsaddf/VIctory `test/fx-prs`, FulGerNet/macca-cl, Trexies/victory-fork
+> VIwork, ZSlayerHQ/victory-world-runtime, WillyboPeep/victory-all-forks and others (see the merge commits).
+> This repository's earlier line, based on [XCL](https://github.com/ivall/xcl) (GPL-2.0-only), is kept
+> unchanged on the `xcl` branch and is not mixed into this one.
 
 ## Credits
 
@@ -27,9 +36,9 @@ developer or publisher.
 - **[XCL](https://github.com/ivall/xcl)** by ivall and its contributors
   (GPL-2.0-only) was used as a reference for how the same title behaves under
   another layer. Fixes inspired by it were written anew in VIctory's code.
-- This fork's changes were developed with [Claude Code](https://claude.com/claude-code).
+- DILIH's changes were developed with [Claude Code](https://claude.com/claude-code).
 
-## Status of this fork (2026-11-25)
+## Status (2026-11-25)
 
 **Not playable yet: 2.5 to 5 frames per second, and shadowed areas are lit only by a flat stand-in.**
 Tested on one machine: Windows 11, Intel i7-14700KF, NVIDIA RTX 4070 12 GB,
@@ -42,7 +51,7 @@ Tested on one machine: Windows 11, Intel i7-14700KF, NVIDIA RTX 4070 12 GB,
 | Saves | the game autosaves a checkpoint and loads it again |
 | First gameplay scene (the prologue) | renders: characters, textures, sky, sunlit exterior; HUD, pause menu and pad input work; walking, the camera, the objective hints and the hold-LT interaction menu work; TALK with a cellmate (dialogue choices) and the next objective, following the guard out of the dormitory into the corridor, the hall and the gate to the yard, work; hair and faces mostly without the 8x8 blocks (some stepped dark edges remain around heads against bright windows) (RTX 5080, 2026-11-24) |
 | Light in shadow | stand-in: the game's ray-traced bounce light and ray-traced lamp and sun shadows do not run yet; a flat ambient floor and lit shadow masks stand in for them (on by default, `VICTORY_AMBIENT_STUB=0` / `VICTORY_SHADOWMASK_STUB=0` turn them off, #30), so interiors are readable but flat |
-| Frame rate in the world | 2-4 fps: 420-450 ms per frame without the relay (`VICTORY_RELAY=0`), 240-350 ms with it (the default now) or with `VICTORY_LATE_WAIT=3 VICTORY_WIDE_BACK=1 VICTORY_CARD_BUFFERS_MIN_MB=1 VICTORY_CARD_BUFFERS_MB=1024`; it started at 3-6 seconds per frame. RTX 5080, 2026-11-24: 226-290 ms by default once the shader cache is warm (the first run of a build that changes shaders waits about 7 minutes on some 2,100 pipeline builds); since texture staging buffers are only marked in flight when uploaded (a1f70e3): 208-262 ms in the prison (median 221; settles 13.8 -> 5.2 per frame), about 4-5 fps. With the VIwork port (#32), 2026-11-25: 224-226 ms median on the cutscene bench (204-213 before it); most of the difference is the scene it now draws, the cell walls and the window mesh: about 21 ms more on the card, 13 ms more preparing and 41 MB more copies a frame. The view guard is the part that draws them; `VICTORY_VIEW_GUARD=0` runs at 189 ms without them |
+| Frame rate in the world | 2-4 fps: 420-450 ms per frame without the relay (`VICTORY_RELAY=0`), 240-350 ms with it (the default now) or with `VICTORY_LATE_WAIT=3 VICTORY_WIDE_BACK=1 VICTORY_CARD_BUFFERS_MIN_MB=1 VICTORY_CARD_BUFFERS_MB=1024`; it started at 3-6 seconds per frame. RTX 5080, 2026-11-24: 226-290 ms by default once the shader cache is warm (the first run of a build that changes shaders waits about 7 minutes on some 2,100 pipeline builds); since texture staging buffers are only marked in flight when uploaded (a1f70e3): 208-262 ms in the prison (median 221; settles 13.8 -> 5.2 per frame), about 4-5 fps. With the VIwork port (#32), 2026-11-25: 224-226 ms median on the cutscene bench (204-213 before it); most of the difference is the scene it now draws, the cell walls and the window mesh: about 21 ms more on the card, 13 ms more preparing and 41 MB more copies a frame. The view guard is the part that draws them; `VICTORY_VIEW_GUARD=0` runs at 189 ms without them. Split memory stage 1 on by default (#48), 2026-11-25: 193 ms median (212-215 with `VICTORY_SPLIT_MEM_WC=0`): shader writes to write-combining title memory stay on the card, so copy-back falls from about 36 to 12 ms and copies from 165 to 82 MB a frame |
 | Stability | no driver hang or device loss in normal runs (a hang introduced by the wave64 update was found and fixed: its barrier form for 64-lane programs is now off unless `VICTORY_WAVE_WIDE=1`) |
 | Linux (Proton) | the workspace builds, tests and runs its file-side commands natively; the game via `proton/run.sh` is new and untested beyond smoke tests (docs/proton.md) |
 
