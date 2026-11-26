@@ -240,6 +240,9 @@ pub(crate) struct State {
     root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
+    /// Last bound compute user-data dwords (for `VICTORY_REPLAY_RECORD`, diagnostics only).
+    #[cfg(feature = "diagnostics")]
+    last_compute_user_data: Vec<u32>,
 }
 
 impl Drop for State {
@@ -1144,6 +1147,15 @@ impl State {
                     } else {
                         l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
                     }
+                }
+                #[cfg(feature = "diagnostics")]
+                if compute && crate::replay::recording_active() {
+                    self.last_compute_user_data = values;
+                }
+            } else {
+                #[cfg(feature = "diagnostics")]
+                if compute && crate::replay::recording_active() {
+                    self.last_compute_user_data.clear();
                 }
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
@@ -2430,6 +2442,12 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
+        #[cfg(feature = "diagnostics")]
+        let pending_replay = if x <= crate::indirect::PART && crate::replay::recording_active() {
+            crate::replay::before_dispatch(self, list, p, [x, y, z])
+        } else {
+            None
+        };
         match group_base(p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -2449,8 +2467,46 @@ impl State {
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
         #[cfg(feature = "diagnostics")]
+        if let Some(pending) = pending_replay {
+            crate::replay::after_dispatch(list, pending);
+        }
+        #[cfg(feature = "diagnostics")]
         crate::capture::dump_after(list, self.pipeline as This, &[]);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Replay recorder helper: bound compute root view title GPU address.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn compute_root_view(&self, slot: u8) -> Option<u64> {
+        match self.compute.get(usize::from(slot)) {
+            Some(&Root::View(addr)) if addr != 0 => Some(addr),
+            _ => None,
+        }
+    }
+
+    /// Replay recorder helper: resolves a compute descriptor-table entry to
+    /// `(title_descriptor_handle, is_sampler_heap)`.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn compute_table_handle(&self, slot: u8, table_offset_dwords: u32) -> Option<(u64, bool)> {
+        let Some(&Root::Table(table)) = self.compute.get(usize::from(slot)) else {
+            return None;
+        };
+        let handle = table.checked_add(u64::from(table_offset_dwords) * 4)?;
+        let heap = self.heap_of(handle)?;
+        heap.index(handle)?;
+        Some((handle, heap.samplers()))
+    }
+
+    /// Replay recorder helper: last compute root-constant user-data dwords.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn compute_user_data(&self) -> &[u32] {
+        &self.last_compute_user_data
+    }
+
+    /// Replay recorder helper: resolves a compute root constant dword.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn compute_constant(&self, slot: u8, dword: u32) -> u32 {
+        self.user_value(true, slot, RootType::Constants, dword)
     }
 
     /// What a draw or dispatch runs, for the device-removed report

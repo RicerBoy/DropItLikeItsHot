@@ -84,5 +84,8 @@ Thumbs.db
 /runtime/
 /logs/
 /backups/
+/replay-fixtures/
 *.log
+*.vreplay
+*.vreplay.tmp
 __pycache__/

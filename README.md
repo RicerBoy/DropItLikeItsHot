@@ -269,6 +269,8 @@ cargo build --profile diag -p victory --features diagnostics   # target\diag\vic
 | `VICTORY_SHADER_LOOP_LIMIT=<n>` | with diagnostics, override the default loop caps (128 pixel, 256 vertex/mesh/compute) with `n` iterations per lane; a lower cap can avoid GPU timeouts but also cuts off genuine long loops; own shader cache entries |
 | `VICTORY_AUDIO_CAPTURE=<file.wav>` | records what the title plays (our process only) |
 | `VICTORY_XMA_DUMP=<dir>` | saves the first 32 XMA voices' context and input |
+| `VICTORY_REPLAY_RECORD=<dir>` | (diagnostics) records complete compute shader dispatches (console container, root/table inputs, before/after UAV bytes) as compressed `.vreplay` fixtures (never commit); filter with `VICTORY_REPLAY_HASHES`, cap with `VICTORY_REPLAY_COUNT` (default 10), `VICTORY_REPLAY_MAX_MB` (default 16), `VICTORY_REPLAY_FRAME` (default 1) |
+| `VICTORY_REPLAY_DIR=<dir>` | re-translates and replays every `*.vreplay` fixture in `<dir>` inside `cargo test -p victory-gpu --lib replay_recorded_fixtures` (set `VICTORY_WARP=1` for WARP, `VICTORY_REPLAY_ULP=<n>` for float ULP tolerance) |
 
 Every build appends crashes and host GPU failures to `crashes.log` in the
 title's data folder.

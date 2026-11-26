@@ -245,6 +245,15 @@ impl Shader {
             .load()
             .is_some_and(|raw| raw.windows(needle.len()).any(|w| w == needle))
     }
+
+    /// Returns the uncompressed console shader container bytes if not evicted.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    pub(crate) fn container_bytes(&self) -> Option<Vec<u8>> {
+        self.container
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .load()
+    }
 }
 
 #[cfg(windows)]
@@ -325,11 +334,16 @@ impl Shader {
                     KEPT[3].fetch_add(dxil_len as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 // Once the translation (or refusal) is settled, the console container
-                // is never read again unless `VICTORY_SHADER_SAVE` is in use or a
+                // is never read again unless `VICTORY_SHADER_SAVE` is in use, replay
+                // recording needs compute containers (`VICTORY_REPLAY_RECORD`), or a
                 // >32 KiB mesh/pixel pair later needs `linked_dxil` (#283).
+                #[cfg(feature = "diagnostics")]
+                let keep_for_replay = self.stage == "compute" && crate::replay::recording_active();
+                #[cfg(not(feature = "diagnostics"))]
+                let keep_for_replay = false;
                 let keep_for_link = self.stage == "pixel"
                     || (self.stage == "mesh" && self.mesh_link().is_some());
-                if save_dir.is_none() && !keep_for_link {
+                if save_dir.is_none() && !keep_for_link && !keep_for_replay {
                     let freed = self.container.lock().unwrap_or_else(|e| e.into_inner()).evict();
                     if freed > 0 {
                         KEPT[1].fetch_sub(freed as u64, std::sync::atomic::Ordering::Relaxed);
