@@ -1227,6 +1227,31 @@ impl State {
                         }
                         continue;
                     }
+                    if srv
+                        && (slot == victory_shader::emit::SLOT_SCENE
+                            || slot == victory_shader::emit::SLOT_SCENE_NODES)
+                    {
+                        // Ours: the host's ray-tracing scene (RT-HW-2).
+                        let Some(scene) = crate::rt::scene() else {
+                            once!("a trace program on the RT cores without a host scene is dropped");
+                            return false;
+                        };
+                        let gpu = if slot == victory_shader::emit::SLOT_SCENE {
+                            scene.tlas
+                        } else {
+                            scene.nodes
+                        };
+                        // SAFETY: an open list; the scene lives as long as
+                        // the process.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootShaderResourceView(param, gpu);
+                            } else {
+                                l.SetGraphicsRootShaderResourceView(param, gpu);
+                            }
+                        }
+                        continue;
+                    }
                     if srv && slot == victory_shader::emit::SLOT_STRIDES {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
@@ -2470,10 +2495,32 @@ impl State {
         });
     }
 
+    /// The compute root arguments, for `rt::capture` (a builder dispatch).
+    fn capture_args(&self) -> Vec<(usize, crate::rt::capture::Arg)> {
+        use crate::rt::capture::Arg;
+        let arg = |r: &Root| match r {
+            Root::None => None,
+            Root::Table(a) => Some(Arg::Table(*a)),
+            Root::Constants(v) => Some(Arg::Constants(v.clone())),
+            Root::View(a) => Some(Arg::View(*a)),
+        };
+        self.compute
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, r)| Some((slot, arg(r)?)))
+            .collect()
+    }
+
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
         // It may write the arguments a window holds clamped.
         self.window = None;
+        // The structure builder's inputs, for host structures (#29,
+        // RT-HW-1), whether its stages run or not.
+        if crate::rt::requested() && crate::pipeline::is_builder(self.pipeline as This) {
+            let ran = !crate::pipeline::is_skipped(self.pipeline as This) && crate::pipeline::builder_runs();
+            crate::rt::capture::builder_dispatch(self.pipeline as This, [x, y, z], self.capture_args(), ran);
+        }
         #[cfg(windows)]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -3439,6 +3486,13 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        // A builder dispatch from records (#29, RT-HW-1; see `dispatch`).
+        if crate::rt::requested() && crate::pipeline::is_builder(self.pipeline as This) {
+            let ran = !crate::pipeline::is_skipped(self.pipeline as This) && crate::pipeline::builder_runs();
+            let mut args = self.capture_args();
+            args.push((usize::MAX, crate::rt::capture::Arg::Indirect { kind, stride, max, arguments, count }));
+            crate::rt::capture::builder_dispatch(self.pipeline as This, [0; 3], args, ran);
+        }
         let ran = self.run_indirect(list, (kind, stride, max), arguments, count);
         // A listed frame: what the records of one that did not run asked
         // for (a dropped execution of many meshes is a whole class of

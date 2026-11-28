@@ -19,6 +19,9 @@
 //! builds ([`build_bottom`], [`build_top`]) recorded on a caller's list.
 //! Compaction and updates are not done (structures are built for fast
 //! trace, at their prebuild maximum size).
+//!
+//! [`capture`] (RT-HW-1): the structure builder's dispatches recorded, and
+//! host structures built from the title's structures in its memory.
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -371,6 +374,105 @@ pub fn build_top(
         },
     };
     build(device, list, &inputs, Some(upload))
+}
+
+pub(crate) mod capture;
+pub(crate) mod decode;
+/// What the translated trace programs search (RT-HW-2): the TLAS bound
+/// at `victory_shader::emit::SLOT_SCENE` and its node table at
+/// `SLOT_SCENE_NODES` (entry instance id + primitive index, 8 bytes, dword
+/// 0 the console node pointer of that triangle), GPU addresses.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Scene {
+    pub tlas: u64,
+    pub nodes: u64,
+}
+
+/// The scene built from the title's structures (RT-HW-3,
+/// [`capture::frame_end`]); `None` until one is.
+static LIVE: std::sync::Mutex<Option<Scene>> = std::sync::Mutex::new(None);
+
+/// The capture puts in the scene the walks search from now on (`None`:
+/// the empty one). What the one before named is kept by the caller for a
+/// few presents: lists recorded with it may not have been sent yet.
+pub(crate) fn set_scene(scene: Option<Scene>) {
+    *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = scene;
+}
+
+/// The scene the trace programs on the RT cores search: the one built
+/// from the title's structures ([`set_scene`]), else an empty one made
+/// once (every ray misses, as with ray tracing off; the node table is one
+/// zero entry). `None` if neither could be made (logged once); a trace
+/// program that needs it is then not run.
+pub(crate) fn scene() -> Option<Scene> {
+    if let Some(scene) = *LIVE.lock().unwrap_or_else(|e| e.into_inner()) {
+        return Some(scene);
+    }
+    static EMPTY: std::sync::OnceLock<Option<Scene>> = std::sync::OnceLock::new();
+    *EMPTY.get_or_init(|| {
+        let host = crate::host::host()?;
+        match empty_scene(&host.device) {
+            Ok(scene) => {
+                tracing::info!(
+                    tlas = format_args!("{:#x}", scene.tlas),
+                    "ray tracing on the RT cores: empty host scene until one is built from the title's structures (RT-HW-3); every ray misses"
+                );
+                Some(scene)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "no host ray-tracing scene: trace programs on the RT cores are not run");
+                None
+            }
+        }
+    })
+}
+
+/// An empty TLAS and a node table of one zero entry, built on a queue of
+/// their own and waited for. They live as long as the process.
+fn empty_scene(device: &ID3D12Device) -> windows::core::Result<Scene> {
+    use windows::core::Interface;
+    let device5: ID3D12Device5 = device.cast()?;
+    // SAFETY: plain D3D12 calls on live objects; the list is waited for
+    // before its buffers are let go of.
+    unsafe {
+        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        })?;
+        let allocator: ID3D12CommandAllocator =
+            device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+        let list: ID3D12GraphicsCommandList4 =
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+        let mut top = build_top(&device5, &list, &[])?;
+        list.Close()?;
+        queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        queue.Signal(&fence, 1)?;
+        while fence.GetCompletedValue() < 1 {
+            device.GetDeviceRemovedReason()?;
+            std::thread::yield_now();
+        }
+        top.release_build_buffers();
+        let nodes = buffer(
+            &device5,
+            256,
+            D3D12_HEAP_TYPE_UPLOAD,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        )?;
+        let mut at = std::ptr::null_mut();
+        nodes.Map(0, None, Some(&mut at))?;
+        std::ptr::write_bytes(at.cast::<u8>(), 0, 256);
+        nodes.Unmap(0, None);
+        let scene = Scene {
+            tlas: top.address(),
+            nodes: nodes.GetGPUVirtualAddress(),
+        };
+        // For the life of the process.
+        std::mem::forget(top);
+        std::mem::forget(nodes);
+        Ok(scene)
+    }
 }
 
 #[cfg(test)]

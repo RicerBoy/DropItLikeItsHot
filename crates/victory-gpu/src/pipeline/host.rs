@@ -509,8 +509,8 @@ impl HostPipeline {
                     }
                     // Ours, not the title's, stay root descriptors: the
                     // table of strides, the directory of title memory by
-                    // address and its fault notes, the marks of heap slots
-                    // stored through.
+                    // address and its fault notes, the ray-tracing scene
+                    // and its node table, the marks of heap slots stored through.
                     let ours = if uav {
                         slot == victory_shader::emit::SLOT_FAULTS
                             || slot == victory_shader::emit::SLOT_HEAP_MARKS
@@ -521,6 +521,8 @@ impl HostPipeline {
                             || slot == victory_shader::emit::SLOT_VIEWS
                             || slot == victory_shader::emit::SLOT_WORDS
                             || slot == victory_shader::emit::SLOT_MEMORY
+                            || slot == victory_shader::emit::SLOT_SCENE
+                            || slot == victory_shader::emit::SLOT_SCENE_NODES
                     };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
                         // A one-view table: the view's size bounds the

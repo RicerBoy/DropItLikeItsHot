@@ -116,6 +116,9 @@ mod waterfall_tests;
 mod wave64_tests;
 mod wave;
 pub mod words;
+pub mod walk;
+#[cfg(all(test, windows))]
+mod walk_tests;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
@@ -130,14 +133,15 @@ pub fn translation_limits() -> [u32; 2] {
     [lower::host_max_wave(), shader::view_heap_limit()]
 }
 pub use per_program::{deep_skips_allowed, for_program, wave64_retried};
+pub use lower::intersect::{WalkNote, ray_queries, set_ray_queries, take_walk_notes};
 pub use rayquery::{State as RayQueryState, VectorState as RayQueryVector, committed, nearest_hit, nearest_hit_cs, ray_flags};
 pub use rect::rect_list_gs;
 pub use shader::{
     DIRTY_BITS_AT, DIRTY_DROP, DIRTY_DWORDS, DIRTY_GROUP_PAGES, DIRTY_NONE, DIRTY_PAGE_SHIFT, DIRTY_PAGES,
     DIRTY_SUMMARY_AT, SLOT_DIRTY,
     HEAP_MARKS_DWORDS, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_ADDRESSES, SLOT_FAULTS,
-    SLOT_HEAP_MARKS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_STRIDES_DWORDS, SLOT_VIEWS,
-    SLOT_VIEWS_COUNT, SLOT_WORDS, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_VIEW_ADDRESS,
+    SLOT_HEAP_MARKS, SLOT_MEMORY, SLOT_SCENE, SLOT_SCENE_NODES, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_STRIDES_DWORDS,
+    SLOT_VIEWS, SLOT_VIEWS_COUNT, SLOT_WORDS, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_VIEW_ADDRESS,
     USER_VIEW_BIAS,
     set_view_heap_limit, view_heap_limit,
     portable_heap,
@@ -645,6 +649,8 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 
 /// [`translate`] with `code` in place of the program's own when given.
 fn translate_code(container: &[u8], code: Option<Vec<u8>>) -> Result<HostShader, ShaderError> {
+    // (notes an earlier translation on this thread left behind)
+    let _ = take_walk_notes();
     let c = Container::parse(container)?;
     let mut native = main_program(&c)?;
     if let Some(code) = code {

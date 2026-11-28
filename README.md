@@ -148,6 +148,7 @@ the code reads it. Commonly used:
 | `DILIH_CAS=0.7` | Series S: sharpen the upscaled picture (FidelityFX CAS, 0 to 1, off by default; from scarlet-fps) |
 | `DILIH_CLAMP_AFTER_WRITER=1` | single indirect draws whose arguments shaders of their list wrote are sanitized in place by one pass, then drawn directly instead of clamped one by one (off by default; from Neptune_VI) |
 | `DILIH_AMBIENT_STUB=0`, `DILIH_SHADOWMASK_STUB=0` | turn the lighting stand-ins off |
+| `DILIH_RT_HW=1` | ray tracing on the RT cores (DXR inline ray queries against a host scene built from the title's structures; RT-HW-1..3, #29; off by default, not yet checked in the game; see [docs/rt-hardware-path.md](docs/rt-hardware-path.md)) |
 | `DILIH_ACTIVATE_RAYS=1` | run the screen-probe ray activation pass (off: costs ~20 ms with no visible change) |
 | `DILIH_LOG=<target>=debug,...` | more logging (a release build logs info and above) |
 | `DILIH_PRESS_FILE=<file>` | presses pad buttons appended to the file (automation) |
