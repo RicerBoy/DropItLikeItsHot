@@ -3550,6 +3550,14 @@ impl State {
             why("arguments outside title buffers");
             return false;
         };
+        // (Neptune) The records the sanitizer may rewrite (`VICTORY_CLAMP_AFTER_WRITER`).
+        let san_shape = crate::indirect::after_writer()
+            && matches!(kind, DRAW | INDEXED | MESH)
+            && max == 1
+            && count.is_none();
+        if san_shape {
+            crate::indirect::learn(arguments as usize, kind);
+        }
         let counter = match count {
             Some(at) => match crate::shadow::find_any(at, 4) {
                 Some(s) => Some((s, at)),
@@ -3586,7 +3594,46 @@ impl State {
         } else {
             None
         };
-        let (exec_buf, at) = if !clamped {
+        // (Neptune, port of Neptune_VI 09222fa7 + ce39c721) `VICTORY_CLAMP_AFTER_WRITER=1`:
+        // a single record that shaders of the list write runs directly once a pass of
+        // ours has made it safe in place (`crate::indirect::sanitized`); when none can,
+        // it is clamped as before.
+        let after_writer = if clamped && san_shape && parts.is_none() {
+            let written = list.with_san(|s| s.written(arguments as usize, len as usize));
+            let safe = written && {
+                args.refresh(list, arguments, len);
+                let (safe, ran) = crate::indirect::sanitized(list, &args, arguments, kind);
+                if ran {
+                    // The pass bound a compute pipeline and root signature of its own.
+                    self.host_pipeline = 0;
+                    self.host_roots[1] = 0;
+                }
+                safe
+            };
+            use std::sync::atomic::Ordering::Relaxed;
+            crate::indirect::SAN[if safe { 3 } else { 4 }].fetch_add(1, Relaxed);
+            if !written {
+                crate::indirect::WHY[1].fetch_add(1, Relaxed);
+            }
+            static SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if !safe && SHOWN.fetch_add(1, Relaxed) < 5 {
+                let ranges = list.with_san(|s| s.ranges());
+                tracing::info!(
+                    args = format_args!("{arguments:#x}"),
+                    kind,
+                    written,
+                    ranges = ?ranges.iter().map(|(a, b)| format!("{a:#x}-{b:#x}")).collect::<Vec<_>>(),
+                    "VICTORY_CLAMP_AFTER_WRITER: a reader fell back to the clamp"
+                );
+            }
+            safe
+        } else {
+            false
+        };
+        if after_writer {
+            self.window = None;
+        }
+        let (exec_buf, at) = if !clamped || after_writer {
             let count_off = counter.as_ref().map(|(s, at)| s.offset(*at));
             if crate::indirect::validate_layout((kind, stride, max), offset, count_off).is_none() {
                 why("direct indirect arguments not 4-byte aligned or invalid stride");
