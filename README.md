@@ -81,6 +81,7 @@ An expensive compute pass with no visible effect is left out.
 cargo xtask install-hooks           # asset-policy check on every commit (no game data in the repo)
 copy dilih.example.toml dilih.toml  # then set your paths (outside the repository)
 cargo build --release               # target\release\dilih.exe
+cargo build --profile fast          # target\fast\dilih.exe: fat LTO, slower to build, fastest to run
 cargo test --workspace              # needs no game data
 ```
 
@@ -143,6 +144,7 @@ the code reads it. Commonly used:
 | `DILIH_DIRTY_BITMAP=1` | split memory stage 2 (shaders mark the pages they write) |
 | `DILIH_DISPLAY_MODE=WxH` | the display size reported to the game (default 3840x2160) |
 | `DILIH_PIPELINE_WAIT_MS=24` | a shorter per-frame wait for pipelines still being built |
+| `DILIH_CAS=0.7` | Series S: sharpen the upscaled picture (FidelityFX CAS, 0 to 1, off by default; from scarlet-fps) |
 | `DILIH_AMBIENT_STUB=0`, `DILIH_SHADOWMASK_STUB=0` | turn the lighting stand-ins off |
 | `DILIH_ACTIVATE_RAYS=1` | run the screen-probe ray activation pass (off: costs ~20 ms with no visible change) |
 | `DILIH_LOG=<target>=debug,...` | more logging (a release build logs info and above) |
