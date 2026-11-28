@@ -69,7 +69,8 @@ An expensive compute pass with no visible effect is left out.
 
 ## Requirements
 
-- Windows 10/11 x64, a CPU with AVX2
+- Windows 10/11 x64, a CPU with AVX2 (on Windows 10, run `cargo xtask agility` once after building: it puts
+  Microsoft's newer D3D12 runtime beside `dilih.exe`, since the in-box one stops at shader model 6.5)
 - A Direct3D 12 graphics card with shader model 6.6 and mesh shaders (NVIDIA RTX 20 series or newer)
 - Rust (the version pinned in `rust-toolchain.toml`)
 - Plenty of free Windows commit: about 26 GB for the process during play. If `crashes.log` reports
@@ -145,6 +146,7 @@ the code reads it. Commonly used:
 | `DILIH_DISPLAY_MODE=WxH` | the display size reported to the game (default 3840x2160) |
 | `DILIH_PIPELINE_WAIT_MS=24` | a shorter per-frame wait for pipelines still being built |
 | `DILIH_CAS=0.7` | Series S: sharpen the upscaled picture (FidelityFX CAS, 0 to 1, off by default; from scarlet-fps) |
+| `DILIH_CLAMP_AFTER_WRITER=1` | single indirect draws whose arguments shaders of their list wrote are sanitized in place by one pass, then drawn directly instead of clamped one by one (off by default; from Neptune_VI) |
 | `DILIH_AMBIENT_STUB=0`, `DILIH_SHADOWMASK_STUB=0` | turn the lighting stand-ins off |
 | `DILIH_ACTIVATE_RAYS=1` | run the screen-probe ray activation pass (off: costs ~20 ms with no visible change) |
 | `DILIH_LOG=<target>=debug,...` | more logging (a release build logs info and above) |

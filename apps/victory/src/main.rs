@@ -3,6 +3,8 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+#[cfg(windows)]
+mod agility;
 mod census;
 mod doctor;
 mod inspect;
@@ -274,6 +276,17 @@ fn show_config() -> Result<()> {
     );
     println!("game_dir    : {}", status(&cfg.game_dir));
     println!("cache_dir   : {}", cfg.cache_dir.display());
+    #[cfg(windows)]
+    match agility::runtime_dir().map(|d| d.join("D3D12Core.dll")) {
+        Some(dll) if dll.exists() => println!(
+            "d3d12 sdk   : {} (version {})",
+            dll.display(),
+            agility::D3D12SDKVersion
+        ),
+        _ => println!(
+            "d3d12 sdk   : not beside the executable (needed on Windows 10: `cargo xtask agility`)"
+        ),
+    }
     println!("data_dir    : {}", cfg.data_dir.display());
     if let Some(v) = victory_core::platform::wine_version() {
         println!("host        : Wine {v} (see docs/proton.md)");
