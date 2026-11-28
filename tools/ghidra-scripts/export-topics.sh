@@ -13,7 +13,7 @@ if tasklist //FI "IMAGENAME eq java.exe" 2>/dev/null | grep -qi java.exe && [ -e
   echo "ghidra-proj still locked (analysis running?) - not starting"; exit 1
 fi
 # 4G while the game runs, else 12G
-if tasklist | grep -qi victory.exe; then export GHIDRA_HEADLESS_MAXMEM=4G; else export GHIDRA_HEADLESS_MAXMEM=12G; fi
+if tasklist | grep -qiE "dilih.exe|victory.exe"; then export GHIDRA_HEADLESS_MAXMEM=4G; else export GHIDRA_HEADLESS_MAXMEM=12G; fi
 cd "$T"
 cmd //c "ghidra_12.1.4_PUBLIC\\support\\analyzeHeadless.bat C:\\GTAVI\\Tools\\ghidra-proj scarlett -process game_scarlett_master.exe -readOnly -noanalysis -scriptPath C:\\GTAVI\\Tools\\ghidra-scripts -postScript ExportTopics.java C:\\GTAVI\\Tools\\ghidra-scripts\\out\\topics ${1:-250} ${2:-}" > "$OUT/export-console.txt" 2>&1
 grep -E "ExportTopics.java>|ERROR|Exception" "$OUT/export-console.txt" | cut -c1-200

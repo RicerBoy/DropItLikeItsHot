@@ -1,7 +1,7 @@
 # Watches a game layer's process: samples its window caption, saves a picture of ITS window only
 # (client area, nothing else on screen), and ends early if the process exits or stands still.
 param(
-    [string]$ProcessName = 'victory',
+    [string]$ProcessName = 'DILIH',
     [int]$Seconds = 300,
     [string]$OutDir = '.',
     [int]$StallSeconds = 90,

@@ -15,7 +15,7 @@ public static class Aff {
 '@
 
 $deadline = (Get-Date).AddSeconds($WaitForGameS); $game = $null
-while (-not $game -and (Get-Date) -lt $deadline) { $game = Get-Process victory -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $game) { Start-Sleep -Milliseconds 300 } }
+while (-not $game -and (Get-Date) -lt $deadline) { $game = Get-Process DILIH, victory -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $game) { Start-Sleep -Milliseconds 300 } }
 if (-not $game) { exit 1 }
 $full = [UInt64]$game.ProcessorAffinity.ToInt64()
 $seen = @{}; $changed = 0; $recorders = 0

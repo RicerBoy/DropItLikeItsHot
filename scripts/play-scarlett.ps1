@@ -5,7 +5,7 @@
 # -Game        your own dump: the folder with game_scarlett_master.exe (or that file itself).
 #              Remembered in game-folder.txt next to the repository's README, so later starts need no -Game.
 # -Build       diag (default: the build all measurements are of) or release
-# -Victory     another victory.exe than target\<Build>\victory.exe
+# -Victory     another DILIH.exe than target\<Build>\DILIH.exe
 # -Cache       shader and pipeline caches (default: %LOCALAPPDATA%\victory-scarlett\cache). A first run fills them
 #              and is slow; faces can be missing in that first run and are right from the second.
 # -Data        saves (default: %LOCALAPPDATA%\victory-scarlett\data)
@@ -20,8 +20,8 @@
 # -OnlyPrecompile  do the step below and stop, without starting the game
 # -More        other settings, last word: -More @{ VICTORY_LOG = 'warn' }
 #
-# Before the game starts, the game's shaders are translated ahead (victory.exe shaders <shaders.rpf>) whenever
-# that is needed: on the first start, after a new build of victory.exe, and after a change of a setting that
+# Before the game starts, the game's shaders are translated ahead (DILIH.exe shaders <shaders.rpf>) whenever
+# that is needed: on the first start, after a new build of DILIH.exe, and after a change of a setting that
 # changes the translation (-RayTracing, -NoProbeRays). It takes a few minutes and is remembered in the cache
 # folder, so later starts go straight to the game. Without it the first session translates while playing:
 # slow, and faces can be drawn wrong for that session.
@@ -55,7 +55,7 @@ $exe = Join-Path $Game 'game_scarlett_master.exe'
 if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "No game_scarlett_master.exe in $Game. -Game is the folder of your dump." }
 Set-Content -LiteralPath $remembered -Value $Game -Encoding utf8
 
-if (-not $Victory) { $Victory = Join-Path $root "target\$Build\victory.exe" }
+if (-not $Victory) { $Victory = Join-Path $root "target\$Build\DILIH.exe" }
 if (-not (Test-Path -LiteralPath $Victory -PathType Leaf)) {
     throw "No $Victory. Build it first: cargo build --profile diag -p victory --features diagnostics --locked"
 }

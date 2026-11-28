@@ -139,8 +139,9 @@ pub fn dump_stacks() {
             let at = locate(pc as usize);
             // Return addresses: the call is the byte before.
             let name = symbols.and_then(|s| s(if i == 0 { pc as usize } else { (pc as usize).saturating_sub(1) }));
+            // Our own executable: DILIH.exe (victory.exe before DILIH's rename).
             if let Some(n) = &name
-                && at.starts_with("victory.exe+")
+                && ["DILIH.exe+", "victory.exe+"].iter().any(|ours| at.get(..ours.len()).is_some_and(|p| p.eq_ignore_ascii_case(ours)))
             {
                 // The frame's functions, outermost first (inlined calls).
                 let chain: Vec<&str> = n.split(" (").next().unwrap_or(n).split(" > ").collect();

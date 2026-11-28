@@ -20,7 +20,7 @@ public static class Rec {
 
 $deadline = (Get-Date).AddSeconds($WaitForGameS)
 $game = $null
-while (-not $game -and (Get-Date) -lt $deadline) { $game = Get-Process victory -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $game) { Start-Sleep -Milliseconds 200 } }
+while (-not $game -and (Get-Date) -lt $deadline) { $game = Get-Process DILIH, victory -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $game) { Start-Sleep -Milliseconds 200 } }
 if (-not $game) { 'no game process found' | Out-File $Out -Encoding utf8; exit 1 }
 $start = $game.StartTime
 "# recording started; times are seconds since the game process started ($($start.ToString('HH:mm:ss')))" | Out-File $Out -Encoding utf8

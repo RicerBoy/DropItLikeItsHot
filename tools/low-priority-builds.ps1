@@ -4,7 +4,7 @@ param([int]$MaxSeconds = 900)
 $names = 'cargo','rustc','rust-lld','lld-link','link','clang','clang-cl','rustdoc','build-script-build','llvm-lib'
 $start = Get-Date; $seen = 0
 while (((Get-Date) - $start).TotalSeconds -lt $MaxSeconds) {
-    $game = Get-Process victory -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*\victory-run\*' }
+    $game = Get-Process DILIH, victory -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*\victory-run\*' }
     if (-not $game -and ((Get-Date) - $start).TotalSeconds -gt 150) { break }
     $procs = Get-Process -ErrorAction SilentlyContinue | Where-Object {
         ($names -contains $_.ProcessName) -or

@@ -41,7 +41,7 @@ the Visual Studio C++ Build Tools (with the Windows SDK).
 
 1. Build once, from inside this folder:
    ```powershell
-   cargo build --release --bin victory
+   cargo build --release --bin DILIH
    ```
 2. Start the game (or double-click `Play-DILIH.cmd` and drop the game's exe on it the first time):
    ```powershell

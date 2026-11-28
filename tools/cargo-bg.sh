@@ -8,11 +8,11 @@ source /c/GTAVI/Tools/env.sh
 # "device suspended ... some other application submitted invalid commands" and with a paging storm while tests ran.
 # `test` (and `bench`/`run`) therefore waits until no victory.exe is running (up to 20 minutes, then gives up with exit 75).
 case "$1" in test|bench|run|nextest|build|check|clippy|rustc)
-  n=0; while tasklist | grep -qi victory.exe; do n=$((n+1)); if [ $n -gt 240 ]; then echo "cargo-bg: a game run is still going after 20 minutes; not running tests alongside it (exit 75). Try again later."; exit 75; fi; ping -n 6 127.0.0.1 > /dev/null; done;;
+  n=0; while tasklist | grep -qiE "dilih.exe|victory.exe"; do n=$((n+1)); if [ $n -gt 240 ]; then echo "cargo-bg: a game run is still going after 20 minutes; not running tests alongside it (exit 75). Try again later."; exit 75; fi; ping -n 6 127.0.0.1 > /dev/null; done;;
 esac
 free_mb() { powershell -NoProfile -Command "[int]((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory/1024)" | tr -d '\r'; }
-if tasklist | grep -qi victory.exe; then
-  n=0; while [ "$(free_mb)" -lt 2500 ] && [ $n -lt 90 ] && tasklist | grep -qi victory.exe; do ping -n 5 127.0.0.1 > /dev/null; n=$((n+1)); done
+if tasklist | grep -qiE "dilih.exe|victory.exe"; then
+  n=0; while [ "$(free_mb)" -lt 2500 ] && [ $n -lt 90 ] && tasklist | grep -qiE "dilih.exe|victory.exe"; do ping -n 5 127.0.0.1 > /dev/null; n=$((n+1)); done
   sub=$1; shift
   exec powershell -NoProfile -Command "\$p=[Diagnostics.Process]::GetCurrentProcess(); \$p.PriorityClass='Idle'; \$p.ProcessorAffinity=[IntPtr]0xF000; & cargo $sub -j 4 $*; exit \$LASTEXITCODE"
 else

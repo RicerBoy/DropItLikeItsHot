@@ -5,7 +5,7 @@ param([string]$Log = 'C:\GTAVI\Tools\victory-data\build-activity.txt', [int]$Wai
 $names = 'cargo','rustc','rust-lld','lld-link','link','clang-cl','clang','llvm-lib','build-script-build'
 $mask = [IntPtr]0xF000
 $deadline = (Get-Date).AddSeconds($WaitForGameS); $game = $null
-while (-not $game -and (Get-Date) -lt $deadline) { $game = Get-Process victory -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $game) { Start-Sleep -Milliseconds 500 } }
+while (-not $game -and (Get-Date) -lt $deadline) { $game = Get-Process DILIH, victory -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $game) { Start-Sleep -Milliseconds 500 } }
 if (-not $game) { exit 1 }
 $samples = 0; $busy = 0; $cpu0 = @{}; $cpu = 0.0
 while (-not $game.HasExited) {

@@ -26,18 +26,18 @@ if (-not (Test-Path -LiteralPath $Game)) {
     throw "Game not found: $Game"
 }
 if (-not $PrintEnv) {
-    $exe = Join-Path $root 'target\fast\victory.exe'
+    $exe = Join-Path $root 'target\fast\DILIH.exe'
     if (-not (Test-Path -LiteralPath $exe)) {
-        $exe = Join-Path $root 'target\release\victory.exe'
+        $exe = Join-Path $root 'target\release\DILIH.exe'
     }
     if (-not (Test-Path -LiteralPath $exe)) {
-        $exe = Join-Path $root 'victory.exe'
+        $exe = Join-Path $root 'DILIH.exe'
     }
     if (-not (Test-Path -LiteralPath $exe)) {
-        throw "Release binary not found next to script or in target\release\victory.exe"
+        throw "Release binary not found next to script or in target\release\DILIH.exe"
     }
-    if (Get-Process victory -ErrorAction SilentlyContinue) {
-        Write-Host "victory.exe is already running." -ForegroundColor Yellow
+    if (Get-Process DILIH, victory -ErrorAction SilentlyContinue) {
+        Write-Host "DILIH is already running." -ForegroundColor Yellow
         exit 1
     }
 }

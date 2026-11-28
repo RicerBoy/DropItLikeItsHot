@@ -5,7 +5,7 @@ $last = ''
 while ($true) {
   $ghidra = Get-CimInstance Win32_Process -Filter "Name='java.exe'" | Where-Object { $_.CommandLine -match 'ghidra' }
   if (-not $ghidra) { break }
-  $want = if (Get-Process victory -ErrorAction SilentlyContinue) { 'Idle' } else { 'High' }
+  $want = if (Get-Process DILIH, victory -ErrorAction SilentlyContinue) { 'Idle' } else { 'High' }
   foreach ($g in $ghidra) {
     try { $p = Get-Process -Id $g.ProcessId -ErrorAction Stop; if ($p.PriorityClass -ne $want) { $p.PriorityClass = $want } } catch {}
   }

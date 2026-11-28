@@ -12,6 +12,6 @@ public static class Awake {
 [void][Awake]::SetThreadExecutionState(0x80000003)   # CONTINUOUS | SYSTEM_REQUIRED | DISPLAY_REQUIRED
 [Awake]::mouse_event(1, 1, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 50; [Awake]::mouse_event(1, -1, 0, 0, [UIntPtr]::Zero)
 $deadline = (Get-Date).AddSeconds($WaitForGameS); $game = $null
-while (-not $game -and (Get-Date) -lt $deadline) { $game = Get-Process victory -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $game) { Start-Sleep -Milliseconds 500 } }
+while (-not $game -and (Get-Date) -lt $deadline) { $game = Get-Process DILIH, victory -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $game) { Start-Sleep -Milliseconds 500 } }
 while ($game -and -not $game.HasExited) { [void][Awake]::SetThreadExecutionState(0x80000003); Start-Sleep -Seconds 20 }
 [void][Awake]::SetThreadExecutionState(0x80000000)
