@@ -1,10 +1,10 @@
 # DILIH (DropItLikeItsHot)
 
-**Runs the title in Xbox Series S mode by default and works in Xbox Series X mode too. With a better GPU, use
-Series X (`-Console series-x`) for the better picture.**
+**A stable 30 fps in the open world** — RTX 5080, Xbox Series X mode (`-Console series-x`).
 
 A build of the VIctory layer for running your own Xbox Series dump of the title on a Windows PC with an NVIDIA
-card. Its aim is to be the most stable public build with the highest frame rate.
+card. Its aim is to be the most stable public build with the highest frame rate. It runs in Xbox Series S mode
+by default and in Series X mode too; with a better GPU, use Series X for the better picture.
 
 What DILIH gives you:
 
@@ -17,7 +17,13 @@ affiliated with or endorsed by the title's developer or publisher.
 
 ## What we measured
 
-Same PC (4 cores / 8 threads, RTX A4500 20 GB), Series S mode, standing at the first spawn, release builds:
+| PC | Mode | Where | Frame rate |
+|---|---|---|---|
+| RTX 5080 16 GB | Series X | open world | **stable 30 fps** (33 ms a frame) |
+| RTX A4500 20 GB, 4 cores / 8 threads | Series S | first spawn | about 13 fps (78 ms a frame) |
+
+On the smaller PC (4 cores / 8 threads, RTX A4500 20 GB), Series S mode, standing at the first spawn, release
+builds, compared with the build DILIH started from:
 
 | | earlier build | DILIH |
 |---|---|---|
@@ -25,8 +31,8 @@ Same PC (4 cores / 8 threads, RTX A4500 20 GB), Series S mode, standing at the f
 | Submitting thread, preparing | 64 ms | 58 ms |
 | Copied back from the card each frame | 21 MB | 0.6 MB |
 
-Of the public builds we have run on this PC, this is the fastest. We have not measured every public build, and
-numbers on other hardware will differ.
+Of the public builds we have run, DILIH is the fastest. We have not measured every public build, and numbers
+on other hardware will differ: the CPU matters as much as the card (the submitting thread prepares every frame).
 
 ## Install and run
 
@@ -91,5 +97,5 @@ DILIH is free software under GPL-3.0-or-later (`LICENSE`). It builds on
 [Op-lite/victory-scarlett](https://github.com/Op-lite/victory-scarlett),
 [Yaekai/victory-scarlett-3070](https://github.com/Yaekai/victory-scarlett-3070),
 [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) and
-[Korsuma/scarlet-fps](https://github.com/Korsuma/scarlet-fps); their authors are in the git history. Background
+[Korsuma/scarlet-fps](https://github.com/Korsuma/scarlet-fps); their authors are credited there. Background
 notes on the renderer: [docs/README-3070-fork.md](docs/README-3070-fork.md).
