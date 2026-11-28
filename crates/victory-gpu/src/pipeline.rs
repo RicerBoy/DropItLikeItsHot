@@ -56,13 +56,87 @@ pub(crate) struct ComputeHead {
     stage: Bytecode,
 }
 
+/// Console shader container kept compressed while untranslated and evicted once
+/// its translation/refusal is cached on disk (~140–170 MB Rust heap saved
+/// across the ~19k containers the title registers at startup).
+enum StoredContainer {
+    Raw(Vec<u8>),
+    #[cfg(windows)]
+    Zlib { compressed: Vec<u8>, raw_len: usize },
+    Evicted,
+}
+
+impl StoredContainer {
+    fn from_bytes(bytes: &[u8]) -> Self {
+        #[cfg(windows)]
+        if bytes.len() >= 1024 {
+            let mut out = vec![0u8; zlib_rs::compress_bound(bytes.len())];
+            let (deflated, rc) = zlib_rs::compress_slice(&mut out, bytes, zlib_rs::DeflateConfig::new(1));
+            if rc == zlib_rs::ReturnCode::Ok && deflated.len() < bytes.len() {
+                let len = deflated.len();
+                out.truncate(len);
+                out.shrink_to_fit();
+                return Self::Zlib {
+                    compressed: out,
+                    raw_len: bytes.len(),
+                };
+            }
+        }
+        Self::Raw(bytes.to_vec())
+    }
+
+    fn stored_bytes(&self) -> usize {
+        match self {
+            Self::Raw(v) => v.len(),
+            #[cfg(windows)]
+            Self::Zlib { compressed, .. } => compressed.len(),
+            Self::Evicted => 0,
+        }
+    }
+
+    fn load(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::Raw(v) => Some(v.clone()),
+            #[cfg(windows)]
+            Self::Zlib { compressed, raw_len } => {
+                let mut out = vec![0u8; *raw_len];
+                let (inflated, rc) = zlib_rs::decompress_slice(&mut out, compressed, zlib_rs::InflateConfig::default());
+                if rc == zlib_rs::ReturnCode::Ok && inflated.len() == *raw_len {
+                    Some(out)
+                } else {
+                    None
+                }
+            }
+            Self::Evicted => None,
+        }
+    }
+
+    #[cfg(windows)]
+    fn evict(&mut self) -> usize {
+        let freed = self.stored_bytes();
+        *self = Self::Evicted;
+        freed
+    }
+}
+
 /// A shader container a title passed, shared by every pipeline with the
 /// same bytes.
 pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Vec<u8>,
+    /// Uncompressed container size in bytes (kept after eviction for logs).
+    container_len: usize,
+    container: Mutex<StoredContainer>,
+    /// Whether this compute shader is a spilled ray-tracing structure builder
+    /// stage (`of_builder`), computed once at registration before compression.
+    #[cfg(windows)]
+    is_builder: bool,
+    /// Cached result of `shader_cache::is_cached` for the host translation
+    /// limits it was last checked under, avoiding repeated decompression in
+    /// `make::translations_ready`.
+    #[cfg(windows)]
+    cached_under: Mutex<Option<([u32; 2], bool)>>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
     /// A mesh shader's link with its pixel shaders ([`Shader::mesh_link`]).
@@ -82,8 +156,8 @@ impl std::fmt::Debug for Shader {
 /// Every container seen, by full content hash.
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
-/// For the memory lines: containers kept and their bytes, translations
-/// kept and the bytes of their host code. None of them is ever let go.
+/// For the memory lines: containers kept and their in-RAM bytes, translations
+/// kept and the in-RAM bytes of their host code.
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// What the shader table and the pipeline library keep in memory:
@@ -113,19 +187,28 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .get_or_insert_with(HashMap::new)
         .entry(*full.as_bytes())
         .or_insert_with(|| {
+            let s = Shader::new(stage, bytes, full);
+            let stored = s.container.lock().unwrap_or_else(|e| e.into_inner()).stored_bytes();
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            Arc::new(Shader::new(stage, bytes, full))
+            KEPT[1].fetch_add(stored as u64, std::sync::atomic::Ordering::Relaxed);
+            Arc::new(s)
         })
         .clone()
 }
 
 impl Shader {
     fn new(stage: &'static str, bytes: &[u8], hash: blake3::Hash) -> Shader {
+        #[cfg(windows)]
+        let is_builder = stage == "compute" && container_is_builder(bytes);
         Shader {
             stage,
             hash: hash.to_hex()[..16].to_owned(),
-            container: bytes.to_vec(),
+            container_len: bytes.len(),
+            container: Mutex::new(StoredContainer::from_bytes(bytes)),
+            #[cfg(windows)]
+            is_builder,
+            #[cfg(windows)]
+            cached_under: Mutex::new(None),
             #[cfg(windows)]
             translated: OnceLock::new(),
             #[cfg(windows)]
@@ -134,12 +217,54 @@ impl Shader {
             linked: Mutex::new(HashMap::new()),
         }
     }
+
+    /// Whether this shader is already translated or present in the disk shader
+    /// cache under the current host limits.
+    #[cfg(windows)]
+    pub(crate) fn is_cached(&self) -> bool {
+        if self.translated.get().is_some() {
+            return true;
+        }
+        let limits = victory_shader::emit::translation_limits();
+        if let Some((seen_limits, cached)) = *self.cached_under.lock().unwrap_or_else(|e| e.into_inner())
+            && seen_limits == limits
+        {
+            return cached;
+        }
+        let raw = self.container.lock().unwrap_or_else(|e| e.into_inner()).load();
+        let cached = raw.as_deref().is_some_and(crate::shader_cache::is_cached);
+        *self.cached_under.lock().unwrap_or_else(|e| e.into_inner()) = Some((limits, cached));
+        cached
+    }
+    /// Whether this shader's container contains `needle` (used by `make::left_out`).
+    #[cfg(windows)]
+    pub(crate) fn container_contains(&self, needle: &[u8]) -> bool {
+        self.container
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .load()
+            .is_some_and(|raw| raw.windows(needle.len()).any(|w| w == needle))
+    }
+
+    /// Returns the uncompressed console shader container bytes if not evicted.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    pub(crate) fn container_bytes(&self) -> Option<Vec<u8>> {
+        self.container
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .load()
+    }
 }
 
 #[cfg(windows)]
 pub(crate) use host::depth_bounds_test;
 
 /// A translated shader and the console resources its code reads.
+///
+/// `host.dxil` is kept empty here; the DXIL bytecode lives transiently in
+/// `dxil` and is evicted once consumed by `HostPipeline::new` whenever
+/// `cache_key` allows reloading it from the on-disk shader cache (~160 MB
+/// Rust heap saved in the world).
 #[cfg(windows)]
 pub(crate) struct Translated {
     pub(crate) host: victory_shader::emit::HostShader,
@@ -149,6 +274,29 @@ pub(crate) struct Translated {
     pub(crate) stores: bool,
     /// Whether the shader walks ray-tracing structures ([`walks`]).
     pub(crate) walks: bool,
+    cache_key: Option<victory_pipeline::CacheKey>,
+    dxil: Mutex<Option<Vec<u8>>>,
+}
+
+#[cfg(windows)]
+impl Translated {
+    /// Returns the translated DXIL bytecode for PSO creation. When backed by
+    /// the on-disk shader cache (`cache_key.is_some()`), takes the in-RAM copy
+    /// (evicting it from heap) and reloads from disk if another pipeline later
+    /// shares this shader. Stand-in or uncached shaders keep their in-RAM copy.
+    pub(crate) fn take_or_load_dxil(&self) -> Option<Vec<u8>> {
+        let mut guard = self.dxil.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(key) = &self.cache_key {
+            if let Some(bytes) = guard.take() {
+                KEPT[3].fetch_sub(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                return Some(bytes);
+            }
+            drop(guard);
+            crate::shader_cache::load_dxil(key)
+        } else {
+            guard.clone()
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -158,27 +306,48 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
+                let raw = self.container.lock().unwrap_or_else(|e| e.into_inner()).load().unwrap_or_default();
                 // (named by its hash for `VICTORY_WAVE_DEEP_SKIPS_NOT`/`_ONLY` and
                 // `VICTORY_WAVE_WHY`'s lines: `victory_shader::emit::for_program`)
-                let done = victory_shader::emit::for_program(&self.hash, || translate(&self.container));
+                let done = victory_shader::emit::for_program(&self.hash, || translate(&raw));
                 // The ScarlettPort forms (#33) this translation took (none when the
                 // cache had it): `scarlett=` below, to pick programs for
                 // `VICTORY_SCARLETT_FORMS_NOT`/`_ONLY`.
                 let scarlett = victory_shader::emit::scarlett::names(victory_shader::emit::take_scarlett_used());
+                let save_dir = std::env::var_os("VICTORY_SHADER_SAVE");
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
-                if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
+                if let Some(dir) = &save_dir {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
-                    if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &raw);
+                    if let Ok(t) = &done
+                        && let Some(dxil) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_deref()
+                    {
+                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), dxil);
                     }
                 }
                 if let Ok(t) = &done {
+                    let dxil_len = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, Vec::len);
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[3].fetch_add(dxil_len as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+                // Once the translation (or refusal) is settled, the console container
+                // is never read again unless `VICTORY_SHADER_SAVE` is in use, replay
+                // recording needs compute containers (`VICTORY_REPLAY_RECORD`), or a
+                // >32 KiB mesh/pixel pair later needs `linked_dxil` (#283).
+                #[cfg(feature = "diagnostics")]
+                let keep_for_replay = self.stage == "compute" && crate::replay::recording_active();
+                #[cfg(not(feature = "diagnostics"))]
+                let keep_for_replay = false;
+                let keep_for_link = self.stage == "pixel"
+                    || (self.stage == "mesh" && self.mesh_link().is_some());
+                if save_dir.is_none() && !keep_for_link && !keep_for_replay {
+                    let freed = self.container.lock().unwrap_or_else(|e| e.into_inner()).evict();
+                    if freed > 0 {
+                        KEPT[1].fetch_sub(freed as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
                 match &done {
                     Ok(t) if !scarlett.is_empty() => tracing::info!(
@@ -218,7 +387,8 @@ impl Shader {
                 if self.stage != "mesh" {
                     return None;
                 }
-                let link = victory_shader::emit::mesh_link(&self.container);
+                let raw = self.container.lock().unwrap_or_else(|e| e.into_inner()).load()?;
+                let link = victory_shader::emit::mesh_link(&raw);
                 if let Some(link) = &link {
                     tracing::info!(
                         hash = %self.hash,
@@ -240,11 +410,12 @@ impl Shader {
             return dxil.clone();
         }
         let plain = &self.translated()?.host;
+        let raw = self.container.lock().unwrap_or_else(|e| e.into_inner()).load()?;
         let unbound = |h: &victory_shader::emit::HostShader| victory_shader::emit::HostShader {
             dxil: Vec::new(),
             ..h.clone()
         };
-        let made = match crate::shader_cache::host_shader_linked(&self.container, link) {
+        let made = match crate::shader_cache::host_shader_linked(&raw, link) {
             Ok(host) if unbound(&host) == unbound(plain) => Some(Arc::new(host.dxil)),
             Ok(_) => {
                 tracing::warn!(stage = self.stage, hash = %self.hash, "linked translation binds other than the shader's own; not used");
@@ -270,7 +441,8 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
+    let (mut host, cache_key) = crate::shader_cache::host_shader_cached(container)?;
+    let dxil = std::mem::take(&mut host.dxil);
     let stores = programs.is_empty() || programs.iter().any(stores);
     let walks = programs.iter().any(walks);
     let used = programs
@@ -283,7 +455,14 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Ok(Translated { host, used, stores, walks })
+    Ok(Translated {
+        host,
+        used,
+        stores,
+        walks,
+        cache_key,
+        dxil: Mutex::new(Some(dxil)),
+    })
 }
 
 /// The compute pipelines of the console's ray-tracing structure builder
@@ -323,20 +502,23 @@ static BUILDER: Mutex<Builder> = Mutex::new(Builder {
     off: false,
 });
 
-/// Whether `shaders` are a pipeline of the structure builder.
+/// Whether `bytes` is a compute shader container of the structure builder.
 #[cfg(windows)]
-fn of_builder(shaders: &[Arc<Shader>]) -> bool {
+fn container_is_builder(bytes: &[u8]) -> bool {
     use victory_shader::{Container, FourCC};
-    let [shader] = shaders else { return false };
-    if shader.stage != "compute" {
-        return false;
-    }
-    let Ok(c) = Container::parse(&shader.container) else {
+    let Ok(c) = Container::parse(bytes) else {
         return false;
     };
     c.part(FourCC::DXIL)
         .and_then(|part| victory_shader::native_programs(part.data).ok())
         .is_some_and(|programs| programs.iter().any(victory_shader::spill::is_spilled))
+}
+
+/// Whether `shaders` are a pipeline of the structure builder.
+#[cfg(windows)]
+fn of_builder(shaders: &[Arc<Shader>]) -> bool {
+    let [shader] = shaders else { return false };
+    shader.is_builder
 }
 
 /// `VICTORY_BVH_QUARANTINE=1`: what the structure builder's stages store
@@ -647,7 +829,7 @@ pub(crate) fn bound(this: This) {
     }
     let frame = crate::frame::current();
     for shader in &p.shaders {
-        tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
+        tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container_len, hash = %shader.hash, "first bind");
     }
 }
 
@@ -1181,8 +1363,29 @@ mod tests {
         pipeline(p)
             .shaders
             .iter()
-            .map(|s| (s.stage, s.container.clone()))
+            .map(|s| (s.stage, s.container.lock().unwrap().load().unwrap_or_default()))
             .collect()
+    }
+
+    #[test]
+    fn stored_container_compresses_and_evicts() {
+        let small = vec![7u8; 64];
+        let s = StoredContainer::from_bytes(&small);
+        assert_eq!(s.stored_bytes(), 64);
+        assert_eq!(s.load().as_deref(), Some(small.as_slice()));
+
+        let large: Vec<u8> = (0..8192).map(|i| ((i / 16) & 0xff) as u8).collect();
+        let mut c = StoredContainer::from_bytes(&large);
+        #[cfg(windows)]
+        assert!(c.stored_bytes() < large.len());
+        assert_eq!(c.load().as_deref(), Some(large.as_slice()));
+        #[cfg(windows)]
+        {
+            let before = c.stored_bytes();
+            assert_eq!(c.evict(), before);
+            assert_eq!(c.stored_bytes(), 0);
+            assert_eq!(c.load(), None);
+        }
     }
 
     #[test]

@@ -232,11 +232,15 @@ pub(crate) fn record(
 /// output stayed black. This pass stands in for it: each output texel is the
 /// bilinear sample of the rendered part of the colour input.
 ///
-/// shortcut: no temporal accumulation, sharpening or use of the depth and
-/// motion inputs: an image, not the upscaler's quality.
+/// With `VICTORY_CAS` set, the stretch also sharpens: AMD FidelityFX
+/// Contrast Adaptive Sharpening's cross-shaped form, at the source's texel
+/// spacing (from Korsuma/scarlet-fps, where it runs in the compose pass).
+///
+/// shortcut: no temporal accumulation or use of the depth and motion
+/// inputs: an image, not the upscaler's quality.
 const STRETCH: &str = r#"
-#define RS "RootConstants(num32BitConstants = 4, b0), DescriptorTable(SRV(t0), UAV(u0)), StaticSampler(s0, filter = FILTER_MIN_MAG_LINEAR_MIP_POINT, addressU = TEXTURE_ADDRESS_CLAMP, addressV = TEXTURE_ADDRESS_CLAMP)"
-cbuffer Sizes : register(b0) { float2 scale; float2 texel; };
+#define RS "RootConstants(num32BitConstants = 5, b0), DescriptorTable(SRV(t0), UAV(u0)), StaticSampler(s0, filter = FILTER_MIN_MAG_LINEAR_MIP_POINT, addressU = TEXTURE_ADDRESS_CLAMP, addressV = TEXTURE_ADDRESS_CLAMP)"
+cbuffer Sizes : register(b0) { float2 scale; float2 texel; float sharpness; };
 Texture2D<float4> source : register(t0);
 RWTexture2D<float4> target : register(u0);
 SamplerState bilinear : register(s0);
@@ -244,9 +248,44 @@ SamplerState bilinear : register(s0);
 [numthreads(8, 8, 1)]
 void stretch(uint3 id : SV_DispatchThreadID) {
     float2 at = (float2(id.xy) + 0.5) * texel * scale;
-    target[id.xy] = source.SampleLevel(bilinear, at, 0);
+    float4 s = source.SampleLevel(bilinear, at, 0);
+    if (sharpness > 0.001) {
+        uint sw, sh;
+        source.GetDimensions(sw, sh);
+        float2 inv = 1.0 / float2(max(sw, 1u), max(sh, 1u));
+        float3 e = s.rgb;
+        float3 b = source.SampleLevel(bilinear, at + float2(0.0, -inv.y), 0).rgb;
+        float3 d = source.SampleLevel(bilinear, at + float2(-inv.x, 0.0), 0).rgb;
+        float3 f = source.SampleLevel(bilinear, at + float2(inv.x, 0.0), 0).rgb;
+        float3 h = source.SampleLevel(bilinear, at + float2(0.0, inv.y), 0).rgb;
+        float3 mn = min(min(min(d, e), min(f, b)), h);
+        float3 mx = max(max(max(d, e), max(f, b)), h);
+        float3 amp = sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 1e-5)));
+        float peak = -1.0 / lerp(8.0, 5.0, saturate(sharpness));
+        float3 w = amp * peak;
+        s.rgb = saturate((e + (b + d + f + h) * w) / (1.0 + 4.0 * w));
+    }
+    target[id.xy] = s;
 }
 "#;
+
+/// `VICTORY_CAS=<0.0..1.0>` (also `DILIH_CAS`; 0, off, by default): the
+/// strength of the sharpening the stretch applies. scarlet-fps's launcher
+/// uses 0.7.
+fn cas_strength() -> f32 {
+    static STRENGTH: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *STRENGTH.get_or_init(|| {
+        let v = std::env::var("VICTORY_CAS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map_or(0.0, |v| v.clamp(0.0, 1.0));
+        if v > 0.0 {
+            tracing::info!(strength = v, "the upscaler stand-in sharpens (VICTORY_CAS)");
+        }
+        v
+    })
+}
 
 struct Stretch {
     root: ID3D12RootSignature,
@@ -354,6 +393,7 @@ pub(crate) fn record_stretch(
         rendered[1] as f32 / from.Height as f32,
         1.0 / width as f32,
         1.0 / height as f32,
+        cas_strength(),
     ];
     let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: typed(from.Format),
@@ -386,7 +426,7 @@ pub(crate) fn record_stretch(
         list.SetDescriptorHeaps(&[Some(p.views.clone())]);
         list.SetComputeRootSignature(&p.root);
         list.SetPipelineState(&p.pipeline);
-        list.SetComputeRoot32BitConstants(0, 4, sizes.as_ptr().cast(), 0);
+        list.SetComputeRoot32BitConstants(0, sizes.len() as u32, sizes.as_ptr().cast(), 0);
         list.SetComputeRootDescriptorTable(1, gpu);
         list.Dispatch(width.div_ceil(8), height.div_ceil(8), 1);
     }

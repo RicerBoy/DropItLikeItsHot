@@ -2259,6 +2259,9 @@ struct Deferred {
     /// for reads, since the last step that wrote title memory).
     memory_read_seen: usize,
     memory_write_seen: usize,
+    /// (Neptune) What the list knows of its indirect records' safety
+    /// (`VICTORY_CLAMP_AFTER_WRITER`).
+    san: crate::indirect::San,
     /// Work once the list has run (diagnostics: what read-back buffers
     /// hold, `HostList::defer_after`).
     #[cfg(feature = "diagnostics")]
@@ -7706,6 +7709,12 @@ impl HostList {
             .push(Step::GpuWrite(shadow.clone(), address, len, marked));
     }
 
+    /// (Neptune) The list's record of which indirect records are clean
+    /// (`crate::indirect::San`).
+    pub(crate) fn with_san<R>(&self, f: impl FnOnce(&mut crate::indirect::San) -> R) -> R {
+        f(&mut self.deferred().san)
+    }
+
     /// The list's dirty bitmap and its state (`crate::dirty`).
     pub(crate) fn dirty(&self) -> std::sync::MutexGuard<'_, crate::dirty::ListMarks> {
         self.dirty.lock().unwrap_or_else(|e| e.into_inner())
@@ -7907,7 +7916,11 @@ impl HostList {
                 let (largest, all) = (words.add(1).read_volatile(), words.add(2).read_volatile());
                 MESH_GROUPS[0].fetch_max(u64::from(largest), Ordering::Relaxed);
                 MESH_GROUPS[1].fetch_add(u64::from(all), Ordering::Relaxed);
-                for k in 0..3 {
+                // And the records the sanitizer made empty (word 5,
+                // `crate::indirect::sanitized`).
+                crate::indirect::SAN[2]
+                    .fetch_add(u64::from(words.add(5).read_volatile()), Ordering::Relaxed);
+                for k in 0..6 {
                     words.add(k).write_volatile(0);
                 }
             })));
@@ -8931,6 +8944,29 @@ impl Meter {
         tracing::info!(
             "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame"
         );
+        {
+            // (Neptune) `VICTORY_CLAMP_AFTER_WRITER=1`.
+            let [passes, covered, empty, direct, fell] = [0, 1, 2, 3, 4]
+                .map(|i| crate::indirect::SAN[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            if passes + direct + fell > 0.0 {
+                tracing::info!(
+                    "sanitize after writers per frame (VICTORY_CLAMP_AFTER_WRITER=1): {passes:.0} passes over {covered:.0} records, {empty:.0} made empty; readers: {direct:.0} run directly, {fell:.0} fell back to the clamp"
+                );
+                let w = [0, 1, 2, 3, 4, 5, 6, 7]
+                    .map(|i| crate::indirect::WHY[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                tracing::info!(
+                    "  fallback reasons per frame: {:.0} records seen first time, {:.0} not written in their list, no pass possible: {:.0} no sanitizer, {:.0} no budget buffer, {:.0} record outside copy/misaligned/over u32, {:.0} copy address misaligned, {:.0} no scratch; {:.0} pass done but record not clean",
+                    w[0],
+                    w[1],
+                    w[2],
+                    w[3],
+                    w[4],
+                    w[5],
+                    w[6],
+                    w[7]
+                );
+            }
+        }
         late_line(frames);
         card_clock_line(frames, ms);
         crate::shadow::back_line(frames);

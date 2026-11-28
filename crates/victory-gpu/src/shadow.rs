@@ -2590,6 +2590,11 @@ impl Shadow {
     /// `VICTORY_DIRTY_BITMAP=1`), so its landing compares only those.
     pub(crate) fn gpu_writes_by(self: &Arc<Self>, list: &HostList, address: u64, len: u64, marked: bool) {
         let len = len.min(self.left(address));
+        // (Neptune) Every declaration: the sanitizer must see them all.
+        if crate::indirect::after_writer() {
+            let end = address.saturating_add(len);
+            list.with_san(|s| s.wrote(address as usize, end as usize));
+        }
         list.defer_gpu_write(self, address as usize, len as usize, marked);
     }
 

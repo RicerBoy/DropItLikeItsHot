@@ -1626,17 +1626,23 @@ impl HostHeap {
     /// that way until the title writes it again, and a shader that picks it
     /// reads black. One whose memory no newer view describes otherwise goes
     /// back into the queue; the others are counted ([`SWEPT`]).
-    /// `VICTORY_TEXTURE_SWEEP=0` turns it off, `count` only counts.
-    pub(crate) fn texture_sweep(&self, heap: &super::Heap, frame: u64) {
+    /// `VICTORY_HEAP_SWEEP=0` (or `VICTORY_TEXTURE_SWEEP=0`) turns it off,
+    /// `count` only counts. Re-queueing unmade views pauses while `!room` so
+    /// the sweep does not fight eviction when VRAM is full.
+    pub(crate) fn texture_sweep(&self, heap: &super::Heap, frame: u64, room: bool) {
         use std::sync::atomic::Ordering::Relaxed;
         /// Slots looked at at a time, and the least time between.
         const SLOTS: u32 = 1 << 15;
         const EVERY_MS: u64 = 100;
         static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-        let mode = *MODE.get_or_init(|| match std::env::var("VICTORY_TEXTURE_SWEEP").as_deref() {
-            Ok("0") => 0,
-            Ok("count") => 1,
-            _ => 2,
+        let mode = *MODE.get_or_init(|| {
+            let raw = std::env::var("VICTORY_HEAP_SWEEP")
+                .or_else(|_| std::env::var("VICTORY_TEXTURE_SWEEP"));
+            match raw.as_deref() {
+                Ok("0") => 0,
+                Ok("count") => 1,
+                _ => 2,
+            }
         });
         if mode == 0 || self.sampler {
             return;
@@ -1651,7 +1657,7 @@ impl HostHeap {
         sweep.2 = now;
         let (from, mut counts) = (sweep.0.min(self.count), sweep.1);
         let to = from.saturating_add(SLOTS).min(self.count);
-        self.sweep_part(from..to, |index| heap.handle(index), frame, mode == 2, &mut counts);
+        self.sweep_part(from..to, |index| heap.handle(index), frame, mode == 2 && room, &mut counts);
         sweep.0 = to;
         sweep.1 = counts;
         if to >= self.count {
@@ -2555,6 +2561,104 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
         return Some((shadow, address, len));
     }
     crate::shadow::find(address, len).map(|shadow| (shadow, address, len))
+}
+
+/// Replay recorder helper: resolves a buffer view's host format, stride,
+/// element byte size, and raw flag matching `buffer_srv` / `buffer_uav`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn replay_buffer_view(view: &View) -> Option<(u32, u32, u32, bool)> {
+    const BUFFER: u32 = 1;
+    let (unordered, words) = match view {
+        View::Shader(r, Some(words))
+            if crate::resource::buffer_bytes(*r as crate::object::This).is_some() =>
+        {
+            (false, words.as_slice())
+        }
+        View::Unordered(r, _, Some(words))
+            if crate::resource::buffer_bytes(*r as crate::object::This).is_some() =>
+        {
+            (true, words.as_slice())
+        }
+        View::Placed(unordered, resource, desc) if resource[0] == BUFFER => {
+            (*unordered, &desc[..10])
+        }
+        _ => return None,
+    };
+    let words: &[u32; 10] = words.try_into().ok()?;
+    if unordered {
+        let desc = uav_desc(words);
+        // SAFETY: buffer UAV union member.
+        let b = unsafe { desc.Anonymous.Buffer };
+        let is_raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
+        if is_raw || (desc.Format == DXGI_FORMAT_UNKNOWN && b.StructureByteStride > 0 && b.StructureByteStride.is_multiple_of(4)) {
+            // Host promotes structured views on 16-byte boundaries to raw views (`raw_window`).
+            return Some((DXGI_FORMAT_R32_TYPELESS.0 as u32, 0, 4, true));
+        }
+        if b.StructureByteStride > 0 {
+            return Some((
+                DXGI_FORMAT_UNKNOWN.0 as u32,
+                b.StructureByteStride,
+                b.StructureByteStride,
+                false,
+            ));
+        }
+        let elem = crate::resource::element(desc.Format.0 as u32)?.0 as u32;
+        Some((desc.Format.0 as u32, 0, elem, false))
+    } else {
+        let desc = srv_desc(words);
+        // SAFETY: buffer SRV union member.
+        let b = unsafe { desc.Anonymous.Buffer };
+        let is_raw = b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+        if is_raw || (desc.Format == DXGI_FORMAT_UNKNOWN && b.StructureByteStride > 0 && b.StructureByteStride.is_multiple_of(4)) {
+            return Some((DXGI_FORMAT_R32_TYPELESS.0 as u32, 0, 4, true));
+        }
+        if b.StructureByteStride > 0 {
+            return Some((
+                DXGI_FORMAT_UNKNOWN.0 as u32,
+                b.StructureByteStride,
+                b.StructureByteStride,
+                false,
+            ));
+        }
+        let elem = crate::resource::element(desc.Format.0 as u32)?.0 as u32;
+        Some((desc.Format.0 as u32, 0, elem, false))
+    }
+}
+
+/// Replay recorder helper: resolves a concrete DXGI format for a 2D texture
+/// view, turning typeless resource formats into the view's typed format.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn replay_texture_format(view: &View, resource_format: DXGI_FORMAT) -> DXGI_FORMAT {
+    let view_fmt = match view {
+        View::Shader(_, Some(w)) | View::Unordered(_, _, Some(w)) => Some(DXGI_FORMAT(w[0] as i32)),
+        View::Placed(_, _, d) => Some(DXGI_FORMAT(d[0] as i32)),
+        _ => None,
+    };
+    if let Some(fmt) = view_fmt
+        && fmt != DXGI_FORMAT_UNKNOWN
+    {
+        return fmt;
+    }
+    resource_format
+}
+
+/// Replay recorder helper: decodes a sampler view into a host `D3D12_SAMPLER_DESC`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn replay_sampler_desc(view: &View) -> Option<D3D12_SAMPLER_DESC> {
+    match view {
+        View::Sampler(words) => {
+            // SAFETY: `D3D12_SAMPLER_DESC` is 13 dwords.
+            let desc = unsafe {
+                words
+                    .as_ptr()
+                    .cast::<D3D12_SAMPLER_DESC>()
+                    .read_unaligned()
+            };
+            Some(desc)
+        }
+        View::ConsoleSampler(words) => Some(crate::sampler::console(words)),
+        _ => None,
+    }
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.

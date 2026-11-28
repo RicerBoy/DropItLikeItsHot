@@ -69,7 +69,8 @@ An expensive compute pass with no visible effect is left out.
 
 ## Requirements
 
-- Windows 10/11 x64, a CPU with AVX2
+- Windows 10/11 x64, a CPU with AVX2 (on Windows 10, run `cargo xtask agility` once after building: it puts
+  Microsoft's newer D3D12 runtime beside `dilih.exe`, since the in-box one stops at shader model 6.5)
 - A Direct3D 12 graphics card with shader model 6.6 and mesh shaders (NVIDIA RTX 20 series or newer)
 - Rust (the version pinned in `rust-toolchain.toml`)
 - Plenty of free Windows commit: about 26 GB for the process during play. If `crashes.log` reports
@@ -81,6 +82,7 @@ An expensive compute pass with no visible effect is left out.
 cargo xtask install-hooks           # asset-policy check on every commit (no game data in the repo)
 copy dilih.example.toml dilih.toml  # then set your paths (outside the repository)
 cargo build --release               # target\release\dilih.exe
+cargo build --profile fast          # target\fast\dilih.exe: fat LTO, slower to build, fastest to run
 cargo test --workspace              # needs no game data
 ```
 
@@ -143,12 +145,16 @@ the code reads it. Commonly used:
 | `DILIH_DIRTY_BITMAP=1` | split memory stage 2 (shaders mark the pages they write) |
 | `DILIH_DISPLAY_MODE=WxH` | the display size reported to the game (default 3840x2160) |
 | `DILIH_PIPELINE_WAIT_MS=24` | a shorter per-frame wait for pipelines still being built |
+| `DILIH_CAS=0.7` | Series S: sharpen the upscaled picture (FidelityFX CAS, 0 to 1, off by default; from scarlet-fps) |
+| `DILIH_CLAMP_AFTER_WRITER=1` | single indirect draws whose arguments shaders of their list wrote are sanitized in place by one pass, then drawn directly instead of clamped one by one (off by default; from Neptune_VI) |
 | `DILIH_AMBIENT_STUB=0`, `DILIH_SHADOWMASK_STUB=0` | turn the lighting stand-ins off |
 | `DILIH_ACTIVATE_RAYS=1` | run the screen-probe ray activation pass (off: costs ~20 ms with no visible change) |
 | `DILIH_LOG=<target>=debug,...` | more logging (a release build logs info and above) |
 | `DILIH_PRESS_FILE=<file>` | presses pad buttons appended to the file (automation) |
 | `DILIH_D3D12_DRED=1` | on a GPU failure, report the commands in flight |
 | `DILIH_GPU_TIMING=1` | time every list on the card (for profiling; not the game's frame rate) |
+| `DILIH_REPLAY_RECORD=<dir>` | (diagnostics) records complete compute dispatches as compressed `.vreplay` fixtures (never commit); filter with `DILIH_REPLAY_HASHES`, cap with `DILIH_REPLAY_COUNT` (10), `DILIH_REPLAY_MAX_MB` (16), `DILIH_REPLAY_FRAME` (1) |
+| `DILIH_REPLAY_DIR=<dir>` | replays every `*.vreplay` fixture in `<dir>` in `cargo test -p victory-gpu --lib replay_recorded_fixtures` (`DILIH_WARP=1` for WARP, `DILIH_REPLAY_ULP=<n>` for float tolerance) |
 
 A diagnostics build adds capture and debugging aids:
 `cargo build --profile diag --features diagnostics` builds `target\diag\dilih.exe`. Every build

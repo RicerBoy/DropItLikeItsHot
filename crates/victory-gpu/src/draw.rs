@@ -245,6 +245,9 @@ pub(crate) struct State {
     root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
+    /// Last bound compute user-data dwords (for `VICTORY_REPLAY_RECORD`, diagnostics only).
+    #[cfg(feature = "diagnostics")]
+    last_compute_user_data: Vec<u32>,
 }
 
 impl Drop for State {
@@ -1153,6 +1156,15 @@ impl State {
                     } else {
                         l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
                     }
+                }
+                #[cfg(feature = "diagnostics")]
+                if compute && crate::replay::recording_active() {
+                    self.last_compute_user_data = values;
+                }
+            } else {
+                #[cfg(feature = "diagnostics")]
+                if compute && crate::replay::recording_active() {
+                    self.last_compute_user_data.clear();
                 }
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
@@ -2146,7 +2158,7 @@ impl State {
         // Slots whose texture's memory the runtime mapped, unmapped or
         // wrote since the last pass are due again.
         host.texture_slots_remapped(frame);
-        host.texture_sweep(heap, frame);
+        host.texture_sweep(heap, frame, room);
         if heap_recheck() {
             let [same, changed, waiting] = host.texture_slots_rechecked(frame);
             HEAP_TEXTURES_RECHECKED[0].fetch_add(same, Ordering::Relaxed);
@@ -2507,6 +2519,12 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
+        #[cfg(feature = "diagnostics")]
+        let pending_replay = if x <= crate::indirect::PART && crate::replay::recording_active() {
+            crate::replay::before_dispatch(self, list, p, [x, y, z])
+        } else {
+            None
+        };
         match group_base(p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -2526,8 +2544,46 @@ impl State {
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
         #[cfg(feature = "diagnostics")]
+        if let Some(pending) = pending_replay {
+            crate::replay::after_dispatch(list, pending);
+        }
+        #[cfg(feature = "diagnostics")]
         crate::capture::dump_after(list, self.pipeline as This, &[]);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Replay recorder helper: bound compute root view title GPU address.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn compute_root_view(&self, slot: u8) -> Option<u64> {
+        match self.compute.get(usize::from(slot)) {
+            Some(&Root::View(addr)) if addr != 0 => Some(addr),
+            _ => None,
+        }
+    }
+
+    /// Replay recorder helper: resolves a compute descriptor-table entry to
+    /// `(title_descriptor_handle, is_sampler_heap)`.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn compute_table_handle(&self, slot: u8, table_offset_dwords: u32) -> Option<(u64, bool)> {
+        let Some(&Root::Table(table)) = self.compute.get(usize::from(slot)) else {
+            return None;
+        };
+        let handle = table.checked_add(u64::from(table_offset_dwords) * 4)?;
+        let heap = self.heap_of(handle)?;
+        heap.index(handle)?;
+        Some((handle, heap.samplers()))
+    }
+
+    /// Replay recorder helper: last compute root-constant user-data dwords.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn compute_user_data(&self) -> &[u32] {
+        &self.last_compute_user_data
+    }
+
+    /// Replay recorder helper: resolves a compute root constant dword.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn compute_constant(&self, slot: u8, dword: u32) -> u32 {
+        self.user_value(true, slot, RootType::Constants, dword)
     }
 
     /// What a draw or dispatch runs, for the device-removed report
@@ -3494,6 +3550,14 @@ impl State {
             why("arguments outside title buffers");
             return false;
         };
+        // (Neptune) The records the sanitizer may rewrite (`VICTORY_CLAMP_AFTER_WRITER`).
+        let san_shape = crate::indirect::after_writer()
+            && matches!(kind, DRAW | INDEXED | MESH)
+            && max == 1
+            && count.is_none();
+        if san_shape {
+            crate::indirect::learn(arguments as usize, kind);
+        }
         let counter = match count {
             Some(at) => match crate::shadow::find_any(at, 4) {
                 Some(s) => Some((s, at)),
@@ -3530,7 +3594,46 @@ impl State {
         } else {
             None
         };
-        let (exec_buf, at) = if !clamped {
+        // (Neptune, port of Neptune_VI 09222fa7 + ce39c721) `VICTORY_CLAMP_AFTER_WRITER=1`:
+        // a single record that shaders of the list write runs directly once a pass of
+        // ours has made it safe in place (`crate::indirect::sanitized`); when none can,
+        // it is clamped as before.
+        let after_writer = if clamped && san_shape && parts.is_none() {
+            let written = list.with_san(|s| s.written(arguments as usize, len as usize));
+            let safe = written && {
+                args.refresh(list, arguments, len);
+                let (safe, ran) = crate::indirect::sanitized(list, &args, arguments, kind);
+                if ran {
+                    // The pass bound a compute pipeline and root signature of its own.
+                    self.host_pipeline = 0;
+                    self.host_roots[1] = 0;
+                }
+                safe
+            };
+            use std::sync::atomic::Ordering::Relaxed;
+            crate::indirect::SAN[if safe { 3 } else { 4 }].fetch_add(1, Relaxed);
+            if !written {
+                crate::indirect::WHY[1].fetch_add(1, Relaxed);
+            }
+            static SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if !safe && SHOWN.fetch_add(1, Relaxed) < 5 {
+                let ranges = list.with_san(|s| s.ranges());
+                tracing::info!(
+                    args = format_args!("{arguments:#x}"),
+                    kind,
+                    written,
+                    ranges = ?ranges.iter().map(|(a, b)| format!("{a:#x}-{b:#x}")).collect::<Vec<_>>(),
+                    "VICTORY_CLAMP_AFTER_WRITER: a reader fell back to the clamp"
+                );
+            }
+            safe
+        } else {
+            false
+        };
+        if after_writer {
+            self.window = None;
+        }
+        let (exec_buf, at) = if !clamped || after_writer {
             let count_off = counter.as_ref().map(|(s, at)| s.offset(*at));
             if crate::indirect::validate_layout((kind, stride, max), offset, count_off).is_none() {
                 why("direct indirect arguments not 4-byte aligned or invalid stride");
