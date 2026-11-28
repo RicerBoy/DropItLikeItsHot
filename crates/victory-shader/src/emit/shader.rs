@@ -72,6 +72,50 @@ pub const HEAP_MARKS_DWORDS: u32 = SLOT_STRIDES_COUNT + 1;
 /// there.
 pub const SLOT_WORDS: u8 = 252;
 
+/// Dirty pages (split memory mode stage 2, `VICTORY_DIRTY_BITMAP=1`, #48):
+/// every store or atomic operation through an unordered buffer view the
+/// shader takes from the view heap also marks the 64 KiB title pages it
+/// writes, so that after the submission the host compares and copies back
+/// only those pages of the ranges it declared written (today it compares
+/// every declared byte with a snapshot, ~110 MB a frame).
+///
+/// - the root SRV `t<SLOT_DIRTY>` in [`ROOT_CBV_SPACE`] is the bound view
+///   heap's table of [`SLOT_STRIDES_COUNT`] entries of two dwords, one per
+///   heap slot: the title page of the view's first byte (its address
+///   shifted right by [`DIRTY_PAGE_SHIFT`]), then that byte's offset in its page in bits
+///   0-15 and the view's bytes per element in bits 16-31. Page
+///   [`DIRTY_NONE`]: the host does not know what the slot holds (a store
+///   through it makes the host compare everything the submission declared);
+///   [`DIRTY_DROP`]: the slot holds no unordered buffer view (stores through
+///   it go nowhere);
+/// - the root UAV `u<SLOT_DIRTY>` is the list's bitmap: dword 0 is set to 1
+///   by a store through a [`DIRTY_NONE`] slot; from dword
+///   [`DIRTY_SUMMARY_AT`] a bit per [`DIRTY_GROUP_PAGES`] pages, set with
+///   any page of the group; from dword [`DIRTY_BITS_AT`] a bit per page
+///   ([`DIRTY_PAGES`] pages: title memory below 128 GiB; the last page is
+///   where pages past it land, and tells the host to compare everything).
+///
+/// A store marks the page of its first byte and of its last; a page whose
+/// bit is set already costs a load, the first store to it two atomic ORs.
+pub const SLOT_DIRTY: u8 = 250;
+/// Title page size of the dirty bitmap, as a shift: 64 KiB, the unit the
+/// host's copy-back compares in (and that write watching guards).
+pub const DIRTY_PAGE_SHIFT: u32 = 16;
+/// Pages of the dirty bitmap.
+pub const DIRTY_PAGES: u32 = 1 << 21;
+/// Pages per bit of the dirty bitmap's summary.
+pub const DIRTY_GROUP_PAGES: u32 = 1 << 10;
+/// Where the dirty bitmap's summary starts, in dwords.
+pub const DIRTY_SUMMARY_AT: u32 = 1;
+/// Where the dirty bitmap's page bits start, in dwords.
+pub const DIRTY_BITS_AT: u32 = 128;
+/// Dwords of a dirty bitmap.
+pub const DIRTY_DWORDS: u32 = DIRTY_BITS_AT + DIRTY_PAGES / 32;
+/// A dirty table entry's page for a slot the host knows nothing about.
+pub const DIRTY_NONE: u32 = u32::MAX;
+/// A dirty table entry's page for a slot that holds no unordered buffer view.
+pub const DIRTY_DROP: u32 = u32::MAX - 1;
+
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
 /// descriptors and other memory (the ray-tracing structure builder and the
@@ -223,6 +267,9 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
+    /// The heap index of each handle of an unordered buffer view made from
+    /// the view heap (stores through it mark their pages: [`SLOT_DIRTY`]).
+    pub view_index: std::collections::HashMap<V, V>,
     /// Resource properties of each heap handle made, in creation order.
     #[cfg(test)]
     pub heap_props: Vec<(u32, u32)>,
@@ -283,6 +330,7 @@ impl Shader {
             root_rtas: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
+            view_index: std::collections::HashMap::new(),
             #[cfg(test)]
             heap_props: Vec::new(),
             threads: None,
@@ -592,7 +640,12 @@ impl Shader {
             218,
             &[index, s, n],
         );
-        self.annotate(block, h, props.0, props.1)
+        let h = self.annotate(block, h, props.0, props.1);
+        // Unordered typed, raw and structured buffers (kinds 10-12).
+        if !sampler && props.0 & 0x1000 != 0 && (10..=12).contains(&(props.0 & 0xFF)) {
+            self.view_index.insert(h, index);
+        }
+        h
     }
 
     /// The finished container.

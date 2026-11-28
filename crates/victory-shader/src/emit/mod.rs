@@ -133,6 +133,8 @@ pub use per_program::{deep_skips_allowed, for_program, wave64_retried};
 pub use rayquery::{State as RayQueryState, VectorState as RayQueryVector, committed, nearest_hit, nearest_hit_cs, ray_flags};
 pub use rect::rect_list_gs;
 pub use shader::{
+    DIRTY_BITS_AT, DIRTY_DROP, DIRTY_DWORDS, DIRTY_GROUP_PAGES, DIRTY_NONE, DIRTY_PAGE_SHIFT, DIRTY_PAGES,
+    DIRTY_SUMMARY_AT, SLOT_DIRTY,
     HEAP_MARKS_DWORDS, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_ADDRESSES, SLOT_FAULTS,
     SLOT_HEAP_MARKS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_STRIDES_DWORDS, SLOT_VIEWS,
     SLOT_VIEWS_COUNT, SLOT_WORDS, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_VIEW_ADDRESS,
@@ -296,6 +298,19 @@ pub mod scarlett {
     }
 }
 
+/// Whether translated stores through the view heap's unordered buffer views
+/// mark the title pages they write (`VICTORY_DIRTY_BITMAP=1`, off by
+/// default; split memory mode stage 2, #48): see [`SLOT_DIRTY`]. Part of
+/// the shader cache's key (`victory-gpu`'s `shader_cache`).
+pub fn dirty_marks() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_DIRTY_MARKS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DIRTY_BITMAP").is_some_and(|v| v == "1"))
+}
+
 /// The families `VICTORY_SCARLETT_FORMS` turns on for every program (see
 /// [`scarlett`]), before the per-program lists.
 pub fn scarlett_families() -> u16 {
@@ -439,6 +454,8 @@ fn parse_scarlett_forms(value: Option<&str>) -> (u16, Vec<String>) {
 thread_local! {
     /// A test's choice for [`scarlett_families`] (all or none), for its thread only.
     pub(crate) static TEST_SCARLETT_FORMS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`dirty_marks`], for its thread only.
+    pub(crate) static TEST_DIRTY_MARKS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `VICTORY_SHADER_LOOP_LIMIT`'s value; the default when it is unset,

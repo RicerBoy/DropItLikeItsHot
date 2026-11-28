@@ -104,6 +104,8 @@ fn build() -> &'static [u8; 32] {
                     "VICTORY_WAVE_OWN_BITS",
                     "VICTORY_F16_NEAREST",
                     "VICTORY_RT_EMULATE",
+                    // Stores mark their pages (`victory_shader::emit::dirty_marks`).
+                    "VICTORY_DIRTY_BITMAP",
                 ]
                 .map(|name| (name, std::env::var_os(name)));
                 key(
@@ -958,6 +960,8 @@ mod tests {
                     "VICTORY_WAVE_OWN_BITS",
                     "VICTORY_F16_NEAREST",
                     "VICTORY_RT_EMULATE",
+                    // Stores mark their pages (`victory_shader::emit::dirty_marks`).
+                    "VICTORY_DIRTY_BITMAP",
                 ]
                 .map(|name| (name, std::env::var_os(name))),
                 victory_shader::emit::shader_opt(),

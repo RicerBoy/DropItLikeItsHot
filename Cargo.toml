@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/*", "xtask"]
+# `cargo build --release` builds the executable, target/release/dilih.exe (use --workspace for all).
+default-members = ["apps/victory"]
 # Fixtures are standalone crates built on demand by integration tests.
 exclude = ["tests/fixtures"]
 

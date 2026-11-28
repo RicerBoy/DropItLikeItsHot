@@ -1,8 +1,8 @@
 //! Where the user's files live.
 //!
 //! Resolution order for each value: environment variable, then the config
-//! file (`VICTORY_CONFIG`, else `./victory.toml`), then the default.
-//! See `victory.example.toml` at the repository root.
+//! file (`DILIH_CONFIG`, else `./dilih.toml`, else an older `./victory.toml`), then the default.
+//! See `dilih.example.toml` at the repository root.
 
 use std::path::{Path, PathBuf};
 
@@ -43,13 +43,22 @@ struct FilePaths {
     test_titles: Vec<PathBuf>,
 }
 
+/// `./dilih.toml`, or an older `./victory.toml` while there is no `dilih.toml`.
+fn default_file() -> PathBuf {
+    let new = PathBuf::from("dilih.toml");
+    let old = PathBuf::from("victory.toml");
+    if !new.is_file() && old.is_file() {
+        old
+    } else {
+        new
+    }
+}
+
 impl Config {
     /// Loads configuration from the environment and the config file.
     pub fn load() -> Result<Self> {
         let explicit = std::env::var_os("VICTORY_CONFIG").map(PathBuf::from);
-        let path = explicit
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("victory.toml"));
+        let path = explicit.clone().unwrap_or_else(default_file);
         let file = if path.is_file() {
             let text = std::fs::read_to_string(&path)
                 .with_context(|| format!("reading {}", path.display()))?;
@@ -104,7 +113,7 @@ impl Config {
     pub fn require_game_dir(&self) -> Result<&Path> {
         self.game_dir.as_deref().context(
             "no game directory configured: set VICTORY_GAME_DIR or [paths].game_dir in \
-             victory.toml (see victory.example.toml)",
+             dilih.toml (see dilih.example.toml)",
         )
     }
 
@@ -269,7 +278,7 @@ mod tests {
 
     #[test]
     fn example_config_parses() {
-        let text = include_str!("../../../victory.example.toml");
+        let text = include_str!("../../../dilih.example.toml");
         let parsed: FileConfig = toml::from_str(text).unwrap();
         assert!(parsed.paths.game_dir.is_some());
     }

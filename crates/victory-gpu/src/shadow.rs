@@ -2581,8 +2581,16 @@ impl Shadow {
         // flight has landed the bytes count as written for the other
         // copies (`crate::watch::card_wrote`): the card's writes are not
         // seen by write watching.
+        self.gpu_writes_by(list, address, len, false);
+    }
+
+    /// [`Shadow::gpu_writes`]; `marked`: the shaders mark the pages they
+    /// write in the list's dirty bitmap (`crate::dirty`, every translated
+    /// shader's stores through the view heap's buffer views with
+    /// `VICTORY_DIRTY_BITMAP=1`), so its landing compares only those.
+    pub(crate) fn gpu_writes_by(self: &Arc<Self>, list: &HostList, address: u64, len: u64, marked: bool) {
         let len = len.min(self.left(address));
-        list.defer_gpu_write(self, address as usize, len as usize);
+        list.defer_gpu_write(self, address as usize, len as usize, marked);
     }
 
     /// Whether this is title memory in place ([`Shadow::placed`]), not a

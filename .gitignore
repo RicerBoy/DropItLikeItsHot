@@ -13,6 +13,7 @@
 /dist/
 
 # Local configuration (contains paths to YOUR files)
+/dilih.toml
 /victory.toml
 /victory.proton.toml
 

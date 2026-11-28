@@ -442,6 +442,10 @@ impl HostPipeline {
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
+        // The dirty table's and the dirty bitmap's parameters
+        // (`crate::dirty`): one pair for all stages, which share the heap
+        // and the list.
+        let mut dirty: [Option<u32>; 2] = [None, None];
         for &(shader, visibility) in &stages {
             let t = &shader.translated()?.host;
             let mut stage = Stage {
@@ -485,6 +489,24 @@ impl HostPipeline {
             ] {
                 for &slot in slots {
                     let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
+                    if slot == victory_shader::emit::SLOT_DIRTY && kind != D3D12_ROOT_PARAMETER_TYPE_CBV {
+                        let at = *dirty[usize::from(uav)].get_or_insert_with(|| {
+                            params.push(D3D12_ROOT_PARAMETER1 {
+                                ParameterType: kind,
+                                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                                        ShaderRegister: u32::from(slot),
+                                        RegisterSpace: ROOT_CBV_SPACE,
+                                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                                    },
+                                },
+                                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                            });
+                            params.len() as u32 - 1
+                        });
+                        out.push((slot, at));
+                        continue;
+                    }
                     // Ours, not the title's, stay root descriptors: the
                     // table of strides, the directory of title memory by
                     // address and its fault notes, the marks of heap slots
@@ -492,8 +514,10 @@ impl HostPipeline {
                     let ours = if uav {
                         slot == victory_shader::emit::SLOT_FAULTS
                             || slot == victory_shader::emit::SLOT_HEAP_MARKS
+                            || slot == victory_shader::emit::SLOT_DIRTY
                     } else {
-                        slot == victory_shader::emit::SLOT_STRIDES
+                        slot == victory_shader::emit::SLOT_DIRTY
+                            || slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_VIEWS
                             || slot == victory_shader::emit::SLOT_WORDS
                             || slot == victory_shader::emit::SLOT_MEMORY
@@ -562,6 +586,25 @@ impl HostPipeline {
                 });
             }
             bound.push(stage);
+        }
+        if dirty.iter().any(Option::is_some) {
+            // 64 dwords at most: the marks' four may be what does not fit.
+            let cost: u32 = params
+                .iter()
+                .map(|p| match p.ParameterType {
+                    // SAFETY: the union member of that type.
+                    D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => unsafe { p.Anonymous.Constants.Num32BitValues },
+                    D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
+                    _ => 2,
+                })
+                .sum();
+            if cost > 64 {
+                tracing::warn!(
+                    cost,
+                    shaders = ?shaders,
+                    "a root signature with the dirty pages' table and bitmap (VICTORY_DIRTY_BITMAP=1) takes more than 64 dwords"
+                );
+            }
         }
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
