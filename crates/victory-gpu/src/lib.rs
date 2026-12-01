@@ -22,18 +22,23 @@ mod capture;
 #[cfg(windows)]
 mod compose;
 pub mod console;
+mod gpu_detile; // detiling on the card (VICTORY_GPU_DETILE, step 1: the shader)
+pub mod lazy; // VICTORY_COMMIT_ON_TOUCH=1: title memory committed when first touched
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 mod copystep; // (coder W) VICTORY_REFRESH_ACCOUNT=1 (per-copy refresh account)
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]
-mod cores;
+pub mod cores;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;
+// DLSS/FSR work recorded into a title list in place of its FidelityFX upscaling (ported from foxhound)
+#[cfg(windows)]
+mod external;
 pub mod fence;
 pub mod frame;
 pub mod chunks; // (fox port A) F21 arena chunk meter (VICTORY_CHUNK_METER)
@@ -45,8 +50,10 @@ pub mod hlehooks; // (fox port A) runtime notes with no fox GPU function yet (ti
 #[cfg(windows)] pub mod shell; // (fox port A) caption text and the game's logo icons
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 mod holders; // (fox F) VICTORY_HOLDERS: which buffer of ours lies where in the PC's memory
+#[cfg(windows)]
+mod memline; // (#163) the -Diag memory line, in every build
 #[cfg(windows)]
 mod heap_marks;
 #[cfg(windows)]
@@ -85,6 +92,14 @@ mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
 #[cfg(windows)]
+mod dxr;
+#[cfg(windows)]
+#[allow(dead_code)] // (#127) nothing calls the build from the game path yet
+mod dxr_build;
+#[cfg(windows)]
+#[allow(dead_code)] // (#127 DXR-3) nothing dispatches the kernel from the game path yet
+mod dxr_trace;
+#[cfg(windows)]
 mod memory;
 #[cfg(windows)]
 mod shadow;
@@ -100,6 +115,10 @@ mod tiles;
 #[cfg(windows)]
 pub mod tiled;
 pub mod signature;
+// NVIDIA DLSS Super Resolution / Frame Generation and FSR 3 frame generation (ported from foxhound;
+// VICTORY_DLSS / VICTORY_FRAMEGEN / VICTORY_FSR_FRAMEGEN, all off by default)
+#[cfg(windows)]
+pub mod streamline;
 mod switch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;

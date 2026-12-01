@@ -23,11 +23,20 @@ static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn allocation_error(error: &windows::core::Error) {
     if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
         RETRY_UPLOAD_AT.fetch_max(crate::host::coarse_ms().saturating_add(500), Ordering::Relaxed);
+        OUT_OF_MEMORY.set(true);
     }
 }
 
 thread_local! {
     static STAGING_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// (Kryogenik 7c, Whiplash) This thread was refused memory since [`take_out_of_memory`].
+    static OUT_OF_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// (Ported from Kryogenik 7c, after Whiplash NVIDIA) Whether this thread was
+/// refused memory ([`allocation_error`]) since the last call.
+pub(crate) fn take_out_of_memory() -> bool {
+    OUT_OF_MEMORY.replace(false)
 }
 
 pub(crate) fn note_staging_deferred() {
@@ -83,11 +92,22 @@ pub(crate) fn admit_texture_pass(bake: bool) -> bool {
 /// (reusing existing free ranges in already-committed pool blocks stays open
 /// whenever `admit_texture_pass` is true).
 pub(crate) fn allow_staging_growth(bake: bool) -> bool {
+    #[cfg(test)]
+    if GROWTH_IN_TEST.get() {
+        return true;
+    }
     let now = crate::host::coarse_ms();
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
     has_growth_reserve(sample_commit(now), bake)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Growth allowed on this thread, whatever commit the PC has free: a test
+    /// of what is done with it is no test of the PC (#98).
+    pub(crate) static GROWTH_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub(crate) fn limited_host_ram() -> bool {

@@ -81,7 +81,13 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 record[0] = 0;
                 record[1] = 0;
             }
-            record[1] = min(record[1], (1u << 26) / max(record[0], 1u));
+            uint kept = min(record[1], (1u << 26) / max(record[0], 1u));
+            // Diagnostics (#75): draws whose last instances this cuts.
+            if (kept < record[1]) {
+                uint told;
+                budget.InterlockedAdd(20, 1, told);
+            }
+            record[1] = kept;
             cost = record[0] * record[1];
         } else if (kind == 2) {
             uint3 g = uint3(record[0], record[1], record[2]);
@@ -100,8 +106,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 record[2] = 0;
             }
             asked = record[0];
-            record[1] = min(record[1], 1u);
-            record[2] = min(record[2], 1u);
+            // MESH_X (`super::mesh_x`): y and z are not read where groups are asked
+            // (the title leaves them 0 in some records it means to run).
+            bool x_only = MESH_X != 0 && record[0] != 0u;
+            record[1] = x_only ? 1u : min(record[1], 1u);
+            record[2] = x_only ? 1u : min(record[2], 1u);
             cost = record[0] * record[1] * record[2] * 128u;
         }
         cost *= job.x >> 16;

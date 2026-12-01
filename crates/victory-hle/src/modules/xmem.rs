@@ -54,6 +54,14 @@ static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
 /// less `XMemFreePhysicalPages`): its own memory, as a console counts it.
 static TITLE_PAGES: AtomicUsize = AtomicUsize::new(0);
 
+/// (#139) `VICTORY_WATCH_TITLE_AT=1`, default off: write-watch reservations at
+/// an address the title chose, not only those at an address of ours.
+fn watch_title_at() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("VICTORY_WATCH_TITLE_AT").is_some_and(|v| v == "1"));
+    *ON
+}
+
 fn title_used_is_process() -> bool {
     static PROCESS: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var("VICTORY_TITLE_USED").is_ok_and(|v| v.trim() == "process"));
@@ -151,6 +159,22 @@ pub extern "system" fn XMemVirtualAlloc(
             kind |= MEM_WRITE_WATCH;
         }
     }
+    // (`VICTORY_COMMIT_ON_TOUCH`) A big allocation asked committed is only
+    // reserved: its blocks are committed when first touched (`victory_gpu::lazy`).
+    let lazy = victory_gpu::lazy::on()
+        && constrained
+        && !placeholder
+        && kind & MEM_COMMIT != 0
+        && size >= victory_gpu::lazy::min_bytes();
+    if lazy {
+        kind &= !MEM_COMMIT;
+    }
+    if constrained {
+    } else if kind & MEM_RESERVE != 0 && kind & MEM_RESERVE_PLACEHOLDER == 0 && watch_title_at() {
+        // (#139) A new reservation at an address the title chose: watched too, so its
+        // copies refresh only the written pages (a commit inside one keeps the reservation's).
+        kind |= MEM_WRITE_WATCH;
+    }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
     let at = unsafe {
@@ -195,6 +219,9 @@ pub extern "system" fn XMemVirtualAlloc(
     // reservation of the title's is a stretch of the tiled image.
     if base.is_null() && !at.is_null() && kind & MEM_RESERVE_PLACEHOLDER == 0 {
         victory_gpu::tiled::reserved(at as usize, size);
+    }
+    if lazy && !at.is_null() {
+        victory_gpu::lazy::reserve(at as usize, size, protect);
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
@@ -263,6 +290,10 @@ pub extern "system" fn XMemVirtualQuery(
             return 0;
         }
         let info = &mut *out;
+        // (`VICTORY_COMMIT_ON_TOUCH`) Committed as far as the title knows.
+        if info.host.State != MEM_COMMIT && victory_gpu::lazy::covers(address as usize) {
+            info.host.State = MEM_COMMIT;
+        }
         info.flags = if info.host.State == MEM_COMMIT {
             GRAPHICS
         } else {
@@ -2526,7 +2557,7 @@ mod map_runs {
     pub(super) fn apply() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         #[cfg(test)]
-        if APPLY.load(Relaxed) {
+        if APPLY.with(std::cell::Cell::get) {
             return !BROKEN.load(Relaxed);
         }
         *ON.get_or_init(|| {
@@ -2539,7 +2570,10 @@ mod map_runs {
     }
 
     #[cfg(test)]
-    pub(super) static APPLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    thread_local! {
+        /// (Tests) Runs mapped on this thread alone: the other tests' copies map as before.
+        pub(super) static APPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
     static BROKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     /// (`=1`) Since the last line: runs mapped as one view, their pages;
     /// placeholders joined for them; checks made, pages checked, failed.
@@ -2739,6 +2773,46 @@ mod map_runs {
         }
     }
 
+    /// For the meter's line.
+    pub(super) fn line() -> String {
+        if !on() {
+            return String::new();
+        }
+        let s: Vec<u64> = STATS.iter().map(|a| a.swap(0, Relaxed)).collect();
+        let standing = RUNS.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let a: Vec<u64> = APPLIED.iter().map(|x| x.swap(0, Relaxed)).collect();
+        let applied = if apply() || BROKEN.load(Relaxed) {
+            format!(
+                " | runs mapped as one view (VICTORY_MAP_RUNS=1{}): {} runs of {} pages, {} placeholders joined for them; checks {} of {} pages, {} failed",
+                if BROKEN.load(Relaxed) { ", OFF after a failed check" } else { "" },
+                a[0],
+                a[1],
+                a[2],
+                a[3],
+                a[4],
+                a[5]
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "; runs (VICTORY_MAP_RUNS): page mapping copies {} of {} pages would be {} runs ({} pages in runs of two or more); \
+             system calls {} page by page, about {} with runs ({:.1} and {:.1} a call); later changes of a run's pages: {} whole, {} cutting it; \
+             runs standing {}",
+            s[CALLS],
+            s[PAGES],
+            s[RUNS_MAPPED],
+            s[IN_RUNS],
+            s[SYS_NOW],
+            s[SYS_RUNS],
+            s[SYS_NOW] as f64 / s[CALLS].max(1) as f64,
+            s[SYS_RUNS] as f64 / s[CALLS].max(1) as f64,
+            s[WHOLE],
+            s[CUT],
+            standing,
+        ) + &applied
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -2799,7 +2873,7 @@ mod map_runs {
             use super::super::{XMemAllocatePhysicalPages, XMemFreePhysicalPages, XMemMapPhysicalPages, XMemVirtualAlloc};
             let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
             FORCED.store(true, Relaxed);
-            APPLY.store(true, Relaxed);
+            APPLY.with(|a| a.set(true));
             const N: usize = 24;
             let (mut pages, mut given) = (vec![0usize; N], N);
             assert_eq!(XMemAllocatePhysicalPages(0, &mut given, pages.as_mut_ptr()), 1);
@@ -2857,7 +2931,7 @@ mod map_runs {
             assert!(super::super::physical().views.range(b..b + N * PAGE).next().is_none());
             assert_eq!(XMemMapPhysicalPages(a as *mut _, N, std::ptr::null()) as usize, a);
             assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
-            APPLY.store(false, Relaxed);
+            APPLY.with(|a| a.set(false));
             FORCED.store(false, Relaxed);
         }
 
@@ -2872,46 +2946,6 @@ mod map_runs {
             let runs = RUNS.lock().unwrap().clone();
             assert_eq!(runs.into_iter().collect::<Vec<_>>(), vec![(0x10_0000, 3 * PAGE), (0x10_0000 + 4 * PAGE, 4 * PAGE)]);
         }
-    }
-
-    /// For the meter's line.
-    pub(super) fn line() -> String {
-        if !on() {
-            return String::new();
-        }
-        let s: Vec<u64> = STATS.iter().map(|a| a.swap(0, Relaxed)).collect();
-        let standing = RUNS.lock().unwrap_or_else(|e| e.into_inner()).len();
-        let a: Vec<u64> = APPLIED.iter().map(|x| x.swap(0, Relaxed)).collect();
-        let applied = if apply() || BROKEN.load(Relaxed) {
-            format!(
-                " | runs mapped as one view (VICTORY_MAP_RUNS=1{}): {} runs of {} pages, {} placeholders joined for them; checks {} of {} pages, {} failed",
-                if BROKEN.load(Relaxed) { ", OFF after a failed check" } else { "" },
-                a[0],
-                a[1],
-                a[2],
-                a[3],
-                a[4],
-                a[5]
-            )
-        } else {
-            String::new()
-        };
-        format!(
-            "; runs (VICTORY_MAP_RUNS): page mapping copies {} of {} pages would be {} runs ({} pages in runs of two or more); \
-             system calls {} page by page, about {} with runs ({:.1} and {:.1} a call); later changes of a run's pages: {} whole, {} cutting it; \
-             runs standing {}",
-            s[CALLS],
-            s[PAGES],
-            s[RUNS_MAPPED],
-            s[IN_RUNS],
-            s[SYS_NOW],
-            s[SYS_RUNS],
-            s[SYS_NOW] as f64 / s[CALLS].max(1) as f64,
-            s[SYS_RUNS] as f64 / s[CALLS].max(1) as f64,
-            s[WHOLE],
-            s[CUT],
-            standing,
-        ) + &applied
     }
 }
 
@@ -4458,6 +4492,7 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
+        victory_gpu::lazy::released(address as usize, size);
     }
     // SAFETY: the title's own arguments.
     unsafe { VirtualFree(address, size, kind) }
@@ -4575,8 +4610,12 @@ mod tests {
 
     #[test]
     fn transfers_shrink_the_title_budget() {
+        // A page held: "used" is the title's pages, none if no other test holds one.
+        let (mut page, mut n) = ([0usize; 1], 1);
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, page.as_mut_ptr()), 1);
         let mut before = WorkingSet::default();
         assert_eq!(XMemGetWorkingSetStatistics(0x2000_0001, &mut before), 1);
+        assert_eq!(XMemFreePhysicalPages(1, page.as_ptr()), 1);
         assert!(before.title_used > 0);
         assert_eq!(XMemTransferMemory(0, 128 * MIB - 1), 1);
         assert_eq!(XMemTransferMemory(2, MIB), 0, "no tools memory");
@@ -4702,7 +4741,7 @@ mod tests {
         soft::test_mode(soft::COPIES);
         let mut pages = [0usize; 2];
         let mut n = 2;
-        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_ptr().cast_mut()), 1);
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
         let reserve = |pages: usize| XMemVirtualAlloc(std::ptr::null_mut(), pages * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
         let (pool, gpu) = (reserve(2), reserve(3));
         assert!(!pool.is_null() && !gpu.is_null());
@@ -4779,7 +4818,7 @@ mod tests {
         soft::test_mode(soft::VERIFY);
         let mut pages = [0usize; 1];
         let mut n = 1;
-        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_ptr().cast_mut()), 1);
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
         let reserve = || XMemVirtualAlloc(std::ptr::null_mut(), PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
         let (pool, gpu) = (reserve(), reserve());
         assert_eq!(XMemMapPhysicalPages(pool, 1, pages.as_ptr()), pool);

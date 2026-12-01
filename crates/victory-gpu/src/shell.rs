@@ -121,6 +121,21 @@ pub fn display_name() -> Option<&'static str> {
     NAME.get_or_init(|| display_name_in(manifest()?)).as_deref()
 }
 
+/// Draws per frame of the last caption interval (whole draws), for the
+/// input side: menus and loading screens draw a few hundred at most, the
+/// world thousands (mouse look lets the cursor go in menus).
+static RECENT_DRAWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Notes the draws per frame the caption shows.
+pub fn note_draws(draws: f64) {
+    RECENT_DRAWS.store(draws.clamp(0.0, u32::MAX as f64) as u32, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// [`note_draws`]' last value (0 before the first caption).
+pub fn recent_draws() -> u32 {
+    RECENT_DRAWS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The window's caption: product, game, frame rate and time per frame
 /// over the last interval (`fps` 0: no frame was presented in it), draws
 /// per frame. The game's field is left out when there is no name.
@@ -183,7 +198,7 @@ pub fn present_maybe<R>(do_not_wait: u32, present: impl FnOnce(u32) -> R) -> Opt
     match present_skip() {
         0 => Some(present(0)),
         1 => None,
-        n => (PRESENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % n == 0).then(|| present(do_not_wait)),
+        n => PRESENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(n).then(|| present(do_not_wait)),
     }
 }
 
@@ -444,8 +459,8 @@ mod tests {
     #[test]
     fn the_caption_says_frame_rate_and_time_per_frame() {
         assert_eq!(
-            caption("Grand Theft Auto VI", 8.9, 4225.4),
-            "DILIH | Grand Theft Auto VI | 8.9 FPS | 112.4 ms | 4225 draws"
+            caption("Example Game", 8.9, 4225.4),
+            "DILIH | Example Game | 8.9 FPS | 112.4 ms | 4225 draws"
         );
         assert_eq!(
             caption("Americas", 25.0, 10.0),
@@ -472,12 +487,12 @@ mod tests {
     fn the_manifest_names_the_game_and_its_logos() {
         let text = "\u{feff}<?xml version=\"1.0\"?>\n<Game configVersion=\"1\">\n\
             <!-- <ShellVisuals DefaultDisplayName=\"Old\" /> -->\n\
-            <ShellVisuals DefaultDisplayName=\"Grand Theft Auto VI\" \
-            PublisherDisplayName=\"Rockstar Games\" Square150x150Logo=\"xbs_logo_150.png\" \
+            <ShellVisuals DefaultDisplayName=\"Example Game\" \
+            PublisherDisplayName=\"Example Publisher\" Square150x150Logo=\"xbs_logo_150.png\" \
             Square44x44Logo='xbs_logo_44.png' Description=\"A &amp; B\" StoreLogo=\"\" />\n</Game>";
         assert_eq!(
             display_name_in(text).as_deref(),
-            Some("Grand Theft Auto VI")
+            Some("Example Game")
         );
         assert_eq!(
             shell_visual(text, "Square44x44Logo").as_deref(),
@@ -489,10 +504,10 @@ mod tests {
         assert_eq!(shell_visual(text, "Square480x480Logo"), None, "absent");
         let renamed = text.replace(
             "<ShellVisuals ",
-            "<ShellVisuals OverrideDisplayName=\"GTA VI\" ",
+            "<ShellVisuals OverrideDisplayName=\"Example\" ",
         );
-        assert_eq!(display_name_in(&renamed).as_deref(), Some("GTA VI"));
-        let resource = text.replace("Grand Theft Auto VI", "ms-resource:Name");
+        assert_eq!(display_name_in(&renamed).as_deref(), Some("Example"));
+        let resource = text.replace("Example Game", "ms-resource:Name");
         assert_eq!(display_name_in(&resource), None);
         // UTF-16 with its mark, as some manifests are saved.
         let wide: Vec<u8> = [0xff, 0xfe]
@@ -505,7 +520,7 @@ mod tests {
             .collect();
         assert_eq!(
             display_name_in(&decode(&wide)).as_deref(),
-            Some("Grand Theft Auto VI")
+            Some("Example Game")
         );
     }
 

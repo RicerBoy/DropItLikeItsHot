@@ -972,6 +972,18 @@ const TABLED_READ: u32 = 1 << 31;
 pub(crate) static TABLED_WRITES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// (Ported from Kryogenik 7c, after Whiplash NVIDIA; `VICTORY_TABLED_REREAD`,
+/// off unless set; `-Whip` sets it) Whether a table read of a slot the queue
+/// holds takes it out also when the slot was read through a table before in
+/// the same frame (off: once a frame, as before).
+fn tabled_reread() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_TABLED_REREAD"))
+}
+
+/// Since the start: slots [`tabled_reread`] took out of the queue.
+pub(crate) static TABLED_REREADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Whether slots draws read through tables leave the queue of textures
 /// picked by index; `VICTORY_TABLED_TEXTURES=1` keeps them in it as
 /// before.
@@ -1160,6 +1172,29 @@ pub(crate) fn queue_marks_line(frames: f64) {
     );
 }
 
+/// `VICTORY_PARK_UNMAPPED=1` (default off): a slot whose texture's memory
+/// was found unmapped [`PARK_LOOKS`] looks in a row leaves the texture
+/// queue until that memory is mapped ([`TextureQueue::away`]). Each pass
+/// walks the whole queue, and such slots (views of textures streamed out,
+/// or never streamed in) were kept and looked at every few seconds for the
+/// rest of the run, so the walk grew over a session (issue #86). Off by
+/// default: memory mapped with nothing to tell of it
+/// ([`remapped`]), or told while no pass took the ranges for long, would
+/// leave such a texture missing until its slot is written again.
+fn park_unmapped() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PARK_UNMAPPED").is_some_and(|v| v == "1"))
+}
+
+/// (`VICTORY_PARK_UNMAPPED`) Looks in a row that found a slot's memory
+/// unmapped before it leaves the queue: by then it waits the longest
+/// between looks (`most`, 16-256 frames), some seconds.
+const PARK_LOOKS: u8 = 8;
+
+/// (`VICTORY_PARK_UNMAPPED`) Slots that left the texture queue so, since
+/// the start.
+pub(crate) static PARKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The queue of title slots whose texture view waits to be brought up to
 /// date for shaders that pick textures by index: which are due, and in
 /// which order (no host heap needed, so it is tested without one).
@@ -1332,6 +1367,25 @@ impl TextureQueue {
             w.due = frame + (1u64 << w.looks.min(16)).min(most.max(1));
             w.looks = w.looks.saturating_add(1);
         }
+    }
+
+    /// Slot `index`'s memory is not mapped: as [`TextureQueue::later`],
+    /// but with `park` one found so [`PARK_LOOKS`] times in a row leaves
+    /// the queue, and is put back by the mapping of its memory
+    /// ([`HostHeap::texture_slots_remapped`]) or a write of the slot.
+    /// Returns whether it left. (With nothing of it uploaded in part, only
+    /// this adds to `looks`, after a write's 0 or a recheck's 1.)
+    fn away(&mut self, index: u32, write: u64, frame: u64, most: u64, park: bool) -> bool {
+        let parked = park
+            && self
+                .same(index, write)
+                .is_some_and(|w| w.mapped == 0 && w.looks >= PARK_LOOKS + u8::from(w.checked.2 != 0));
+        if parked {
+            self.take_out(index);
+        } else {
+            self.later(index, write, frame, most);
+        }
+        parked
     }
 
     /// The card has no room for the host copy slot `index` needs: it is
@@ -1898,7 +1952,6 @@ impl HostHeap {
             )
         };
         tracing::debug!(count, sampler, "host descriptor heap");
-        #[cfg(feature = "diagnostics")]
         crate::holders::region(cpu, u64::from(size) * u64::from(step), if sampler { "sampler heap, CPU side" } else { "view heap, CPU side" });
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
@@ -2224,6 +2277,30 @@ impl HostHeap {
     pub(crate) fn texture_slot_later(&self, index: u32, write: u64, frame: u64, most: u64) {
         let mut textures = self.queue();
         textures.later(index, write, frame, most);
+    }
+
+    /// Title slot `index`'s memory is not mapped: see
+    /// [`TextureQueue::away`]. Only a slot in the spans leaves, as the
+    /// mapping finds only those: `spanned` says only "may" (a view a draw
+    /// made that clashes with others is left out of `placed`), so `placed`
+    /// itself is asked.
+    pub(crate) fn texture_slot_away(&self, index: u32, write: u64, frame: u64, most: u64) {
+        let in_spans = || {
+            self.spanned.0.get(index as usize / 64).is_some_and(|w| {
+                w.load(std::sync::atomic::Ordering::Acquire) & (1u64 << (index % 64)) != 0
+            }) && self.placed.lock().unwrap_or_else(|e| e.into_inner()).by_slot.contains_key(&index)
+        };
+        let park = park_unmapped() && in_spans();
+        if self.queue().away(index, write, frame, most, park) {
+            let n = PARKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(
+                    parked_so_far = n,
+                    slot = index,
+                    "a texture slot whose memory stays unmapped leaves the queue until it is mapped (VICTORY_PARK_UNMAPPED=1)"
+                );
+            }
+        }
     }
 
     /// See [`TextureQueue::hold`].
@@ -2987,6 +3064,16 @@ impl HostHeap {
                     TABLED_WRITES[1].fetch_add(1, Relaxed);
                 }
             }
+        } else if tabled_out() && tabled_reread() && self.queued(index) != Some(false) {
+            // (Kryogenik 7c, Whiplash `VICTORY_TABLED_REREAD`) Read again in the
+            // frame of its first read, and queued since that read (the title
+            // wrote it again): this draw brought it up to date too, so the
+            // pass over textures picked by index need not.
+            let mut textures = self.queue();
+            if textures.take_out(index) {
+                TABLED_WRITES[1].fetch_add(1, Relaxed);
+                TABLED_REREADS.fetch_add(1, Relaxed);
+            }
         }
     }
 
@@ -3246,7 +3333,7 @@ impl HostHeap {
         self.make_listed_in(recording, words, index, Some(batch))
     }
 
-    fn make_listed_in(&self, recording: u64, words: [u32; 3], index: u32, mut batch: Option<&mut CopyBatch>) -> Option<Listed> {
+    fn make_listed_in(&self, recording: u64, words: [u32; 3], index: u32, batch: Option<&mut CopyBatch>) -> Option<Listed> {
         if self.sampler {
             return None;
         }
@@ -3282,7 +3369,7 @@ impl HostHeap {
             let at = views.made.get(&words)?.at;
             let (slot0, slot1) = (views.slot(at), views.slot(at + 1));
             let made = views.made.get_mut(&words)?;
-            match batch.as_deref_mut() {
+            match batch {
                 None => {
                     self.copy_from(index, slot0);
                     if made.twin && twins {
@@ -3795,6 +3882,19 @@ impl HostHeap {
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
+            // (Kryogenik 7c, Whiplash, `VICTORY_TEXTURE_RETRY`) A texture the card had no
+            // memory for (`crate::resource::retrying`): the slot is not noted as made from
+            // this record, so the next ask makes it again.
+            let retry = !later
+                && kept.is_none()
+                && match &view {
+                    View::Shader(resource, _) => crate::resource::retrying(*resource as crate::object::This),
+                    _ => placed_texture(&view)
+                        .is_some_and(|p| matches!(p, View::Shader(r, _) if crate::resource::retrying(r as crate::object::This))),
+                };
+            if retry {
+                self.made.set(index, 0);
+            }
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
             }
@@ -4497,6 +4597,8 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     if !allowed || DEPTH_FORMATS.iter().any(|&(typed, _)| typed == own) {
         if unordered {
             crate::resource::DEPTH_UNORDERED[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            crate::resource::SHADOW_PATHS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         once!(
             unordered,
@@ -4724,7 +4826,7 @@ fn make_twinned(
                 if crate::resource::e5_alpha_one() && crate::resource::e5_stand_in(resource) {
                     match &mut desc {
                         Some(d) => {
-                            d.Shader4ComponentMapping = 0 | 1 << 3 | 2 << 6 | 5 << 9 | 1 << 12;
+                            d.Shader4ComponentMapping = (1 << 3) | 2 << 6 | 5 << 9 | 1 << 12;
                             crate::resource::E5_VIEWS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
                         None => {
@@ -5904,7 +6006,12 @@ mod tests {
             return; // no host GPU here
         };
         let memory = vec![0u64; 1 << 13];
-        let start = (memory.as_ptr() as u64).next_multiple_of(4096);
+        let mut start = (memory.as_ptr() as u64).next_multiple_of(4096);
+        // The copy is the 4 MiB window around it: 8 bytes past `start` must be
+        // off a 456-byte element of the window too (1 page in 57 is on one).
+        if (start % (4 << 20) + 8).is_multiple_of(456) {
+            start += 4096;
+        }
         // SAFETY: a plain CPU-side heap of one view.
         let cpu: ID3D12DescriptorHeap = unsafe {
             host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -6006,6 +6113,38 @@ mod tests {
         q.written(98, 14, 16, false);
         assert!(!q.due(15, 100).iter().any(|d| d.0 == 98));
         assert!(q.due(16, 100).iter().any(|d| d.0 == 98));
+    }
+
+    /// (`VICTORY_PARK_UNMAPPED`) A slot whose memory stays unmapped leaves
+    /// the queue after [`PARK_LOOKS`] looks, and only then, and only with
+    /// parking on; a mapping of its memory puts it back.
+    #[test]
+    fn slots_whose_memory_stays_unmapped_leave_the_queue_when_parked() {
+        let mut q = TextureQueue::default();
+        q.written(3, 1, 0, false);
+        q.written(4, 1, 0, false);
+        let write = |q: &TextureQueue, index: u32| q.slots[&index].write;
+        let (w3, w4) = (write(&q, 3), write(&q, 4));
+        for _ in 0..PARK_LOOKS {
+            assert!(!q.away(3, w3, 1, 4, true));
+            assert!(!q.away(4, w4, 1, 4, false));
+        }
+        // Without parking: kept, as `later` keeps it.
+        assert!(!q.away(4, w4, 1, 4, false) && q.slots.contains_key(&4));
+        // A stale write number does nothing.
+        assert!(!q.away(3, w3 + 100, 1, 4, true) && q.slots.contains_key(&3));
+        assert!(q.away(3, w3, 1, 4, true) && !q.slots.contains_key(&3));
+        // Its memory mapped: due again from the next frame.
+        q.changed(3, 50, 51);
+        assert!(!q.due(50, 100).iter().any(|d| d.0 == 3));
+        assert!(q.due(51, 100).iter().any(|d| d.0 == 3));
+        // One rechecked (looks 1) needs as many unmapped looks.
+        let w3 = write(&q, 3);
+        q.recheck(3, w3, 60, (0x1000, 0x1000), 7, 0, 55);
+        for _ in 0..PARK_LOOKS {
+            assert!(!q.away(3, w3, 60, 4, true));
+        }
+        assert!(q.away(3, w3, 60, 4, true));
     }
 
     /// Slots held back for lack of room on the card are not handed out

@@ -113,6 +113,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         uint count = want.x;
         uint instances = min(want.y, (1u << 26) / max(count, 1u));
+        // Diagnostics (#75): draws whose last instances this cuts.
+        if (instances < want.y) {
+            uint told;
+            budget.InterlockedAdd(20, 1, told);
+        }
         cost = count * instances;
         draw_counts = uint2(count, instances);
     } else if (active && kind == 2) {
@@ -136,7 +141,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             g = uint3(0, 0, 0);
         }
         asked = g.x;
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+        // MESH_X (`mesh_x`): y and z are not read, as the console does not (the title leaves
+        // them 0 in some records it means to run).
+        // (A record with no groups is clamped as before: it runs nothing either way.)
+        bool x_only = MESH_X != 0 && g.x != 0u;
+        g = uint3(min(g.x, 65535u), x_only ? 1u : min(g.y, 1u), x_only ? 1u : min(g.z, 1u));
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
@@ -231,9 +240,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 }
 "#;
 
-struct Clamp {
-    root: ID3D12RootSignature,
-    pso: ID3D12PipelineState,
+pub(crate) struct Clamp {
+    pub(crate) root: ID3D12RootSignature,
+    pub(crate) pso: ID3D12PipelineState,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -283,13 +292,19 @@ fn widest(amd: bool) -> u32 {
 
 /// Whether `device` is an AMD card's.
 pub(crate) fn amd(device: &ID3D12Device) -> bool {
+    vendor(device) == Some(0x1002)
+}
+
+/// The PCI vendor of the device's adapter (0x1002 AMD, 0x10DE NVIDIA).
+pub(crate) fn vendor(device: &ID3D12Device) -> Option<u32> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
     // SAFETY: plain queries.
     unsafe {
         CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
             .and_then(|a| a.GetDesc1())
-            .is_ok_and(|d| d.VendorId == 0x1002)
+            .ok()
+            .map(|d| d.VendorId)
     }
 }
 
@@ -301,12 +316,21 @@ fn rest() -> u32 {
     u32::from(std::env::var("VICTORY_INDIRECT_REST").is_ok_and(|v| v == "1"))
 }
 
+/// (Ported from Kryogenik 4x, after LloydNicholson/VIctory-Linux b9f8f3a, GPL-3.0-or-later;
+/// also eikkapine victory-amd 803a301c's `MESH_ONE_DIM`) Whether an indirect mesh record runs
+/// as `(x, 1, 1)` whatever its y and z hold, as a direct mesh dispatch does here
+/// (`crate::draw`) and as the console runs them: its mesh dispatches are one-dimensional.
+/// Records the title leaves as `[n, 0, 0]` ran empty under `min(y, 1)` (elsewhere: the near
+/// ground's terrain tiles - grey sand, black ground - and trees and props popping in and out).
+/// On unless `VICTORY_MESH_X_ONLY=0`.
+pub(crate) fn mesh_x() -> u32 {
+    u32::from(std::env::var("VICTORY_MESH_X_ONLY").map_or(true, |v| v != "0"))
+}
+
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    #[cfg(feature = "diagnostics")]
-    let batched = source == batch::SOURCE;
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    let source = &format!("#define WIDEST {}u\n#define REST {}\n#define MESH_X {}\n{source}", widest(amd(device)), rest(), mesh_x());
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -648,11 +672,11 @@ void main() {
 }
 "#;
 
-    struct WarpHarness {
-        device: ID3D12Device,
+    pub(crate) struct WarpHarness {
+        pub(crate) device: ID3D12Device,
         queue: ID3D12CommandQueue,
         allocator: ID3D12CommandAllocator,
-        list: ID3D12GraphicsCommandList,
+        pub(crate) list: ID3D12GraphicsCommandList,
         fence: ID3D12Fence,
         submitted: u64,
         event: HANDLE,
@@ -674,7 +698,7 @@ void main() {
     }
 
     impl WarpHarness {
-        fn new() -> Option<Self> {
+        pub(crate) fn new() -> Option<Self> {
             Self::on(true)
         }
 
@@ -729,7 +753,7 @@ void main() {
         }
 
         /// CPU-mapped L0 write-back buffer matching `Shadow`'s heap type.
-        fn shared_buffer(&self, size: u64) -> (ID3D12Resource, *mut u8, u64) {
+        pub(crate) fn shared_buffer(&self, size: u64) -> (ID3D12Resource, *mut u8, u64) {
             let heap = D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_CUSTOM,
                 CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -829,7 +853,7 @@ void main() {
             sig.unwrap()
         }
 
-        fn submit_and_wait(&mut self) {
+        pub(crate) fn submit_and_wait(&mut self) {
             self.submitted += 1;
             // SAFETY: closing, executing, waiting on fence, and resetting our list.
             unsafe {
@@ -847,7 +871,7 @@ void main() {
         }
     }
 
-    fn compile_cs(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+    pub(crate) fn compile_cs(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
         let mut code: Option<ID3DBlob> = None;
         // SAFETY: source and entry names outlive `D3DCompile`.
         unsafe {
@@ -2414,7 +2438,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         // SAFETY: mapped buffers have sufficient capacity.
         unsafe {
             std::ptr::copy_nonoverlapping(initial_src.as_ptr(), src_ptr, total_bytes);
-            (budget_ptr as *mut u32).write_volatile(0);
+            std::ptr::write_bytes(budget_ptr, 0, 24);
             std::ptr::write_bytes(readback_ptr, 0, total_bytes);
         }
 
@@ -2443,17 +2467,19 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         warp.submit_and_wait();
 
         // SAFETY: GPU work completed.
-        let (spent, after_src, out_words) = unsafe {
+        let (spent, cut, after_src, out_words) = unsafe {
             let spent = (budget_ptr as *const u32).read_volatile();
+            let cut = (budget_ptr as *const u32).add(5).read_volatile();
             let after_src = std::slice::from_raw_parts(src_ptr.cast_const(), total_bytes).to_vec();
             let out_words = std::slice::from_raw_parts(
                 readback_ptr.cast::<u32>().cast_const(),
                 total_bytes / 4,
             )
             .to_vec();
-            (spent, after_src, out_words)
+            (spent, cut, after_src, out_words)
         };
 
+        assert_eq!(cut, RECORDS - 1, "every draw but the empty one has its instances cut");
         assert_eq!(
             spent, BUDGET_CAP,
             "budget must saturate at BUDGET without wrapping"
@@ -2696,7 +2722,9 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             }
             sig.unwrap()
         };
-        // Three records of 65,535 x 16 groups: about half the budget each.
+        // Three records of 16,384 x 64 groups: half the budget each, so two
+        // spend all of it whether or not the one that does not fit takes the
+        // rest (`rest`, off by default).
         let Some((big, big_ptr)) = host.shared_buffer(3 * u64::from(STRIDE)) else {
             return;
         };
@@ -2709,7 +2737,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         // SAFETY: mapped buffers of these sizes; nothing runs yet.
         unsafe {
             for i in 0..3 {
-                let words = [65535u32, 16, 1];
+                let words = [16384u32, 64, 1];
                 std::ptr::copy_nonoverlapping(
                     words.as_ptr().cast::<u8>(),
                     big_ptr.add(i * STRIDE as usize),
@@ -3192,7 +3220,11 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             };
             assert_eq!(out.iter().filter(|&&v| v == 1 << 22).count(), filled, "{times} times {records}: {out:?}");
             assert!(out.iter().all(|&v| v == 0 || v == 1 << 22));
-            assert_eq!(spent, BUDGET.min((1 << 26) * times * records as u32));
+            // A job (all its executions) that does not fit takes the rest
+            // only with `rest` on; off, it takes nothing.
+            let job = (1u32 << 26) * times;
+            let fitted = job * (BUDGET / job).min(records as u32);
+            assert_eq!(spent, if rest() == 1 { BUDGET.min(job * records as u32) } else { fitted });
         }
     }
 
@@ -3428,7 +3460,6 @@ void work() {
         heap_pairs: [[Option<ID3D12DescriptorHeap>; 2]; 2],
         tables: [D3D12_GPU_DESCRIPTOR_HANDLE; 2],
         targets: [D3D12_CPU_DESCRIPTOR_HANDLE; 2],
-        depth_written: D3D12_CPU_DESCRIPTOR_HANDLE,
         depth_tested: D3D12_CPU_DESCRIPTOR_HANDLE,
         stamps: ID3D12QueryHeap,
         back: ID3D12Resource,
@@ -3736,7 +3767,6 @@ void work() {
                     heap_pairs,
                     tables,
                     targets,
-                    depth_written,
                     depth_tested,
                     stamps,
                     back,

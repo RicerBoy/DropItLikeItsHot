@@ -42,7 +42,9 @@ pub(crate) struct Pending {
     key: String,
     used: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]) or a confirmed
-    /// opening-scene / bake producer that must never sit behind cold RT shaders.
+    /// opening-scene / bake producer that must never sit behind cold RT shaders;
+    /// with `VICTORY_COMPUTE_FIRST=1`, a compute pipeline too ([`compute_first`]); with
+    /// `VICTORY_COLOUR_FIRST=1`, a colour draw over a depth pass ([`colour_first`]).
     screen: bool,
     /// Confirmed first-scene / bake producer prepared early even on a cold cache.
     scene_input: bool,
@@ -50,12 +52,16 @@ pub(crate) struct Pending {
     left_out: Option<&'static str>,
     /// (Fox P) Which of the programs left out by name ([`FAMILIES`]) it is
     /// one of, made or not: for the per-frame counters.
+    #[cfg(feature = "diagnostics")]
     pub(crate) family: Option<usize>,
     /// (Fox P, diagnostics) When it was first queued, its draws and
     /// dispatches dropped since the last report, and whether the report
     /// already follows it ([`note_dropped`]).
+    #[cfg(feature = "diagnostics")]
     queued_at: OnceLock<Instant>,
+    #[cfg(feature = "diagnostics")]
     drops: AtomicU64,
+    #[cfg(feature = "diagnostics")]
     followed: AtomicBool,
     /// (fxceless a35c557) The formats its state declares for what a draw draws into
     /// (zeros without a graphics state), and the same shaders and state for other formats
@@ -174,13 +180,19 @@ impl Pending {
         let scene_input = scene_input(&shaders);
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
-            || scene_input;
+            || scene_input
+            || (compute_first() && is_compute(&shaders))
+            || (colour_first() && graphics.as_ref().is_some_and(|g| g.over_depth()));
         let family = family(&shaders);
         let left_out = left_out(&shaders, family);
         Pending {
+            #[cfg(feature = "diagnostics")]
             family,
+            #[cfg(feature = "diagnostics")]
             queued_at: OnceLock::new(),
+            #[cfg(feature = "diagnostics")]
             drops: AtomicU64::new(0),
+            #[cfg(feature = "diagnostics")]
             followed: AtomicBool::new(false),
             formats: graphics.as_ref().map_or([0; 9], |g| g.formats()),
             variant: OnceLock::new(),
@@ -274,6 +286,37 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
     }
 }
 
+/// (#75) Whether `p`, or a variant of it for other formats, is queued and not made yet: a draw
+/// dropped for it waits on compilation, not on a refusal or a name left out.
+pub(crate) fn being_made(p: &Pending) -> bool {
+    let mut at = Some(p);
+    std::iter::from_fn(|| {
+        let q = at?;
+        at = q.variant.get().map(|v| &**v);
+        Some(q)
+    })
+    .take(65)
+    .any(|q| q.left_out.is_none() && q.made.get().is_none() && q.queue_state.load(Ordering::Relaxed) != NOT_QUEUED)
+}
+
+/// (#109) Why a draw or dispatch of `p` was dropped while not [`being_made`]: 0 left out by
+/// name, 1 its creation (or a variant's) ended without a host pipeline, 2 a host pipeline is
+/// there and the draw itself could not be set up.
+pub(crate) fn drop_kind(p: &Pending) -> usize {
+    if p.left_out.is_some() {
+        return 0;
+    }
+    let mut at = Some(p);
+    let failed = std::iter::from_fn(|| {
+        let q = at?;
+        at = q.variant.get().map(|v| &**v);
+        Some(q)
+    })
+    .take(65)
+    .any(|q| matches!(q.made.get(), Some(None)));
+    if failed { 1 } else { 2 }
+}
+
 /// The hashes of the shaders `p` is made of.
 pub(crate) fn hashes(p: &Pending) -> String {
     let hashes: Vec<&str> = p.shaders.iter().map(|s| s.hash.as_str()).collect();
@@ -304,6 +347,36 @@ fn screen_budget() -> Duration {
         let millis = std::env::var("VICTORY_SCREEN_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(10_000);
         Duration::from_millis(millis)
     })
+}
+
+/// (#75) `VICTORY_COMPUTE_FIRST=1`: compute pipelines are queued and waited for as passes
+/// over the screen are. The skinning passes are compute: one dropped while its pipeline is
+/// made leaves its characters T-posed. Off by default: a first use can hold the frame.
+fn compute_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_COMPUTE_FIRST").is_some_and(|v| v == "1");
+        tracing::info!(on, "compute pipelines queued and waited for as passes over the screen (VICTORY_COMPUTE_FIRST)");
+        on
+    })
+}
+
+/// (#86) `VICTORY_COLOUR_FIRST=1`: colour draws over a depth pass ([`GraphicsState::over_depth`],
+/// a G-buffer pass after its depth prepass) are queued and waited for as passes over the
+/// screen are. One dropped while its pipeline is made leaves its object drawn in depth and
+/// black (signs, buildings, an ATM). Off by default: a first use can hold the frame.
+fn colour_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_COLOUR_FIRST").is_some_and(|v| v == "1");
+        tracing::info!(on, "colour draws over a depth pass queued and waited for as passes over the screen (VICTORY_COLOUR_FIRST)");
+        on
+    })
+}
+
+/// Whether `shaders` are those of a compute pipeline.
+fn is_compute(shaders: &[Arc<Shader>]) -> bool {
+    matches!(shaders, [s] if s.stage == "compute")
 }
 
 /// Whether passes over the screen go before the others.
@@ -738,8 +811,7 @@ pub(crate) fn note_dropped(p: &Arc<Pending>) {
 }
 
 /// A program's name as its container carries it (`..._Wrapped`), if any.
-#[cfg(feature = "diagnostics")]
-fn program_name(container: &[u8]) -> Option<String> {
+pub(super) fn program_name(container: &[u8]) -> Option<String> {
     const END: &[u8] = b"_Wrapped";
     let at = container.windows(END.len()).position(|w| w == END)?;
     let start = container[..at]
@@ -934,6 +1006,40 @@ mod tests {
         assert_eq!(program_name(b"nothing here"), None);
     }
 
+    /// (#75) Queued and not made is "being made", for a variant too; never queued, left out
+    /// or made (refused included) is not.
+    #[test]
+    fn being_made_is_queued_and_not_made() {
+        let p = Pending::new(Vec::new(), None);
+        assert!(!being_made(&p));
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(being_made(&p));
+        let _ = p.made.set(None);
+        assert!(!being_made(&p));
+        let v = Pending::new(Vec::new(), None);
+        v.queue_state.store(REQUESTED, Ordering::Relaxed);
+        let _ = p.variant.set(Arc::new(v));
+        assert!(being_made(&p));
+        let mut q = Pending::new(Vec::new(), None);
+        q.left_out = Some("test");
+        q.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(!being_made(&q));
+    }
+
+    /// (#109) Left out, failed (a variant too) and made-but-not-run are told apart.
+    #[test]
+    fn drop_kinds() {
+        let mut q = Pending::new(Vec::new(), None);
+        q.left_out = Some("test");
+        assert_eq!(drop_kind(&q), 0);
+        let p = Pending::new(Vec::new(), None);
+        assert_eq!(drop_kind(&p), 2);
+        let v = Pending::new(Vec::new(), None);
+        let _ = v.made.set(None);
+        let _ = p.variant.set(Arc::new(v));
+        assert_eq!(drop_kind(&p), 1);
+    }
+
     #[test]
     fn pending_pipeline_is_recorded_for_the_next_launch() {
         let mut p = Pending::new(Vec::new(), None);
@@ -989,6 +1095,16 @@ mod tests {
         queue.slow_now -= 1;
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &longer));
         assert!(queue.pop(false, 1).is_none());
+    }
+
+    /// (#75) Only a compute pipeline is one for `VICTORY_COMPUTE_FIRST`.
+    #[test]
+    fn a_compute_pipeline_is_one_compute_shader() {
+        let cs = super::super::shader("compute", b"is_compute cs");
+        let ps = super::super::shader("pixel", b"is_compute ps");
+        assert!(is_compute(std::slice::from_ref(&cs)));
+        assert!(!is_compute(&[ps]));
+        assert!(!is_compute(&[]));
     }
 
     /// Passes over the screen go before all others, and workers of their own

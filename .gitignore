@@ -9,6 +9,7 @@
 
 # Build output
 /target/
+/target-*/
 /tests/fixtures/*/target/
 
 # Local configuration (contains paths to YOUR files)
@@ -85,6 +86,4 @@ game-folder.txt
 # Local run logs and profiles
 /run-*.log
 /prof-*.txt
-
-# Play-DILIH.cmd remembers the game's path here (a local path, never committed)
-/dilih-game.txt
+*.bak

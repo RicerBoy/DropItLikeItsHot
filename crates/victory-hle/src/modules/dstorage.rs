@@ -439,7 +439,7 @@ fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Re
     /// Read at a time.
     const MOST: usize = 1 << 20;
     let sector = SECTOR as u64;
-    if offset % sector == 0 && out.len() % SECTOR == 0 && out.as_ptr() as usize % SECTOR == 0 {
+    if offset.is_multiple_of(sector) && out.len().is_multiple_of(SECTOR) && (out.as_ptr() as usize).is_multiple_of(SECTOR) {
         return read_overlapped(file, out, offset);
     }
     thread_local! {
@@ -632,6 +632,9 @@ struct Lanes {
     /// running them.
     done: (u64, u64, std::time::Duration),
     refused: u64,
+    /// Since the last summary: the sum and the longest of the times
+    /// from the title's submit to a request's finish.
+    waited: (std::time::Duration, std::time::Duration),
     /// BCPack bytes written and time spent on them.
     bcpack: (u64, std::time::Duration),
     since: Option<std::time::Instant>,
@@ -691,6 +694,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     lane_now: [0; 3],
                     done: Default::default(),
                     refused: 0,
+                    waited: Default::default(),
                     bcpack: Default::default(),
                     since: None,
                 }),
@@ -878,12 +882,16 @@ fn work(scheduler: &'static Scheduler) {
 }
 
 impl Lanes {
-    /// Counts a finished request; every 5 s a debug line sums them up.
+    /// Counts a finished request; every 5 s a line sums them up.
     fn count(&mut self, job: &Job, started: std::time::Instant) {
         let (requests, bytes, busy) = &mut self.done;
         *requests += 1;
         *bytes += u64::from(job.request.destination_size);
         *busy += started.elapsed();
+        if let Some(waited) = job.note.submitted.map(|t| t.elapsed()) {
+            self.waited.0 += waited;
+            self.waited.1 = self.waited.1.max(waited);
+        }
         if job.request.options & BCPACK != 0 {
             self.bcpack.0 += u64::from(job.request.destination_size);
             self.bcpack.1 += started.elapsed();
@@ -893,7 +901,8 @@ impl Lanes {
         if elapsed.as_secs() >= 5 {
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
-            tracing::debug!(
+            let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+            tracing::info!(
                 requests = *requests,
                 mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
                 busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
@@ -902,10 +911,13 @@ impl Lanes {
                 bcpack_mb = self.bcpack.0 / 1_000_000,
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
                 waiting,
+                submit_to_done_ms_mean = format_args!("{:.1}", ms(self.waited.0) / *requests as f64),
+                submit_to_done_ms_max = format_args!("{:.1}", ms(self.waited.1)),
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
             self.done = Default::default();
+            self.waited = Default::default();
             self.bcpack = Default::default();
             self.since = None;
         }
@@ -1153,7 +1165,7 @@ fn trace() -> u8 {
 
 /// When a request was enqueued and submitted, and what its page list held
 /// then (a hash; 0 without a list). Only filled in for the trace, but for
-/// `early`.
+/// `early` and `submitted` (the summary line's submit-to-finish times).
 #[derive(Clone, Copy, Default)]
 struct Note {
     enqueued: Option<std::time::Instant>,
@@ -1179,9 +1191,8 @@ impl Note {
 
     fn submitted(&mut self, request: &Request, early: bool) {
         self.early = early;
-        if trace() > 0 || stream_log::on() {
-            self.submitted = Some(std::time::Instant::now());
-        }
+        // Always: the summary line's submit-to-finish times need it.
+        self.submitted = Some(std::time::Instant::now());
         if trace() > 0 {
             self.at_submit = list_hash(request);
         }
@@ -2043,7 +2054,7 @@ mod tests {
             order.push((job.lane, job.seq));
             l.finish(&job, Ok(()));
         }
-        let mut seqs: Vec<u64> = order.iter().map(|o| o.1).collect();
+        let seqs: Vec<u64> = order.iter().map(|o| o.1).collect();
         let sorted = { let mut s = seqs.clone(); s.sort_unstable(); s };
         assert_eq!(seqs, sorted, "{order:?}");
         assert_eq!(order.iter().map(|o| o.0).collect::<Vec<_>>(), [1, 1, 1, 0, 0, 0, 1, 1, 1]);
@@ -2334,7 +2345,7 @@ mod tests {
         for round in 0..2 {
             for mode in [Io::One, Io::Handles, Io::Overlapped, Io::Direct] {
                 let file = Files::open_for_test(&path, mode);
-                let at: Vec<u64> = (0..READS).map(|_| random() % (len - SIZE as u64) & !15).collect();
+                let at: Vec<u64> = (0..READS).map(|_| (random() % (len - SIZE as u64)) & !15).collect();
                 for pass in ["cold", "again"] {
                     let next = std::sync::atomic::AtomicUsize::new(0);
                     let busy = AtomicU64::new(0);
@@ -2405,6 +2416,7 @@ mod tests {
             lane_now: [0; 3],
             done: Default::default(),
             refused: 0,
+            waited: Default::default(),
             bcpack: Default::default(),
             since: None,
         }

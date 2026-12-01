@@ -32,7 +32,7 @@ const SHORT: usize = 256;
 
 /// Whether a run of `len` bytes at offset `at` of a copy goes as pairs.
 fn short(at: usize, len: usize) -> bool {
-    len <= SHORT && at % 4 == 0 && len % 4 == 0
+    len <= SHORT && at.is_multiple_of(4) && len.is_multiple_of(4)
 }
 
 /// Whether a run of `len` bytes at offset `at` of a copy in the card's memory
@@ -128,7 +128,6 @@ impl Drop for Memory {
 /// (Fox F) For the holders line: send buffers alive and their bytes, of them
 /// spare and their bytes, the spare's oldest idle time (ms), and the most
 /// kept spare ([`kept`]).
-#[cfg(feature = "diagnostics")]
 pub(crate) fn meter() -> [u64; 6] {
     let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     let now = now_ms();

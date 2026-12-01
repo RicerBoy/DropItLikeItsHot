@@ -367,6 +367,28 @@ pub(crate) fn fresh() -> AtomicU8 {
 mod tests {
     use super::*;
 
+    /// What `claim` looked at, for a test that expected a job and got none (#98).
+    fn why_not(texture: This) -> String {
+        let Some(copy) = crate::resource::host_copy(texture) else { return "no host copy".into() };
+        format!(
+            "workers {} growth {} retry {} bytes {} flags {:#x} state {} grown {} tiled {} holds {} fresh {} wrote {} alias {} ahead {}",
+            workers().is_some(),
+            crate::residency::allow_staging_growth(false),
+            crate::residency::upload_refused(),
+            BYTES.load(Relaxed),
+            copy.flags(),
+            copy.state.load(Relaxed),
+            copy.grown.load(Relaxed),
+            copy.tiled.is_some(),
+            copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+            crate::pool::fresh(&copy.texture),
+            super::super::host_wrote(texture as usize),
+            crate::resource::alias_of(texture).is_some(),
+            copy.ahead.load(Relaxed),
+        )
+    }
+
+
     /// The texels of a placed texture arrive by the copy queue, all levels of
     /// them, and what waits for them is called then; a second asking finds the
     /// first on its way, and a later one is the list's.
@@ -374,6 +396,7 @@ mod tests {
     fn a_placed_texture_is_filled_ahead_of_the_lists() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         let Some(host) = crate::host::host() else { return };
+        crate::residency::GROWTH_IN_TEST.set(true);
         // 256x256 BC7, nine levels.
         let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
         let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
@@ -388,7 +411,7 @@ mod tests {
             return;
         }
         assert!(!there(texture));
-        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
+        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken: {}", why_not(texture)) };
         let (told, heard) = std::sync::mpsc::channel();
         let also = told.clone();
         let Some(Taken::Known(same)) = claim(texture, 0, u64::MAX) else { panic!("not known") };
@@ -452,6 +475,7 @@ mod tests {
         use std::sync::atomic::AtomicBool;
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         let Some(_host) = crate::host::host() else { return };
+        crate::residency::GROWTH_IN_TEST.set(true);
         let desc = [3u32, 0, 0, 0, 128, 0, 128, 0x8_0001, 98, 1, 0, 0x105, 0, 0];
         let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
         // SAFETY: memory of our own that stays for the test.
@@ -464,7 +488,7 @@ mod tests {
         if !crate::pool::fresh(&copy.texture) {
             return;
         }
-        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
+        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken: {}", why_not(texture)) };
         let ran = Arc::new(AtomicBool::new(false));
         let flag = ran.clone();
         job.then(move || flag.store(true, std::sync::atomic::Ordering::Release));

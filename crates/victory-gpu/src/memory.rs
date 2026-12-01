@@ -179,6 +179,8 @@ struct Memory {
     /// Pages asked for this frame that are not the title's memory.
     refused: std::collections::HashSet<u64>,
     stats: Stats,
+    /// (#127) `VICTORY_DXR=1`: the instances of top-level builds.
+    dxr: Option<crate::dxr::Mirror>,
     #[cfg(feature = "diagnostics")]
     dump: dump::Dump,
     #[cfg(feature = "diagnostics")]
@@ -254,6 +256,7 @@ impl Memory {
             frame: u64::MAX,
             refused: Default::default(),
             stats: Stats::default(),
+            dxr: crate::switch::on("VICTORY_DXR").then(Default::default),
             #[cfg(feature = "diagnostics")]
             dump: Default::default(),
             #[cfg(feature = "diagnostics")]
@@ -713,6 +716,17 @@ impl Memory {
         // SAFETY: the block is handed out and stays mapped; the title wrote
         // it before it recorded the dispatch.
         let words = unsafe { std::slice::from_raw_parts(from as *const u64, len / 8) };
+        if let Some(dxr) = self.dxr.as_mut() {
+            // What the CPU sees there: the card's unpacking and builds are not in it.
+            let read = |at: u64| {
+                let mut w = [0u32; 28];
+                crate::texture::committed(at as *const u8, 112).then(|| {
+                    crate::host::copy_mapped(w.as_mut_ptr().cast(), at as *const u8, 112, false);
+                    w
+                })
+            };
+            dxr.note(&words[(address as usize & !15).saturating_sub(from) / 8..], self.frame, read);
+        }
         let mut seen = std::collections::HashSet::new();
         for &word in words {
             if word & 0xFF == 0 && (1 << 32..1 << 37).contains(&word) && seen.insert(word / PAGE) && self.map(word / PAGE) {
@@ -795,6 +809,25 @@ impl Memory {
             s.came[3],
             self.faulted
         );
+        if let Some(dxr) = self.dxr.as_mut() {
+            let (directory, copies) = (self.directory.0, &self.copies);
+            // Where the card's shaders read a byte address (the directory's
+            // entry of its page): the copy, the offset there, bytes to the page's end.
+            let locate = |at: u64| {
+                let page = at / PAGE;
+                if page >= u64::from(MEMORY_PAGES) {
+                    return None;
+                }
+                // SAFETY: an entry of the directory, under the mutex.
+                let (n, offset) = unsafe {
+                    let entry = directory.add(page as usize * 2);
+                    (entry.read() & !MEMORY_READ_ONLY, entry.add(1).read())
+                };
+                let copy = copies.get((n as usize).checked_sub(1)?)?;
+                Some((copy.buffer.clone(), u64::from(offset) + at % PAGE, PAGE - at % PAGE))
+            };
+            dxr.report(frames, self.frame, locate);
+        }
         self.stats.from = Some((now, self.frame));
     }
 }

@@ -245,11 +245,10 @@ fn journal() -> std::sync::RwLockReadGuard<'static, Journal> {
 }
 
 fn journal_mut() -> std::sync::RwLockWriteGuard<'static, Journal> {
-    let j = match JOURNAL.try_write() {
+    match JOURNAL.try_write() {
         Ok(j) => j,
         Err(_) => waited(2, || JOURNAL.write().unwrap_or_else(|e| e.into_inner())),
-    };
-    j
+    }
 }
 
 /// (Coder W, `VICTORY_CLEAN_STAMP`) Per 64 KiB block, the number of the last change of what
@@ -732,7 +731,7 @@ fn ask_early(every: std::time::Duration) {
                 idle = 0;
             }
             round += 1;
-            if round % 64 == 0 {
+            if round.is_multiple_of(64) {
                 hot.retain(|_, n| {
                     *n /= 2;
                     *n > 0
@@ -989,6 +988,7 @@ fn ask_once_quiet(ranges: &[(usize, usize)]) {
 
 /// From Neptune/our fps fork: the frame line of [`quiet_frames`] and [`view_known`], when
 /// either is on.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn ported_line(frames: f64) {
     use std::sync::atomic::Ordering::Relaxed;
     if quiet_frames() > 0 {
@@ -1972,7 +1972,9 @@ pub(crate) fn look_at_holes() {
             // (Or unmapped memory was mapped since the part was taken: told
             // already, and forgotten.)
             let mut g = guards();
-            if g.held.remove(block) {
+            // (Looked at again under the lock: unmapped and known as a hole
+            // again since the look above, it is no filled one, #100.)
+            if uncommitted_end(block) <= block && g.held.remove(block) {
                 PUBLISHED.clear(block);
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
@@ -3217,6 +3219,8 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    // (`VICTORY_COMMIT_ON_TOUCH`) Ours go through the kernel too.
+    crate::lazy::commit(at, len);
     crate::pagekinds::ours(crate::pagekinds::Ours::OurCopy, at, len);
     crate::pagekinds::known(crate::pagekinds::Known::Ours, at, len);
     crate::lockmeter::note(crate::lockmeter::Source::OurCopy, at, len);
@@ -3247,6 +3251,8 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    // (`VICTORY_COMMIT_ON_TOUCH`) A kernel write into memory not committed yet fails.
+    crate::lazy::commit(at, len);
     // (V2, `VICTORY_SOFT_VIEWS`) The kernel's write does not fault into our
     // handler: views in the runtime's books alone there are made real first.
     soft_make_real(at, len, SOFT_BY_TITLE_CALL);
@@ -3613,8 +3619,6 @@ pub(crate) fn lost(what: &'static str, at: usize, len: usize) {
 /// place is under way and none begins ([`title_memory_reading`]). Taken
 /// around the whole change, the unmapping and the mapping again.
 pub fn title_memory_remapping() -> Remapping {
-    // For the title's own threads ([`came_back`]).
-    install();
     let met = MET.load(std::sync::atomic::Ordering::Relaxed);
     if met != 0 {
         static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3633,6 +3637,8 @@ pub fn title_memory_remapping() -> Remapping {
 /// away or makes, even for a moment (the rest of a view unmapped and mapped
 /// again), must be in `ranges`.
 pub fn title_memory_remapping_in(ranges: &[(usize, usize)]) -> Remapping {
+    // For the title's own threads ([`came_back`]): the runtime's calls come here directly.
+    install();
     let asked = std::time::Instant::now();
     let changing = if fine::on() {
         Changing::Fine(fine::write(ranges))
@@ -3848,6 +3854,7 @@ pub(crate) mod fine {
     }
 
     /// The line every five seconds (with diagnostics, either way).
+    #[cfg(feature = "diagnostics")]
     pub(crate) fn line() {
         static LINE_MS: AtomicU64 = AtomicU64::new(0);
         let now = crate::host::now_ms();
@@ -4331,12 +4338,17 @@ pub(crate) fn install() {
     };
     unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
         // (Coder W, diagnostics) The handler's time, by thread.
-        #[cfg(feature = "diagnostics")]
         let began = std::time::Instant::now();
         // SAFETY: the caller's.
         let r = unsafe { on_write_timed(info) };
+        let ns = began.elapsed().as_nanos() as u64;
         #[cfg(feature = "diagnostics")]
-        crate::copystep::thread_ns(crate::copystep::T_FAULTS, began.elapsed().as_nanos() as u64);
+        crate::copystep::thread_ns(crate::copystep::T_FAULTS, ns);
+        // (#86) Always on, for the frame-rate line: the faults taken, not the ones passed on.
+        if r == EXCEPTION_CONTINUE_EXECUTION {
+            crate::framelog::add(crate::framelog::T::GuardFaults, 1);
+            crate::framelog::add(crate::framelog::T::GuardFaultNs, ns);
+        }
         r
     }
 
@@ -4811,10 +4823,12 @@ mod tests {
             assert!(!g.protected.contains(at / BLOCK) && !g.clean.contains(at / BLOCK));
         }
         assert!(!published(at, at + BLOCK));
-        // SAFETY: our view.
-        unsafe { UnmapViewOfFile(view) };
         drop(changing);
         assert!(!guards().left_alone(at / BLOCK));
+        // Unmapped once the change is done: until then its block is left
+        // alone, and so would be another test's view mapped at the address.
+        // SAFETY: our view.
+        unsafe { UnmapViewOfFile(view) };
     }
 
     /// Memory at an address where blocks were guarded or absent is not
@@ -6028,8 +6042,10 @@ mod many_askers_tests {
                         {
                             let _changing = super::title_memory_remapping();
                             super::title_memory_unmapping(one, PAGE);
-                            unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: one as *mut _ }) };
                         }
+                        // After the change, which leaves the address alone:
+                        // no other test's view is mapped there meanwhile.
+                        unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: one as *mut _ }) };
                         last = [last[asked]; VIEWS];
                     }
                 });
@@ -6269,10 +6285,16 @@ mod many_askers_tests {
                             unsafe { ((to + 9) as *mut u8).write_volatile(round as u8) };
                             let (again, written) = writes(to, to + PAGE, true).expect("a view");
                             assert!(number(&written, block) > mapped, "written again: not told");
-                            super::title_memory_unmapping(to, PAGE);
-                            unsafe {
+                            {
+                                // As the runtime unmaps: in a change. An asking that looked
+                                // while the view was going would find no placeholder there
+                                // yet, and note the block a hole it must look at ever after
+                                // (#100).
+                                let _changing = super::title_memory_remapping();
+                                super::title_memory_unmapping(to, PAGE);
                                 let view = MEMORY_MAPPED_VIEW_ADDRESS { Value: to as *mut _ };
-                                assert_ne!(UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER), 0);
+                                // SAFETY: the view mapped above.
+                                assert_ne!(unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) }, 0);
                             }
                             let _ = again;
                         }
@@ -6298,8 +6320,33 @@ mod many_askers_tests {
         assert!(by_bits.into_inner() > 0, "the bits answered none");
         // All unmapped: known whole, and nothing but holes.
         writes(at, end, true).expect("a view");
-        assert!(super::published(at, end));
+        assert!(super::published(at, end), "not published: {}", why_not_published(at, BLOCKS));
         super::title_memory_unmapping(at, BLOCKS * PAGE);
+    }
+
+    /// What is known of each block of `[at, at + blocks)` that its bit does
+    /// not answer for, for the last check above (#100).
+    fn why_not_published(at: usize, blocks: usize) -> String {
+        let g = super::guards();
+        let first = at / PAGE;
+        (first..first + blocks)
+            .filter(|&b| !super::PUBLISHED.all(b, b + 1) || super::BESIDE.any(b, b + 1))
+            .map(|b| {
+                format!(
+                    "[block {} beside {} clean {} absent {} held {} protected {} foreign {} uncommitted {} placeholder {}]",
+                    b - first,
+                    super::BESIDE.any(b, b + 1),
+                    g.clean.contains(b),
+                    g.absent.contains(b),
+                    g.held.contains(b),
+                    g.protected.contains(b),
+                    g.foreign.contains(&b),
+                    super::uncommitted_end(b) > b,
+                    super::placeholder(b),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// A block's bit goes with everything that makes it the title's to write,
