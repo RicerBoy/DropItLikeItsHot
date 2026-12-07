@@ -290,7 +290,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             _ => Some(1.0),
         },
         // No variable.
-        Target::Perf(_) => None,
+        Target::Perf(_) | Target::Launcher => None,
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -415,8 +415,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::VramLimit => larp_gpu::cardmem::ask_percent(value.map_or(0, |v| v as u32)),
         Target::KeptTextures => larp_gpu::mips::ask_kept(value.filter(|v| *v >= 0.0).map(|v| v as u64)),
         Target::KeptAutoCap => larp_gpu::mips::ask_auto_cap(value != Some(0.0)),
-        // Read at the start ([`chosen`]).
-        Target::Pad(_) | Target::Extra(Extra::ExitGame) | Target::Field { .. } | Target::OutputSize { .. } => {}
+        // Read at the start ([`chosen`]); the launcher's, by the launcher.
+        Target::Pad(_) | Target::Launcher | Target::Extra(Extra::ExitGame) | Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
 
@@ -434,7 +434,7 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } | Target::Perf(_) | Target::Pad(_) => String::new(),
-        Target::Extra(_) => String::new(),
+        Target::Extra(_) | Target::Launcher => String::new(),
         Target::MfgUnlock => larp_gpu::mfg_unlock::status(),
         Target::Monitor
         | Target::FrameCap
@@ -802,7 +802,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::HdrTonemap { .. }
             | Target::VramLimit
             | Target::KeptTextures
-            | Target::KeptAutoCap => None,
+            | Target::KeptAutoCap
+            | Target::Launcher => None,
         }
     }
 }
@@ -844,7 +845,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::HdrTonemap { .. }
             | Target::VramLimit
             | Target::KeptTextures
-            | Target::KeptAutoCap => {}
+            | Target::KeptAutoCap
+            | Target::Launcher => {}
         }
     }
 }

@@ -640,10 +640,10 @@ namespace Larp
                 new string[] { "normal", "above", "high" },
                 new string[] { "Normal", "Above normal", "High" },
                 "The priority Windows gives larp's process. Higher can steady frame times when other programs are busy.") { Kind = Kind.Segments });
-            list.Add(new Opt(Group.Advanced, "precompile", "Precompile", "auto",
-                new string[] { "auto", "off" },
-                new string[] { "Before Play, when needed", "Skip" },
-                "Before the game starts, larp translates the game's shaders and makes the pipelines earlier runs used, in a window of its own with a progress bar. It does so only when something changed (a new larp, other settings, new pipelines), and a run cut short goes on where it stopped. Skip: the game makes what is missing at its menu and while it plays."));
+            list.Add(new Opt(Group.Advanced, "precompile", "Prepare shaders", "auto",
+                new string[] { "auto", "on", "off" },
+                new string[] { "Before Play, when needed", "Before every Play (full check)", "Skip" },
+                "Before the game starts, with the game closed and on every core, larp translates the game's shaders and makes its pipelines, with a progress bar here; then the game starts. When needed: after a first install, a larp, game or driver update, other settings, or new pipelines the last session used; otherwise Play starts at once. A run cut short goes on where it stopped. Skip: the game makes what is missing itself, with stutter. The F10 menu's Display page has it too.") { Ini = "prepare_shaders" });
             list.Add(new Opt(Group.Advanced, "log", "Log", "info",
                 new string[] { "info", "warn" },
                 new string[] { "Full (for bug reports)", "Warnings only" },
@@ -1160,7 +1160,7 @@ namespace Larp
 
         Process precompiling;
 
-        // `larp precompile` with the game's switches, in a console window of its own (its progress bar); then
+        // `larp precompile` with the game's switches, its progress in a window of the launcher's (Prepare.cs); then
         // `then` (null: nothing). With `ifNeeded` it returns at once when nothing changed since the last one.
         public void Precompile(bool ifNeeded, Action then)
         {
@@ -1169,7 +1169,7 @@ namespace Larp
             if (larp == null) { status.Text = "larp.exe is not beside this launcher (nor in a bin folder beside it)."; return; }
             string exe = store.Get("game_exe", "");
             Dictionary<string, string> env = Settings.Environment_(store, opts, larp);
-            StringBuilder args = new StringBuilder("precompile");
+            StringBuilder args = new StringBuilder("precompile --progress");
             if (ifNeeded) args.Append(" --if-needed");
             // The game's own shaders: read here and translated, nothing of them leaves this PC.
             if (File.Exists(exe))
@@ -1181,25 +1181,16 @@ namespace Larp
             try
             {
                 Directory.CreateDirectory(env["LARP_CACHE_DIR"]);
-                Process p2 = new Process();
-                p2.StartInfo = Start(larp, args.ToString(), env);
-                p2.EnableRaisingEvents = true;
-                p2.Exited += delegate
+                precompiling = Prepare.Start(this, Start(larp, args.ToString(), env), Path.Combine(Store.LogDir, "precompile.log"), then != null, delegate(int code, bool cancelled)
                 {
-                    BeginInvoke((MethodInvoker)delegate
-                    {
-                        int code = p2.ExitCode;
-                        p2.Dispose();
-                        precompiling = null;
-                        Busy(false);
-                        status.Text = code == 0 ? "Shaders precompiled." : "Precompile ended with code " + code + " (the game makes what is missing itself).";
-                        if (then != null) then();
-                    });
-                };
-                p2.Start();
-                precompiling = p2;
+                    precompiling = null;
+                    Busy(false);
+                    status.Text = cancelled ? "Preparing shaders was cancelled: the game makes what is missing itself (the next Play goes on)."
+                        : code == 0 ? "Shaders are ready." : "Preparing shaders ended with code " + code + " (the game makes what is missing itself; precompile.log in the logs folder says why).";
+                    if (then != null) then();
+                });
                 Busy(true);
-                status.Text = "Precompiling shaders: the console window shows the progress. Closing it stops (the next one goes on).";
+                status.Text = "Checking the shaders\u2026";
             }
             catch (Exception e)
             {
@@ -1215,7 +1206,8 @@ namespace Larp
             if (game != null || precompiling != null || !play.Enabled) return;
             HeapOnce(delegate
             {
-                if (Settings.Value(store, opts, "precompile") == "auto" && File.Exists(store.Get("game_exe", ""))) Precompile(true, Launch);
+                bool? ifNeeded = Prepare.Before(Settings.Value(store, opts, "precompile"), File.Exists(store.Get("game_exe", "")));
+                if (ifNeeded.HasValue) Precompile(ifNeeded.Value, Launch);
                 else Launch();
             });
         }
@@ -1425,8 +1417,8 @@ namespace Larp
             y = folders.Bottom + 14;
             int x = m;
             // Each closes this window and is done by the main one, whose status line says how it went.
-            Controls.Add(Do(help, ref x, y, 150, "Precompile shaders", delegate { main.Precompile(false, null); },
-                "Translates the game's shaders and makes the pipelines now, in a console window with a progress bar. Play does this by itself when something changed."));
+            Controls.Add(Do(help, ref x, y, 150, "Prepare shaders", delegate { main.Precompile(false, null); },
+                "Translates the game's shaders and makes the pipelines now, with a progress bar, checking every one. Play does this by itself when something changed."));
             Controls.Add(Do(help, ref x, y, 104, "Shader heap", main.ShaderHeap,
                 "NVIDIA cards: larp puts the driver's larger shader heap into its driver profile, which needs administrator rights once. The first Play does this; here it can be done again."));
             Controls.Add(Do(help, ref x, y, 84, "Low-end", main.LowEnd,

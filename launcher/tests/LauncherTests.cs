@@ -227,6 +227,21 @@ namespace Larp
             Same("heap: asked, then No / Windows' question cancelled / failed / set",
                 "" + MainForm.HeapSettled(2, true) + MainForm.HeapSettled(-1, true) + MainForm.HeapSettled(1, true) + MainForm.HeapSettled(0, true), "TrueTrueTrueTrue");
 
+            // Preparing shaders before Play: auto asks larp whether anything is stale (--if-needed: a first install,
+            // a larp, game or driver update, other switches, new pipelines; larp's stamp decides), on checks all,
+            // off and no game picked skip it.
+            Func<bool?, string> said = b => b.HasValue ? (b.Value ? "if-needed" : "full") : "skip";
+            Same("prepare: auto / on / off / no game",
+                said(Prepare.Before("auto", true)) + " " + said(Prepare.Before("on", true)) + " " + said(Prepare.Before("off", true)) + " " + said(Prepare.Before("auto", false)),
+                "if-needed full skip skip");
+            Same("prepare: a value no list has is auto", said(Prepare.Before("sometimes", true)), "if-needed");
+            Func<string, string> line = l => { long d, t, left; string ph; return Prepare.Progress(l, out d, out t, out ph, out left) ? d + "/" + t + " " + ph + " " + left : "-"; };
+            Same("prepare: progress lines", line("progress 50/200 pipelines 3725") + "|" + line("progress 0/0 list 0") + "|" + line("precompile: up to date") + "|" + line("progress x/2 shaders 1") + "|" + line("progress 1/2 shaders"),
+                "50/200 pipelines 3725|0/0 list 0|-|-|-");
+            Same("prepare: phases", Prepare.Phase("shaders") + "|" + Prepare.Phase("pipelines") + "|" + Prepare.Phase("list"), "Translating the game's shaders|Making pipelines|Checking what changed");
+            Same("prepare: counts", Prepare.Count(0, 83000, 0) + "|" + Prepare.Count(1200, 83000, 45) + "|" + Prepare.Count(41500, 83000, 250) + "|" + Prepare.Count(10, 83000, 9000) + "|" + Prepare.Count(0, 0, 0),
+                "0 of 83,000  \u00b7  working out the time left|1,200 of 83,000  \u00b7  under a minute left|41,500 of 83,000  \u00b7  about 4 min left|10 of 83,000  \u00b7  about 3 h left|");
+
             // settings.ini: the file's other lines stay; F10's change comes in; the rows go out.
             string dir = Path.Combine(Path.GetTempPath(), "larp-launcher-test-" + Guid.NewGuid().ToString("N"));
             string ini = Path.Combine(dir, @"7952987A\settings.ini");
@@ -235,7 +250,7 @@ namespace Larp
                 // No file yet: one is made with the rows.
                 Settings.Push(Stored("synced", "1", "upscaler", "fsr"), opts, ini);
                 Same("a new settings.ini", File.ReadAllText(ini).Replace("\r\n", "|"),
-                    "[picture]|frame_generator = default|vram_limit = off|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|texture_detail = full|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_rate = 60|frame_generation = off|upscaler_mode = performance|upscaler = fsr|resolution = 2560x1440|");
+                    "[picture]|prepare_shaders = auto|frame_generator = default|vram_limit = off|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|texture_detail = full|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_rate = 60|frame_generation = off|upscaler_mode = performance|upscaler = fsr|resolution = 2560x1440|");
                 File.WriteAllText(ini, "; larp's settings\n[picture]\nupscaler = dlss-rr ; mine\nupscaler_mode = default\nframe_rate = 40\ngamma = 12\ntexture_detail = 0.25\n[untested]\nwater_quality = high\n");
                 Store s = Stored("synced", "1", "upscaler_mode", "quality", "fps", "60");
                 Settings.Pull(s, opts, ini);
@@ -243,7 +258,7 @@ namespace Larp
                 s.Set("framegen", "2x");
                 Settings.Push(s, opts, ini);
                 Same("pushed", File.ReadAllText(ini).Replace("\r\n", "|"),
-                    "; larp's settings|[picture]|frame_generator = default|vram_limit = off|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_generation = 2x|resolution = 2560x1440|upscaler = dlss-rr ; mine|upscaler_mode = quality|frame_rate = 40|gamma = 12|texture_detail = full|[untested]|water_quality = high|");
+                    "; larp's settings|[picture]|prepare_shaders = auto|frame_generator = default|vram_limit = off|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_generation = 2x|resolution = 2560x1440|upscaler = dlss-rr ; mine|upscaler_mode = quality|frame_rate = 40|gamma = 12|texture_detail = full|[untested]|water_quality = high|");
                 DateTime written = File.GetLastWriteTimeUtc(ini);
                 Settings.Push(s, opts, ini);
                 Same("nothing changed, nothing written", File.GetLastWriteTimeUtc(ini).Ticks.ToString(), written.Ticks.ToString());
@@ -270,7 +285,7 @@ namespace Larp
                 Settings.Pull(s, opts, ini);
                 Settings.Push(s, opts, ini);
                 Same("an older launcher's choices", File.ReadAllText(ini).Replace("\r\n", "|"),
-                    "[picture]|frame_generator = dlss|vram_limit = off|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|texture_detail = 1 level down|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_generation = 3x|resolution = 2560x1440|upscaler = dlss|upscaler_mode = performance|frame_rate = 40|");
+                    "[picture]|prepare_shaders = auto|frame_generator = dlss|vram_limit = off|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|texture_detail = 1 level down|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_generation = 3x|resolution = 2560x1440|upscaler = dlss|upscaler_mode = performance|frame_rate = 40|");
                 // From then on the file's (F10's) value comes in.
                 File.WriteAllText(ini, File.ReadAllText(ini).Replace("upscaler = dlss", "upscaler = off"));
                 Settings.Pull(s, opts, ini);

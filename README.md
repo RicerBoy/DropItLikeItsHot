@@ -81,6 +81,41 @@ nothing; `scripts\test-launcher.ps1` tests the rows against larp's source.
 Settings: `%LOCALAPPDATA%\larp-launcher\launcher.ini`;
 logs (larp's output): `%LOCALAPPDATA%\larp-launcher\logs`.
 
+## Shaders are prepared before play
+
+The game makes some 83,000 pipelines (its shaders put together with the
+card's state). Made while it plays they stutter; made with the game closed
+they take every core and nothing waits. So the launcher's Play first runs
+`larp precompile --if-needed --progress` with the game's switches, shows
+"Preparing shaders" with the step (translating the game's shaders, making
+pipelines), the count, a bar and the time left, and starts the game when it
+is done. Cancel starts the game at once: it makes what is missing itself, and
+the next Play goes on where this one stopped.
+
+larp keeps a stamp beside the pipeline list (`precompiled.txt` in the cache's
+pipeline folder) and does the work only when it is stale:
+
+- first install (no stamp yet);
+- a larp update (its translation key, or larp.exe itself);
+- a game update (the size or time of a shader file it reads: `shaders.rpf`,
+  the exe and the two DLLs);
+- a driver or card change (the blob folder is named by the adapter and the
+  driver version);
+- other `LARP_*` switches that change the translation key;
+- new pipelines the last session created or drew with (only the list is
+  gone through then; the game's files are not read again).
+
+With nothing stale it answers within a second and no window shows. A first
+install makes the game's compute pipelines from its files (a compute pipeline
+is its shader alone); the graphics pipelines need the state a run records, so
+the first session makes those while it plays, and every Play after it makes
+them before the game starts.
+
+The setting is Advanced > Prepare shaders and the F10 menu's Display page
+(`prepare_shaders` in settings.ini): auto (when needed, the default), on (a
+full check at every Play) or off. Advanced's Prepare shaders button does a
+full check now. Its output goes to `precompile.log` in the logs folder.
+
 ## The F10 menu and the performance panel (F1)
 
 F10 opens the settings menu over the game; F1 (or F9, as before) shows the performance panel. Both are drawn in larp-dilih's own
