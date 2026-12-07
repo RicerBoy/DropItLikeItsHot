@@ -262,6 +262,9 @@ edge colour (the constants from 0x220, also in `PS_LateComposite`) always skips 
 (`crates/larp-shader/src/emit/postfx.rs`, Darner's `DARNER_NO_VIGNETTE`). Nothing else in
 the picture changes. Only those programs are translated anew; with the switch off no
 translation or cache key changes.
+`LARP_NO_VIGNETTE=tint` leaves out the darkening only and keeps the radial edge colour
+(a player missed focus mode's waves toward its target with Vignette: Off in 1.2.3; that
+block is the suspect, not yet confirmed). Set it in the launcher's Further switches.
 
 ## Screen gradient, screen overlay, lens flare, depth of field
 

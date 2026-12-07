@@ -276,6 +276,8 @@ From DelusionFix v1.6.0 (github.com/DelusionalWizard/DelusionFix, GPL-3.0, by De
 by gamingwithhomie); `LARP_EVEN_PACING` (`crates/larp-gpu/src/frame.rs` `even_pacing`, `even_begin`; from VIda-LARP
 by Zelbrad, via larp-frontier and CNF's source); `LARP_KEPT_MAX_MB` (`crates/larp-gpu/src/mips.rs` `kept_cap`;
 DelusionFix's budget-based kept-mip cap, which it credits to community larp 1.2).
+`LARP_WATER_CLEAR=1` (`apps/larp/src/copyback.rs` `targets_a_clear`, `crates/larp-gpu/src/texevents.rs`
+`zeroed`; the shallow-water clear DelusionFix credits to larp-dan; on by default there).
 
 A community patch via nullpaste.org/rAgI_uV_eEkj (author not known; branch `fix/shadow-blocks`): the whole-wave
 rules for the deferred lighting pass and the ray-traced local shadows trace pass, `OPT_PASSES`,

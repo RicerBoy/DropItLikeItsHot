@@ -86,7 +86,7 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
     let asked = super::postfx::asked();
     let opt_in = [
-        (asked.vignette, NO_VIGNETTE),
+        (asked.vignette || super::postfx::vignette_tint_only(), NO_VIGNETTE),
         (asked.gradient, NO_SCREEN_GRADIENT_DM),
         (no_lens_flare(), NO_LENS_FLARE),
     ];
