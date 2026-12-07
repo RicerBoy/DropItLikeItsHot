@@ -209,9 +209,9 @@ namespace Larp
                 "9PN4LLBR8RCH,9PLVSSH8849X | bad-id, 9PN4LLBR8RC");
             Same("owned ids, none", Settings.OwnedIds("", out dropped) + "|" + dropped, "|");
             Same("env, owned add-ons", Env(Stored("owned_addons", "9pn4llbr8rch, nope"), opts),
-                "LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=0 LARP_NO_VIGNETTE=1 LARP_OWNED=9PN4LLBR8RCH LARP_RESOLUTION=2560x1440 LARP_SHARPEN_MODE=nis LARP_VIBRANCE=0");
+                "LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=0 LARP_NO_VIGNETTE=1 LARP_OWNED=9PN4LLBR8RCH LARP_SHARPEN_MODE=nis LARP_VIBRANCE=0");
             Same("env, owned add-ons, none valid", Env(Stored("owned_addons", "nope"), opts),
-                "LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=0 LARP_NO_VIGNETTE=1 LARP_RESOLUTION=2560x1440 LARP_SHARPEN_MODE=nis LARP_VIBRANCE=0");
+                "LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=0 LARP_NO_VIGNETTE=1 LARP_SHARPEN_MODE=nis LARP_VIBRANCE=0");
 
             // The game folder check: shaders.rpf beside the game's .exe.
             string game = Path.Combine(Path.GetTempPath(), "larp-launcher-test-game-" + Guid.NewGuid().ToString("N"));
