@@ -345,3 +345,7 @@ Quality-of-life ports for 1.2.4 (branch `feat/qol-124`), each GPL-3.0-or-later l
   to `LARP_OWNED` and `VICTORY_OWNED_DURABLES`, invalid ids logged and skipped (`crates/larp-hle/src/modules/xstore.rs`
   `owned_source`, `parse_owned`). Adapted: ids must be 12 letters and digits; settings.ini's `owned_addons` last; the
   asked-ids line and the launcher row and F10 About row are ours.
+- The default keyboard layout is the owner's own keymap (`crates/larp-hle/src/modules/gameinput/keymap.txt`, from
+  another larp build's key mapper, preset 6). The aircraft test (`crates/larp-hle/src/vehicle.rs` `is_aircraft`) and
+  the flying and vehicle keys' pad inputs follow larp-frontier v2026.12.07.RC1 (`vehicle.rs`, `mnk.rs` `seat_pad`;
+  GPL-3.0-or-later, from gamingwithhomie/larp and Darner by TrustNo1).

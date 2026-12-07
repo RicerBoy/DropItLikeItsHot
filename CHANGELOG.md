@@ -132,6 +132,14 @@ it changes speed or behaviour:
   the Ultimate Edition Upgrade); words that are not store IDs (12 letters and digits) are dropped with a note. The log
   lists every add-on the game asks about and which were granted (search `store:`), and the F10 About page shows them.
   `LARP_OWNED_DURABLES` and `VICTORY_OWNED_DURABLES` are taken too (Bad3r, from larp-linux 8c32f20).
+- **Keyboard and mouse: the full default key layout (every situation: on foot, aiming, driving, flying,
+  phone, menus...).** The owner's keymap is the default, whole, and the package ships it as `controls.ini`: each
+  situation has its own keys ([foot], [aim], [vehicle], [aircraft], [tab_menu], [menu], [minigame] and more) and
+  [general] works in all of them. larp tells on foot, aiming, driving, flying, the weapon wheel and menus apart
+  (the phone, bicycles, swimming and parachutes not yet: those use the on-foot or driving keys); U switches to the
+  minigame keys. Combinations like `Shift+WheelUp` work; `tap` and `long` on one key (Ctrl: crouch / rest) are told
+  apart. An older `controls.ini` still works (its keys bind on foot, in general and in menus). The launcher's mouse
+  rows now win over `controls.ini`'s sensitivity and invert.
 
 ## 1.2.3 (2026-12-07)
 **Against 1.2.2 on the same bench** (Jason's house, continuous pans, 1440p DLSS Quality + Ray Reconstruction, RT on,

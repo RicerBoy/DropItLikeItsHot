@@ -68,6 +68,9 @@ impl AutoCenter {
 }
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// The image, for [`seat_kind`] (the keymap's contexts), whether or not the
+/// auto-centre is hooked.
+static PLAY_BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 static MODE: AtomicU8 = AtomicU8::new(AutoCenter::On as u8);
 static HOOKED: AtomicBool = AtomicBool::new(false);
@@ -111,6 +114,7 @@ fn ptr_ok_u16(at: u64) -> bool {
 /// # Safety
 /// `base` is the mapped title image of `crate::mouselook::BUILD`, and no title thread runs.
 pub unsafe fn install(base: usize) {
+    PLAY_BASE.store(base, Ordering::Release);
     let mode = AutoCenter::parse(crate::modules::gameinput::setting("vehicle_auto_center", "LARP_VEHICLE_AUTO_CENTER").as_deref());
     if mode == AutoCenter::On {
         tracing::info!("vehicle camera: the title's auto-centre (vehicle_auto_center = on)");
@@ -222,26 +226,60 @@ unsafe fn hold(ac: u64, h: f32, p: f32) {
 /// The local player sits in a vehicle (in play: no menu, pause or map).
 fn in_vehicle() -> bool {
     let base = BASE.load(Ordering::Acquire);
+    base != 0 && crate::mouselook::menu_or_paused().is_none() && vehicle_of_player(base).is_some()
+}
+
+/// What the local player sits in, for the keymap's contexts
+/// (`gameinput::binds`): `None` on foot, out of play or before the look hook
+/// is placed; else whether it is an aircraft (plane, helicopter, blimp).
+pub fn seat_kind() -> Option<bool> {
+    let base = PLAY_BASE.load(Ordering::Acquire);
     if base == 0 || crate::mouselook::menu_or_paused().is_some() {
-        return false;
+        return None;
     }
+    vehicle_of_player(base).map(is_aircraft)
+}
+
+/// The vehicle the local player is in, if any.
+fn vehicle_of_player(base: usize) -> Option<u64> {
     // SAFETY: the image's local player, then its entity state, each pointer checked.
     unsafe {
         let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
         if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
-            return false;
+            return None;
         }
         let handle = ((player + 0x9c) as *const u32).read_unaligned();
         let is_vehicle = |veh: u64| ptr_ok(veh) && ((veh + 0x30) as *const u8).read() == ENTITY_TYPE_VEHICLE;
         if let Some(comp) = ped_comp(base, handle, PED_COMP_VEHICLE)
             && ((comp + 0x10) as *const u32).read_unaligned() & PED_IN_VEHICLE_BIT != 0
-            && is_vehicle(((comp + 0x898) as *const u64).read_unaligned())
         {
-            return true;
+            let veh = ((comp + 0x898) as *const u64).read_unaligned();
+            if is_vehicle(veh) {
+                return Some(veh);
+            }
         }
-        ped_comp(base, handle, PED_COMP_VEH_ALT).is_some_and(|comp| {
-            ((comp + 0xdb2) as *const u8).read() & 1 != 0 && is_vehicle(((comp + 0xda0) as *const u64).read_unaligned())
-        })
+        let comp = ped_comp(base, handle, PED_COMP_VEH_ALT)?;
+        let veh = ((comp + 0xda0) as *const u64).read_unaligned();
+        (((comp + 0xdb2) as *const u8).read() & 1 != 0 && is_vehicle(veh)).then_some(veh)
+    }
+}
+
+/// A vehicle's model info (`[veh + 0x20]`): `(u8 [+0x99] & 7) == 5` is a
+/// vehicle's; `u32 [+0x1dc]` its type, 1 plane, 5 helicopter, 6 blimp
+/// (larp-frontier's `vehicle.rs` `is_aircraft`, GPL-3.0-or-later, from
+/// gamingwithhomie/larp and Darner).
+const VEH_TYPE_AIRCRAFT_MASK: u32 = 0x62;
+
+/// Whether the vehicle `veh` is an aircraft.
+fn is_aircraft(veh: u64) -> bool {
+    // SAFETY: the vehicle's model info, pointer-checked.
+    unsafe {
+        let info = ((veh + 0x20) as *const u64).read_unaligned();
+        if !ptr_ok(info) || ((info + 0x99) as *const u8).read() & 7 != 5 {
+            return false;
+        }
+        let kind = ((info + 0x1dc) as *const u32).read_unaligned();
+        kind <= 6 && (VEH_TYPE_AIRCRAFT_MASK >> kind) & 1 != 0
     }
 }
 

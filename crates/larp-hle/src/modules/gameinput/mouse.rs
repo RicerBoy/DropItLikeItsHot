@@ -175,7 +175,7 @@ pub(crate) fn direct_aim() -> Option<super::mnk::AimSettings> {
 fn load_config() -> &'static Binds {
     static CONFIG: OnceLock<Binds> = OnceLock::new();
     CONFIG.get_or_init(|| {
-        let mut custom: HashMap<String, String> = HashMap::new();
+        let mut text = String::new();
         if let Ok(exe) = std::env::current_exe() {
             // `LARP_CONTROLS_INI` (the path the gamingwithhomie launcher templates set) first.
             let candidates = [
@@ -189,9 +189,9 @@ fn load_config() -> &'static Binds {
             let mut found = false;
             for path in candidates.into_iter().flatten() {
                 tried.push(path.display().to_string());
-                if let Ok(text) = std::fs::read_to_string(&path) {
+                if let Ok(read) = std::fs::read_to_string(&path) {
                     tracing::info!(path = %path.display(), "loaded custom controls.ini");
-                    custom = binds::parse_ini(&text);
+                    text = read;
                     found = true;
                     break;
                 }
@@ -199,24 +199,25 @@ fn load_config() -> &'static Binds {
             if !found {
                 tracing::warn!(
                     searched = %tried.join("; "),
-                    "no controls.ini found (default keybinds in use); put one in larp.exe's folder or the folder above it, or set LARP_CONTROLS_INI to its full path"
+                    "no controls.ini found (the owner's keymap, the default, in use); put one in larp.exe's folder or the folder above it, or set LARP_CONTROLS_INI to its full path"
                 );
             }
         }
         let env = |name: &str| std::env::var(name).or_else(|_| std::env::var(name.replacen("LARP_", "DARNER_", 1)));
         let truthy = |v: &str| v == "1" || v.eq_ignore_ascii_case("true");
 
-        // controls.ini over the environment.
-        let sens = custom
-            .get("sensitivity")
-            .cloned()
-            .or_else(|| env("LARP_MOUSE_SENS").ok())
+        let custom = binds::parse_ini(&text);
+        // The launcher's mouse rows (the environment) over controls.ini: the package
+        // ships the keymap as controls.ini, with its own sensitivity and invert_y.
+        let sens = env("LARP_MOUSE_SENS")
+            .ok()
+            .or_else(|| custom.get("sensitivity").cloned())
             .and_then(|s| s.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v > 0.05)
             .unwrap_or(1.0);
-        let invert_y = custom.get("invert_y").map_or_else(
-            || env("LARP_MOUSE_INVERT_Y").is_ok_and(|v| v.trim() == "1"),
-            |v| truthy(v),
+        let invert_y = env("LARP_MOUSE_INVERT_Y").map_or_else(
+            |_| custom.get("invert_y").is_some_and(|v| truthy(v.trim())),
+            |v| v.trim() == "1",
         );
         let wheel_inv = custom.get("wheel_invert").map_or_else(
             || env("LARP_WHEEL_SCROLL_INVERT").is_ok_and(|v| v.trim() == "1"),
@@ -225,7 +226,7 @@ fn load_config() -> &'static Binds {
         SENS_BITS.store(sens.to_bits(), Ordering::Relaxed);
         INVERT_Y.store(invert_y, Ordering::Relaxed);
         WHEEL_INVERT.store(wheel_inv, Ordering::Relaxed);
-        let binds = Binds::from_ini(&custom);
+        let binds = Binds::from_text(&text);
         let _ = INI.set(custom);
         binds
     })
@@ -269,6 +270,42 @@ fn bound_keys_of(b: &Binds) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         (C::LeftStickRight, b.keys_of(Out::LeftStick(Dir::Right))),
     ]);
     all
+}
+
+/// The mouse is the right stick in the situation of the last poll ([mouse]'s
+/// `point` or `hold`, the weapon wheel's and minigames' by default).
+static MOUSE_IS_STICK: AtomicBool = AtomicBool::new(false);
+
+/// The situation the title is in, as far as it can be read (`binds::Ctx`): its menus,
+/// pause and map; the weapon wheel; driving or flying (`crate::vehicle::seat_kind`);
+/// else on foot. Not told apart: the phone, a bicycle (driving), swimming and a
+/// parachute (on foot). Without the look hook (another build, `mouse_mode = stick`):
+/// unknown, on foot with the menus' keys.
+fn world_context() -> binds::Ctx {
+    use binds::Ctx;
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if !crate::mouselook::installed() {
+        SAID.call_once(|| {
+            tracing::info!("controls.ini: the game's situation is not read here (no look hook): [foot], [general] and [menu] keys everywhere")
+        });
+        return Ctx::Unknown;
+    }
+    SAID.call_once(|| {
+        tracing::info!(
+            "controls.ini: situations read: menus and map, weapon wheel, driving, flying, on foot, aiming (RMB); not told apart: phone ([foot]), bicycle ([vehicle]), swimming and parachute ([foot]); [minigame] by its mini_game key"
+        )
+    });
+    if crate::mouselook::menu_or_paused().is_some() {
+        Ctx::Menu
+    } else if crate::mouselook::radial_wheel_active() {
+        Ctx::TabMenu
+    } else {
+        match crate::vehicle::seat_kind() {
+            Some(true) => Ctx::Aircraft,
+            Some(false) => Ctx::Vehicle,
+            None => Ctx::Foot,
+        }
+    }
 }
 
 /// The mouse button bit of a virtual key, `None` for a keyboard key.
@@ -506,7 +543,9 @@ pub(super) fn handle_window_message(
                     let m = unsafe { &raw.data.mouse };
                     // Relative motion only: the title's look takes it 1:1 where it can
                     // (Alt held keeps it on the stick, for mini-games that read the stick).
-                    if (m.usFlags & 1) == 0 && (alt_held() || !crate::mouselook::feed(m.lLastX, m.lLastY)) {
+                    if (m.usFlags & 1) == 0
+                        && (alt_held() || MOUSE_IS_STICK.load(Ordering::Relaxed) || !crate::mouselook::feed(m.lLastX, m.lLastY))
+                    {
                         RAW_DX.fetch_add(m.lLastX, Ordering::Relaxed);
                         RAW_DY.fetch_add(m.lLastY, Ordering::Relaxed);
                     }
@@ -537,18 +576,30 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         0
     };
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
+    // Shift, Ctrl and Alt also by side (0xA0..0xA5), as devices report them.
+    let sides = |vk: u8| match vk {
+        0x10 => [0x10, 0xA0, 0xA1],
+        0x11 => [0x11, 0xA2, 0xA3],
+        0x12 => [0x12, 0xA4, 0xA5],
+        _ => [vk; 3],
+    };
     let held = |vk: u8| match mouse_bit(vk) {
         Some(bit) => mb & bit != 0,
-        None => keys.iter().any(|k| k.virtual_key == vk),
+        None => keys.iter().any(|k| sides(vk).contains(&k.virtual_key)),
     };
     let notch = |vk: u8| (vk == binds::WHEEL_UP && wheel > 0) || (vk == binds::WHEEL_DOWN && wheel < 0);
-    let pressed = STATE.lock().unwrap_or_else(|e| e.into_inner()).step(cfg, held, notch, std::time::Instant::now());
+    let pressed = {
+        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = state.ctx(cfg.context(world_context(), held));
+        MOUSE_IS_STICK.store(cfg.mouse_mode(ctx) != binds::MouseMode::Camera, Ordering::Relaxed);
+        state.step(cfg, ctx, held, notch, std::time::Instant::now())
+    };
 
     let dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
     let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
     let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed)).max(0.05);
     // Raw mouse counts per poll to [-1, 1] stick deflection.
-    let scale = 0.045 * sens;
+    let scale = 0.045 * sens * cfg.stick_speed;
     let mut rx = (dx * scale).clamp(-1.0, 1.0);
     let y_sign = if INVERT_Y.load(Ordering::Relaxed) {
         1.0
@@ -584,17 +635,18 @@ mod tests {
     fn prompts_show_the_bound_keys() {
         use larp_core::pad::PadControl as C;
         let of = |b: &Binds, c: C| bound_keys_of(b).into_iter().find(|(k, _)| *k == c).map(|(_, v)| v);
-        let b = Binds::from_ini(&HashMap::new());
-        assert_eq!(of(&b, C::RightTrigger), Some(vec![0x01]));
-        assert_eq!(of(&b, C::LeftShoulder), Some(vec![0x09, 0x05]));
+        // [general] and [foot] first, then [vehicle] and [menu].
+        let b = Binds::from_text("");
+        assert_eq!(of(&b, C::RightTrigger), Some(vec![0x01, b'W', b'C']));
+        assert_eq!(of(&b, C::LeftShoulder), Some(vec![0x09, b'R', b'Q', 0x05]));
         assert_eq!(of(&b, C::X), Some(vec![0x20, b'X']));
         assert_eq!(of(&b, C::LeftStickUp), Some(vec![b'W']));
-        let b = Binds::from_ini(&binds::parse_ini("melee = Mouse4
+        let b = Binds::from_text("melee = Mouse4
 shoot_key = Mouse5
-"));
-        assert_eq!(of(&b, C::B), Some(vec![0x05, b'R', 0x08]));
-        assert_eq!(of(&b, C::LeftShoulder), Some(vec![0x09]));
-        assert_eq!(of(&b, C::RightTrigger), Some(vec![0x06]));
+");
+        assert_eq!(of(&b, C::B), Some(vec![0x05, b'R', b'V', 0x1B, 0x08, 0x02]));
+        assert_eq!(of(&b, C::LeftShoulder), Some(vec![0x09, b'R', b'Q', 0x05]));
+        assert_eq!(of(&b, C::RightTrigger), Some(vec![0x06, b'W', b'C']));
     }
 
     #[test]
