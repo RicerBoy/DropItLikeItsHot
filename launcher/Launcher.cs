@@ -320,6 +320,75 @@ namespace Larp
         }
     }
 
+    // The controllers `larp pads` lists (SDL3's view, else XInput's and larp's own PlayStation reader), for
+    // the Controls page's line and its entry in the sidebar. Its lines: `sdl <what>` or `sdl missing <why>`,
+    // then `pad <type> <source> <name>` (crates\larp-hle\src\modules\gameinput\sdl.rs, list).
+    static class Pads
+    {
+        public class Pad { public string Type, Source, Name; }
+
+        // larp.exe's answer, or null when it did not give one within 5 s.
+        public static string Ask(string larp)
+        {
+            try
+            {
+                ProcessStartInfo i = new ProcessStartInfo(larp, "pads");
+                i.WorkingDirectory = Path.GetDirectoryName(larp);
+                i.UseShellExecute = false; i.CreateNoWindow = true; i.RedirectStandardOutput = true;
+                using (Process p = Process.Start(i))
+                {
+                    System.Threading.Tasks.Task<string> said = p.StandardOutput.ReadToEndAsync();
+                    if (!p.WaitForExit(5000)) { try { p.Kill(); } catch (InvalidOperationException) { } return null; }
+                    return said.Wait(1000) ? said.Result : null;
+                }
+            }
+            catch (Exception) { return null; }
+        }
+
+        public static List<Pad> Parse(string said)
+        {
+            List<Pad> pads = new List<Pad>();
+            foreach (string line in (said ?? "").Split('\n'))
+            {
+                string[] w = line.Trim().Split(new char[] { ' ' }, 4);
+                if (w.Length == 4 && w[0] == "pad") pads.Add(new Pad { Type = w[1], Source = w[2], Name = w[3] });
+            }
+            return pads;
+        }
+
+        static string Kind(string type)
+        {
+            switch (type)
+            {
+                case "ps5": return "PlayStation 5";
+                case "ps4": return "PlayStation 4";
+                case "ps3": return "PlayStation 3";
+                case "xbox360": case "xboxone": return "Xbox";
+                case "switch": return "Nintendo Switch";
+                default: return "controller";
+            }
+        }
+
+        // The sidebar's word for the pad in front (the page's line lists them all): the PlayStation pad's own
+        // name, else its kind; with no pad, the keyboard. Short: the entry has room for a word.
+        public static string Summary(List<Pad> pads)
+        {
+            if (pads.Count == 0) return "Keyboard";
+            Pad first = pads.Find(p => p.Type == "ps5") ?? pads.Find(p => p.Type == "ps4") ?? pads[0];
+            string word = first.Type == "ps5" ? (first.Name.Contains("Edge") ? "DualSense Edge" : "DualSense") : first.Type == "ps4" ? "DualShock 4" : Kind(first.Type);
+            return word;
+        }
+
+        // The Controls page's line: what is connected, and SDL3.dll when it is missing.
+        public static string Status(List<Pad> pads, bool sdl)
+        {
+            List<string> each = new List<string>();
+            foreach (Pad p in pads) each.Add(p.Name + " (" + Kind(p.Type) + ")");
+            string line = pads.Count == 0 ? "No controller connected: keyboard and mouse." : "Connected: " + string.Join(", ", each.ToArray()) + ".";
+            return sdl ? line : line + " PlayStation controllers need SDL3.dll beside larp.exe.";
+        }
+    }
+
     static class Settings
     {
         // Upscaler quality's names for an output size: the share, and the render size larp makes of it
@@ -591,6 +660,23 @@ namespace Larp
                 "The button pictures in the game's prompts, set at the start.")
                 { Env = "LARP_PROMPTS", Sets = new string[] { null, "xbox", "playstation", "keys" },
                   Notes = new string[] { "PlayStation with a DualSense or DS4, else Xbox.", null, null, "The keys and mouse buttons controls.ini binds." } });
+            list.Add(new Opt(Group.Controls, "pad_rumble", "Rumble", "on",
+                new string[] { "on", "off" },
+                new string[] { "On", "Off" },
+                "The controller's vibration motors, a DualSense's and DualShock 4's too. They stop while the game is not the window in front." + f10) { Ini = "pad_rumble" });
+            list.Add(new Opt(Group.Controls, "ds_triggers", "Adaptive triggers", "default",
+                new string[] { "default", "on", "off" },
+                new string[] { "Automatic", "On", "Off" },
+                "A DualSense's triggers push back as on the PlayStation: weapons, the R2 notch when driving, trigger rumble. Released when the game loses focus or ends." + f10)
+                { Ini = "ds_triggers", Notes = new string[] { "On when a DualSense is connected at the start.", null, null } });
+            list.Add(new Opt(Group.Controls, "ds_trigger_strength", "Trigger strength", "100%",
+                new string[] { "100%", "75%", "50%", "25%" },
+                new string[] { "Full", "75%", "50%", "25%" },
+                "How hard a DualSense's adaptive triggers push back: the game's own strength, or less. Every effect stays, only weaker." + f10) { Ini = "ds_trigger_strength", Kind = Kind.Segments });
+            list.Add(new Opt(Group.Controls, "ds_haptics", "Haptics", "off",
+                new string[] { "off", "on" },
+                new string[] { "Off", "On" },
+                "A DualSense connected by USB plays the PlayStation version's haptic effects on its actuators (through the controller's audio device; Bluetooth has none). New in 1.2.4, so off by default." + f10) { Ini = "ds_haptics" });
             list.Add(new Opt(Group.Controls, "mouse_mode", "Mouse look", "direct",
                 new string[] { "direct", "stick" },
                 new string[] { "1:1 camera", "Right stick" },
@@ -947,6 +1033,9 @@ namespace Larp
 
         readonly List<Card> cards = new List<Card>();       // each page's card of rows
         readonly List<Label> titleValues = new List<Label>(); // each page's value beside its title, muted
+        readonly List<Label> abouts = new List<Label>();      // each page's line under its title
+        string padSummary = "";   // the Controls entry's value: `larp pads`' answer, short ("" until it came)
+        bool padsAsked;           // `larp pads` runs
         bool fitted;   // the form has been scaled to the display: what moves now moves in its pixels
 
         // The layout, in pixels of a 96-DPI screen: a sidebar of pages, and the page shown beside it: its title,
@@ -1107,6 +1196,7 @@ namespace Larp
                 else if (!File.Exists(store.Get("game_exe", ""))) PickGame();
                 string warning = Machine.Warning();
                 if (status.Text.Length == 0) status.Text = set != null && warning.Length > 0 ? set + " " + warning : set ?? warning;
+                FindPads();
             };
         }
 
@@ -1130,9 +1220,11 @@ namespace Larp
             value.Location = new Point(Pad - 2 + Theme.Unscaled(head.PreferredWidth) + 4, 20);
             Label line = Theme.Label(about, Theme.Small, Theme.Dim);
             line.Location = new Point(Pad, 60);
+            line.MaximumSize = new Size(RowsW, 0);   // a long line (the Controls page's controllers) wraps
             Card card = new Card();
             card.SetBounds(Pad, CardTop, RowsW, 2 * Inset);
             p.Controls.AddRange(new Control[] { head, value, line, card });
+            abouts.Add(line);
             pages.Add(p);
             cards.Add(card);
             titleValues.Add(value);
@@ -1161,6 +1253,38 @@ namespace Larp
             help.Top = cards[at].Bottom + (fitted ? Theme.S(12) : 12);
             help.Set("Settings", HelpPane.Hint);
             store.Set("page", nav[at].Text);
+            if (nav[at].Text == "Controls" && IsHandleCreated) FindPads();   // at the start: once shown
+        }
+
+        // Asks larp.exe which controllers are connected (hidden, off the window's thread), and shows it on the
+        // Controls page and its sidebar entry. Again each time the page is shown: a pad plugged in since shows.
+        void FindPads()
+        {
+            string larp = Settings.LarpExe();
+            if (larp == null || padsAsked || game != null) return;
+            padsAsked = true;
+            int at = nav.FindIndex(b => b.Text == "Controls");
+            if (abouts[at].Text.Length == 0 || padSummary.Length == 0) abouts[at].Text = "Looking for controllers...";
+            bool sdl = File.Exists(Path.Combine(Path.GetDirectoryName(larp), "SDL3.dll"));
+            Thread t = new Thread(delegate()
+            {
+                string said = Pads.Ask(larp);
+                try
+                {
+                    BeginInvoke((Action)delegate
+                    {
+                        padsAsked = false;
+                        List<Pads.Pad> pads = Pads.Parse(said);
+                        abouts[at].Text = said == null ? "Mouse and keyboard, and the button pictures in the game's prompts" : Pads.Status(pads, sdl);
+                        abouts[at].ForeColor = sdl || said == null ? Theme.Dim : Theme.Accent;
+                        padSummary = said == null ? "" : Pads.Summary(pads);
+                        Values();
+                    });
+                }
+                catch (InvalidOperationException) { padsAsked = false; }   // the window is gone
+            });
+            t.IsBackground = true;
+            t.Start();
         }
 
         // What a page is set to, short: beside its entry in the sidebar and its title ("" for none).
@@ -1186,6 +1310,8 @@ namespace Larp
                     string f = Settings.Value(store, opts, "framegen");
                     return f == "off" ? "Off" : f;
                 }
+                case "Controls":
+                    return padSummary;
                 default:
                     return "";
             }
