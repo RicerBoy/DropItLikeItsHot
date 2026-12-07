@@ -35,6 +35,7 @@ mod binds;
 pub(crate) mod menumouse;
 pub(crate) mod mnk;
 mod mouse;
+mod padcursor;
 pub(crate) use mnk::aim_settings;
 pub(crate) use mouse::{direct_aim, setting};
 
@@ -46,13 +47,18 @@ mod playstation;
 mod script;
 mod sdl;
 mod stats;
+mod taps;
 
-/// The keys the key-cap prompts show for each pad control: `controls.ini`'s (or
-/// its defaults), unless pads only (`LARP_CONTROLS=pad`) or Darner's
-/// `bindings.ini` (`LARP_MNK_BINDINGS`) has the keyboard; `None` then.
+/// The keys the key-cap prompts show for each pad control: Darner's
+/// `bindings.ini`'s where it has the keyboard (`LARP_MNK_BINDINGS`; the first
+/// key bound to each control, the sprint key for running; larp-frontier),
+/// else `controls.ini`'s (or its defaults); `None` with pads only
+/// (`LARP_CONTROLS=pad`).
 pub fn prompt_keys() -> Option<Vec<(larp_core::pad::PadControl, Vec<u8>)>> {
-    let ours = mouse::controls_mode() != mouse::ControlsMode::Pad && std::env::var_os("LARP_MNK_BINDINGS").is_none();
-    ours.then(mouse::bound_keys)
+    if std::env::var_os("LARP_MNK_BINDINGS").is_some() {
+        return mnk::prompt_keys();
+    }
+    (mouse::controls_mode() != mouse::ControlsMode::Pad).then(mouse::bound_keys)
 }
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
@@ -146,6 +152,27 @@ impl PadState {
                 .iter()
                 .any(|v| v.abs() > 0.25)
     }
+}
+
+/// Whether a stick of `pad` was pushed past half way since the last poll
+/// (`held`: it was at the last poll; updated). From larp-frontier, after
+/// DelusionFix 1.6.0.
+fn stick_pushed(held: &mut bool, pad: &PadState) -> bool {
+    let now = [pad.left_x, pad.left_y, pad.right_x, pad.right_y].iter().any(|v| v.abs() > 0.5);
+    let pushed = now && !*held;
+    *held = now;
+    pushed
+}
+
+#[cfg(test)]
+#[test]
+fn a_held_stick_counts_once() {
+    let mut held = false;
+    let pad = PadState { left_x: 0.8, ..Default::default() };
+    assert!(stick_pushed(&mut held, &pad));
+    assert!(!stick_pushed(&mut held, &pad), "held: not again");
+    assert!(!stick_pushed(&mut held, &PadState::default()));
+    assert!(stick_pushed(&mut held, &pad), "pushed anew");
 }
 
 /// A pad of the host's (not the script, not the keyboard) is the device in use: set when one
@@ -638,6 +665,10 @@ struct State {
     pending: Vec<Event>,
     /// Device callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
+    /// Key and mouse-button taps kept until the title reads the pad ([`taps`]).
+    taps: taps::Taps,
+    /// A host pad's stick was past half way at the last poll ([`stick_pushed`]).
+    stick_held: bool,
 }
 
 pub struct Hub {
@@ -689,6 +720,8 @@ impl Hub {
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
+                taps: Default::default(),
+                stick_held: false,
             }),
             returned: Condvar::new(),
         }));
@@ -765,6 +798,9 @@ impl Hub {
         stats::host_pads(&pads, now());
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
+        for pad in pads.iter().flatten() {
+            padcursor::poll(pad);
+        }
         let (pad, keys) = held_at_menu(menu_input(merged(&pads), perf_key(keys)));
         let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();
@@ -821,6 +857,19 @@ impl State {
             None if HOST_PAD_USED.load(Ordering::Relaxed) => PadState::default(),
             None => fallback(&keys),
         };
+        // A tap shorter than a title frame stays pressed until the title reads it (`taps`).
+        let typed = self.taps.poll(typed, taps::on() && mnk::enabled(), now);
+        // The input used last, for the button prompts (`button_prompts = last`): a host pad pressing
+        // something, or the keys and mouse buttons (and the mouse moving). A stick counts when it is
+        // pushed, not while it stays held or drifts (DelusionFix 1.6.0's rising-edge rule).
+        let pad_used = stick_pushed(&mut self.stick_held, &pad)
+            || pad.buttons != 0
+            || pad.left_trigger > 0.25
+            || pad.right_trigger > 0.25;
+        let keys_used = typed.pressed() || crate::mouselook::moved_lately();
+        if (pad_used || keys_used) && larp_core::pad::note_input(keys_used && !pad_used) {
+            tracing::debug!(keyboard = keys_used && !pad_used, "input: the input used last changed (button prompts)");
+        }
         self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -953,7 +1002,7 @@ extern "system" fn current_reading(
 ) -> HRESULT {
     let hub = hub(this);
     stats::call(stats::Call::Current, hub.index(device));
-    let state = hub.state();
+    let mut state = hub.state();
     let newest = |i: usize| {
         state.slots[i]
             .history
@@ -979,7 +1028,18 @@ extern "system" fn current_reading(
         "input: current reading"
     );
     counted(&state, hub.index(device), found, true);
-    hand(out, found)
+    let seen = found.and_then(|r| match r.value {
+        Value::Pad(p) => Some(p),
+        _ => None,
+    });
+    let result = hand(out, found);
+    // The taps this reading showed are done (`taps`).
+    if result == S_OK
+        && let Some(pad) = seen
+    {
+        state.taps.read(pad);
+    }
+    result
 }
 
 /// Counts what a reading call on `device` answers (`stats`).

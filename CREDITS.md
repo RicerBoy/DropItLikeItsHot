@@ -354,3 +354,43 @@ Quality-of-life ports for 1.2.4 (branch `feat/qol-124`), each GPL-3.0-or-later l
   another larp build's key mapper, preset 6). The aircraft test (`crates/larp-hle/src/vehicle.rs` `is_aircraft`) and
   the flying and vehicle keys' pad inputs follow larp-frontier v2026.12.07.RC1 (`vehicle.rs`, `mnk.rs` `seat_pad`;
   GPL-3.0-or-later, from gamingwithhomie/larp and Darner by TrustNo1).
+
+From cuddlyblanket/larp-frontier (github.com/cuddlyblanket/larp-frontier, GPL-3.0-or-later), for 1.2.4 (branch
+`port/frontier`), each ported by hand:
+- dddba1532: `LARP_UPSCALER_SCALE` by a mode's name (`crates/larp-hle/src/settings.rs` `choice_named`).
+- 9f414d87d, in part: short key taps kept until read (`crates/larp-hle/src/modules/gameinput/taps.rs`), itself from
+  gamingwithhomie's larp 1.1.8 (`gameinput/taps.rs`, GPL-3.0).
+- 9f414d87d, in part: the cursor hidden while a pad plays (`crates/larp-hle/src/modules/gameinput/padcursor.rs`), from
+  CNF's larp 2026-12-06e; here off by default, a settings.ini / F10 option.
+- 7cf416bd8: button prompts by the input used last (`crates/larp-game/src/prompts/hook.rs` `Mode::Auto`,
+  `larp-core` `pad::note_input`, `larp-hle` `mouselook::moved_lately`); here the `last` choice of `button_prompts`.
+  With 4b46e2e40's rising-edge stick rule (DelusionFix 1.6.0, DelusionalWizard).
+- c1a7ca039: the monitor choice (`crates/larp-gpu/src/monitor.rs`, the window's place in `host.rs` `make_window`);
+  here a settings.ini / F10 option, the frame cap's use of it left out.
+- 2ceb1584b, ba376285f, in part: the RTX 40 multi frame generation unlock (`crates/larp-gpu/src/mfg_unlock.rs`, CNF's
+  larp 2026-12-07, after dashdogy/MFG-Unlocker, MIT: its `ngx_mfg_gate.h` branch and `patcher.cpp` maximum); here off by
+  default, a settings.ini / F10 option, also on the Skodar path, and left to the MFG Unlocker mod where that is loaded.
+- e3236731d, in part: DLSS features of destroyed contexts reused (`crates/larp-gpu/src/dlss.rs` `SPARE`, `spare_fits`);
+  here behind `LARP_DLSS_REUSE=1`, the first frame on a reused feature reset.
+- 70710131f, 9eda4bcbe, 3e28436d7, b5214a66d: the frame cap and smooth pacing (`crates/larp-gpu/src/framecap.rs`); here
+  both off by default, settings.ini / F10 options, the presents always paced (no Reflex limit), the auto cap on the
+  monitor of `monitor` (c1a7ca039).
+- a2dc2ee10, 4b46e2e40, in part: the HDR tone mapping before the HUD (`crates/larp-gpu/src/tonemap.rs`; the layer's
+  constants in `shader_replace.rs`, `pipeline/host.rs`, `draw.rs`; `.hdr` names in `apps/larp/build.rs`), itself after
+  sov87/hdr-larp (GPL-3.0-or-later: its PS_Composite tone mapper, grading and PQ shoulder bypass, the shaders kept
+  locally, not here) and RenoDX by clshortfuse (MIT: RenoDRT and the grading's conventions); here off by default, read
+  from a folder of its own (`replace-hdr`).
+- The dark title bar (`crates/larp-hle/src/modules/theme.rs`, as frontier carries it from Darner's `theme.rs`, GPL-3.0-or-later).
+- The memory speed check of `advisor.rs` (`apps/larp/src/advisor.rs`, its SMBIOS parser and tests).
+- `larp zip-logs` (`apps/larp/src/ziplogs.rs`: its zip writer, text decoding and tests; the folders and a redaction in
+  any case ours).
+- b99a4868a, in part: key-cap prompts from `bindings.ini` (`crates/larp-hle/src/modules/gameinput/mnk.rs` `prompt_keys`).
+- bdbfdeb50, in part: the ray-tracing positions pass's transform read once a thread, the structures' map behind a
+  read-write lock, the empty structure's and the counts' addresses kept (`crates/larp-gpu/src/rt.rs`, CNF's larp
+  2026-12-07).
+- bdbfdeb50, in part: `LARP_RT_NARROW_BARRIERS` (`crates/larp-gpu/src/rt.rs` `uav_barrier_for`), here off by default.
+- 327d704 (the memory write-up's `cardmem.rs`): the video memory limit (`vram_limit`, `ask_percent`), by cuddlyblanket;
+  here one place makes the budget the lowest of the system's, `--card-budget`, the limit and the memory watch's hold
+  (`cardmem::bound`).
+- 327d704 (the write-up's `kept_texture_cap.rs`): the kept-texture cap on cards of 12 GB or less, on by default, by
+  cuddlyblanket after DelusionFix 1.6.0's cap (DelusionalWizard, community larp 1.2); merged with our `LARP_KEPT_MAX_MB`.

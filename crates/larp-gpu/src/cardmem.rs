@@ -16,7 +16,11 @@
 //! a copy made on a title thread costs no call into the system. The launch
 //! may name a lower budget (`larp run --card-budget`, [`ask`]): for a
 //! card other programs share, and for a run on a large card that is to
-//! behave as a small one.
+//! behave as a small one. The player may hold it to a share of the card's
+//! own memory (`vram_limit`, F10 and the launcher, [`ask_percent`]; live),
+//! and the memory watch holds it at the use for a while (`crate::memwatch`,
+//! [`press`]). The budget is the lowest of the four ([`bound`]), each kept
+//! apart, so none overwrites another; the log says which one bounds.
 //!
 //! **The target** is the budget less a margin ([`Figures::target`]): the
 //! system's budget moves by hundreds of MB while a title runs, and what no
@@ -41,7 +45,7 @@
 //! line ([`line`]).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
@@ -89,38 +93,108 @@ pub(crate) fn class(pool: Pool) -> Class {
     }
 }
 
-/// The budget the launch asked for, in bytes; 0: the system's. The memory
-/// watch's trim lowers it for a while ([`press`]).
-static ASKED: AtomicU64 = AtomicU64::new(0);
-/// The launch's own ([`ask`]), which [`press`] goes back to.
+/// The budget the launch asked for (`--card-budget`, [`ask`]), in bytes; 0: none.
 static LAUNCH: AtomicU64 = AtomicU64::new(0);
+/// The memory watch's hold ([`press`]), in bytes; 0: none.
+static HOLD: AtomicU64 = AtomicU64::new(0);
+/// The player's video memory limit ([`ask_percent`]): a share of the card's
+/// own memory, 50 to 90; 0: none.
+static PERCENT: AtomicU32 = AtomicU32::new(0);
 
 /// The memory watch's trim (`crate::memwatch`): the budget is held at
-/// `budget` bytes, or the launch's where lower (0: back to the launch's).
-/// The once-a-frame look loads it as it loads the launch's, so what this
+/// `budget` bytes, where that is the lowest (0: the hold ends). The
+/// once-a-frame look takes it with the other bounds ([`bound`]), so what this
 /// module does near the target follows with nothing added to the frame: kept
 /// mip textures dropped, empty heaps past [`SPARES_TIGHT`] given back, no new
-/// heap or card copy past it.
+/// heap or card copy past it. It never touches the launch's budget or the
+/// player's limit.
 pub(crate) fn press(budget: u64) {
-    ASKED.store(held(LAUNCH.load(Relaxed), budget), Relaxed);
+    HOLD.store(budget, Relaxed);
 }
 
-/// The lower of two budgets, 0 standing for none.
-fn held(launch: u64, budget: u64) -> u64 {
-    match (launch, budget) {
-        (0, b) | (b, 0) => b,
-        (l, b) => l.min(b),
+/// The video memory limit (`vram_limit` in settings.ini and F10, the
+/// launcher, `LARP_CARD_BUDGET_PERCENT`; larp-frontier): the budget held to
+/// `percent` of the card's own memory, 50 to 90 (0: none). Taken at the next
+/// look; the lowest of it, the system's, the launch's and the memory
+/// watch's hold is the budget ([`bound`]).
+pub fn ask_percent(percent: u32) {
+    let p = if percent == 0 { 0 } else { percent.clamp(50, 90) };
+    if PERCENT.swap(p, Relaxed) != p {
+        tracing::info!(percent = p, "card memory: video memory limit (0: none), of the card's own memory");
     }
+}
+
+/// [`PERCENT`] of the card's own memory, in bytes; 0 for none (or where the
+/// card's size is not known).
+fn limit_bytes() -> u64 {
+    let percent = u64::from(PERCENT.load(Relaxed));
+    if percent == 0 {
+        return 0;
+    }
+    static TOTAL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let total = match TOTAL.get() {
+        Some(t) => *t,
+        None => {
+            let Some(t) = crate::host::host().and_then(|h| h.dedicated_video_memory()) else { return 0 };
+            *TOTAL.get_or_init(|| t)
+        }
+    };
+    total / 100 * percent
+}
+
+/// What bounds the budget ([`bound`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Bound {
+    /// Windows' budget for the process.
+    System,
+    /// The launch's `--card-budget`.
+    Launch,
+    /// The player's video memory limit (`vram_limit`).
+    Limit,
+    /// The memory watch's hold (`crate::memwatch`).
+    Watch,
+}
+
+impl Bound {
+    fn name(self) -> &'static str {
+        match self {
+            Bound::System => "the system's budget",
+            Bound::Launch => "--card-budget",
+            Bound::Limit => "the video memory limit (vram_limit)",
+            Bound::Watch => "the memory watch's trim",
+        }
+    }
+}
+
+/// The budget: the lowest of the system's and of the launch's, the player's
+/// limit and the memory watch's hold where each is set (0: not set), and
+/// which of them it is (the first of equals, in that order).
+pub(crate) fn bound(system: u64, launch: u64, limit: u64, hold: u64) -> (u64, Bound) {
+    [(launch, Bound::Launch), (limit, Bound::Limit), (hold, Bound::Watch)]
+        .into_iter()
+        .filter(|&(b, _)| b != 0)
+        .fold((system, Bound::System), |low, b| if b.0 < low.0 { b } else { low })
 }
 
 #[cfg(test)]
 #[test]
-fn the_trim_holds_the_lower_budget() {
-    assert_eq!(held(0, 0), 0);
-    assert_eq!(held(0, 9 << 30), 9 << 30);
-    assert_eq!(held(8 << 30, 0), 8 << 30);
-    assert_eq!(held(8 << 30, 9 << 30), 8 << 30);
-    assert_eq!(held(10 << 30, 9 << 30), 9 << 30);
+fn the_budget_is_the_lowest_bound_and_none_overwrites_another() {
+    const GB: u64 = 1 << 30;
+    // Nothing set: the system's.
+    assert_eq!(bound(10 * GB, 0, 0, 0), (10 * GB, Bound::System));
+    // Each alone, where it is lower than the system's; not where it is higher.
+    assert_eq!(bound(10 * GB, 8 * GB, 0, 0), (8 * GB, Bound::Launch));
+    assert_eq!(bound(10 * GB, 0, 7 * GB, 0), (7 * GB, Bound::Limit));
+    assert_eq!(bound(10 * GB, 0, 0, 9 * GB), (9 * GB, Bound::Watch));
+    assert_eq!(bound(6 * GB, 8 * GB, 7 * GB, 9 * GB), (6 * GB, Bound::System));
+    // A limit and the watch: the lower holds, and the other comes back when it goes.
+    assert_eq!(bound(10 * GB, 0, 7 * GB, 9 * GB), (7 * GB, Bound::Limit));
+    assert_eq!(bound(10 * GB, 0, 8 * GB, 6 * GB), (6 * GB, Bound::Watch));
+    assert_eq!(bound(10 * GB, 0, 8 * GB, 0), (8 * GB, Bound::Limit), "the watch's release leaves the limit");
+    assert_eq!(bound(10 * GB, 0, 0, 6 * GB), (6 * GB, Bound::Watch), "the limit off leaves the watch's hold");
+    // All four.
+    assert_eq!(bound(10 * GB, 9 * GB, 8 * GB, 7 * GB), (7 * GB, Bound::Watch));
+    assert_eq!(bound(10 * GB, 5 * GB, 8 * GB, 7 * GB), (5 * GB, Bound::Launch));
 }
 
 /// The launch names a budget of the card's memory (`larp run
@@ -130,7 +204,6 @@ fn the_trim_holds_the_lower_budget() {
 pub fn ask(budget: Option<u64>) {
     let pascal = crate::hostcaps::pretend_pascal().then_some(crate::hostcaps::PASCAL_BUDGET_MB << 20);
     let budget = budget.into_iter().chain(pascal).min();
-    ASKED.store(budget.unwrap_or(0), Relaxed);
     LAUNCH.store(budget.unwrap_or(0), Relaxed);
     if let Some(b) = budget {
         tracing::info!("card memory: budget {} MB (--card-budget); the lower of it and the system's holds", b >> 20);
@@ -140,12 +213,14 @@ pub fn ask(budget: Option<u64>) {
 /// The card's memory as the layer goes by it, in bytes.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Figures {
-    /// The budget: the system's, or the launch's where that is lower.
+    /// The budget: the lowest of the system's and the set bounds ([`bound`]).
     pub(crate) budget: u64,
     /// The system's own budget.
     pub(crate) system: u64,
     /// The card's own memory in use, by the system's count.
     pub(crate) used: u64,
+    /// What bounds the budget ([`bound`]).
+    pub(crate) bound: Bound,
 }
 
 impl Figures {
@@ -228,19 +303,29 @@ fn look() -> (Option<Figures>, u64) {
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
         return (l.figures, l.heaps);
     }
-    let asked = ASKED.load(Relaxed);
-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
-        budget: if asked == 0 {
-            system
-        } else {
-            if asked > system {
-                larp_core::sense::fixed("--card-budget", asked >> 20, "more than the system gives the game on the card", system >> 20);
-            }
-            system.min(asked)
-        },
-        system,
-        used,
+    let (launch, limit, hold) = (LAUNCH.load(Relaxed), limit_bytes(), HOLD.load(Relaxed));
+    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| {
+        if launch > system {
+            larp_core::sense::fixed("--card-budget", launch >> 20, "more than the system gives the game on the card", system >> 20);
+        }
+        let (budget, bound) = bound(system, launch, limit, hold);
+        Figures { budget, system, used, bound }
     });
+    // Which bound holds the budget, said when it changes (not each frame).
+    static SAID: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+    if let Some(f) = l.figures
+        && SAID.swap(f.bound as u8, Relaxed) != f.bound as u8
+    {
+        tracing::info!(
+            budget_mb = f.budget >> 20,
+            system_mb = f.system >> 20,
+            launch_mb = launch >> 20,
+            limit_mb = limit >> 20,
+            watch_mb = hold >> 20,
+            "card memory: the budget is now bounded by {}",
+            f.bound.name()
+        );
+    }
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
@@ -438,10 +523,11 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
          placed {} on 4 KiB, {} MB less than at 64 KiB",
         mb(f.target()),
         mb(f.budget),
-        match (f.budget < f.system, ASKED.load(Relaxed) == LAUNCH.load(Relaxed)) {
-            (false, _) => "",
-            (true, true) => " (--card-budget)",
-            (true, false) => " (held by the memory watch's trim)",
+        match f.bound {
+            Bound::System => "",
+            Bound::Launch => " (--card-budget)",
+            Bound::Limit => " (the video memory limit)",
+            Bound::Watch => " (held by the memory watch's trim)",
         },
         if f.used > f.target() { "over" } else { "under" },
         mb(f.used.abs_diff(f.target())),
@@ -459,12 +545,12 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Figures, SPARES_ROOM, SPARES_TIGHT, spare_blocks};
+    use super::{Bound, Figures, SPARES_ROOM, SPARES_TIGHT, spare_blocks};
 
     const GB: u64 = 1 << 30;
 
     fn figures(budget: u64, used: u64) -> Option<Figures> {
-        Some(Figures { budget, system: budget, used })
+        Some(Figures { budget, system: budget, used, bound: Bound::System })
     }
 
     #[test]

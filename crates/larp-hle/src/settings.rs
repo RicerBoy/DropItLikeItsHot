@@ -160,6 +160,23 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         .map(Some)
 }
 
+/// The value of `s`'s choice named `text`, case and `_`/`-` for spaces
+/// left aside (`ultra_performance` is "ultra performance"; larp-frontier's).
+fn choice_named(s: &Setting, text: &str) -> Option<f64> {
+    let name = text.trim().replace(['_', '-'], " ");
+    s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(&name)).map(|c| c.value)
+}
+
+#[cfg(test)]
+#[test]
+fn upscaler_scale_takes_a_mode_name() {
+    let s = SETTINGS.iter().find(|s| s.key == "upscaler_mode").unwrap();
+    assert_eq!(choice_named(s, "Quality"), Some(2.0 / 3.0));
+    assert_eq!(choice_named(s, " ultra_performance "), Some(1.0 / 3.0));
+    assert_eq!(choice_named(s, "dlaa"), Some(1.0));
+    assert_eq!(choice_named(s, "0.5"), None);
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
@@ -171,7 +188,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         std::env::var(var).ok()?
     };
     let value = match s.target {
-        Target::UpscalerScale => within(var, &text, 0.33, 1.0, true),
+        // A part of the output's size, or a mode's name (`quality`, `ultra_performance`, `dlaa`).
+        Target::UpscalerScale => within(var, &text, 0.33, 1.0, true).or_else(|| choice_named(s, &text)),
         // The frame rate cap.
         Target::Field { .. } => within(var, &text, 1.0, 1000.0, true).map(f64::round),
         // One of the option's own values, by its text, or its number; off
@@ -228,7 +246,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if ["game", "title", "default", "off", "0"].iter().any(|w| t.eq_ignore_ascii_case(w)) => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (70.0..=120.0).contains(v)),
         },
-        Target::NvapiCvv | Target::Extra(Extra::ExitGame) => match text.trim().to_ascii_lowercase().as_str() {
+        Target::NvapiCvv | Target::Extra(Extra::ExitGame) | Target::MfgUnlock => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
@@ -236,6 +254,41 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // What reads the pads' variables at the start takes their own spellings (`ps`, `#RRGGBB`, `2`):
         // any text goes, as one of the choices where it is one.
         Target::Pad(_) => Some(s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map_or(-1.0, |c| c.value)),
+        // `primary`, a number, or (the variable's own) a device name, which `larp_gpu::monitor` reads itself.
+        Target::Monitor => match text.trim() {
+            t if t.eq_ignore_ascii_case("primary") => Some(0.0),
+            t => Some(t.parse::<u32>().map_or(-1.0, f64::from)),
+        },
+        // Any text goes: `larp_gpu::framecap` reads the variable itself (`auto`, `off`, 30 to 360).
+        Target::FrameCap | Target::FramePacing => {
+            Some(s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map_or(-1.0, |c| c.value))
+        }
+        // A tone mapper by its name, or a number.
+        Target::HdrTonemap { field: 0 } => {
+            let t = text.trim().to_ascii_lowercase();
+            if t == "off" {
+                Some(-1.0)
+            } else {
+                larp_gpu::tonemap::tone_mapper_of(&t).map(f64::from).or_else(|| t.parse::<f64>().ok().filter(|v| (-1.0..=4.0).contains(v)))
+            }
+        }
+        // The peak: `display` or nits.
+        Target::HdrTonemap { field: 1 } => match text.trim() {
+            t if t.eq_ignore_ascii_case("display") || t == "0" => Some(0.0),
+            t => t.parse::<f64>().ok().filter(|v| (200.0..=4000.0).contains(v)),
+        },
+        Target::HdrTonemap { field: 2 } => text.trim().parse::<f64>().ok().filter(|v| (80.0..=500.0).contains(v)),
+        Target::HdrTonemap { .. } => text.trim().parse::<f64>().ok().filter(|v| v.is_finite() && (0.0..=4.0).contains(v)),
+        Target::VramLimit => match text.trim().trim_end_matches('%') {
+            "0" | "off" => Some(0.0),
+            t => t.parse::<f64>().ok().filter(|v| (50.0..=90.0).contains(v)),
+        },
+        // MiB, or `auto` (the cap on every card), which `larp_gpu::mips` reads itself.
+        Target::KeptTextures => Some(text.trim().parse::<u32>().map_or(-1.0, f64::from)),
+        Target::KeptAutoCap => match text.trim() {
+            "0" | "off" => Some(0.0),
+            _ => Some(1.0),
+        },
         // No variable.
         Target::Perf(_) => None,
     };
@@ -348,6 +401,20 @@ fn ours(target: Target, value: Option<f64>) {
                 Perf::Background => perf::ask_background(value == Some(1.0)),
             }
         }
+        // Read when the window is made; -1: the variable's device name, read there.
+        Target::Monitor => larp_gpu::monitor::ask(value.filter(|v| *v >= 0.0).map_or(0, |v| v as u32)),
+        Target::MfgUnlock => larp_gpu::mfg_unlock::set(value == Some(1.0)),
+        // Read at the first present; the variables there win.
+        Target::FrameCap => larp_gpu::framecap::ask_cap(match value {
+            Some(1.0) => Some("auto".to_owned()),
+            Some(v) if v >= 30.0 => Some(format!("{v}")),
+            _ => None,
+        }),
+        Target::FramePacing => larp_gpu::framecap::ask_smooth(value == Some(1.0)),
+        Target::HdrTonemap { field } => larp_gpu::tonemap::ask(field, value),
+        Target::VramLimit => larp_gpu::cardmem::ask_percent(value.map_or(0, |v| v as u32)),
+        Target::KeptTextures => larp_gpu::mips::ask_kept(value.filter(|v| *v >= 0.0).map(|v| v as u64)),
+        Target::KeptAutoCap => larp_gpu::mips::ask_auto_cap(value != Some(0.0)),
         // Read at the start ([`chosen`]).
         Target::Pad(_) | Target::Extra(Extra::ExitGame) | Target::Field { .. } | Target::OutputSize { .. } => {}
     }
@@ -368,6 +435,12 @@ fn ours_status(target: Target) -> String {
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } | Target::Perf(_) | Target::Pad(_) => String::new(),
         Target::Extra(_) => String::new(),
+        Target::MfgUnlock => larp_gpu::mfg_unlock::status(),
+        Target::Monitor
+        | Target::FrameCap
+        | Target::FramePacing => String::new(),
+        Target::HdrTonemap { .. } => larp_gpu::tonemap::status(),
+        Target::VramLimit | Target::KeptTextures | Target::KeptAutoCap => String::new(),
     }
 }
 
@@ -721,7 +794,15 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::NvapiCvv
             | Target::Perf(_)
             | Target::Pad(_)
-            | Target::Extra(_) => None,
+            | Target::Extra(_)
+            | Target::Monitor
+            | Target::MfgUnlock
+            | Target::FrameCap
+            | Target::FramePacing
+            | Target::HdrTonemap { .. }
+            | Target::VramLimit
+            | Target::KeptTextures
+            | Target::KeptAutoCap => None,
         }
     }
 }
@@ -755,7 +836,15 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::NvapiCvv
             | Target::Perf(_)
             | Target::Pad(_)
-            | Target::Extra(_) => {}
+            | Target::Extra(_)
+            | Target::Monitor
+            | Target::MfgUnlock
+            | Target::FrameCap
+            | Target::FramePacing
+            | Target::HdrTonemap { .. }
+            | Target::VramLimit
+            | Target::KeptTextures
+            | Target::KeptAutoCap => {}
         }
     }
 }

@@ -12977,6 +12977,8 @@ impl Host {
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
+                // The frame cap and pacing (`crate::framecap`): with Streamline's or Skodar's frame generation one present is all of a frame's pictures.
+                crate::framecap::pace((crate::streamline::active() || crate::skodar::ready()) && crate::dlssfg::running().is_some(), true);
                 presented(p.swap_chain.Present(0, present_flags()));
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
@@ -13315,6 +13317,11 @@ impl Host {
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .is_some_and(|d| d.VendorId == 0x10de && d.DedicatedVideoMemory > 0)
+    }
+
+    /// The card's own memory, bytes (`crate::cardmem`'s video memory limit).
+    pub(crate) fn dedicated_video_memory(&self) -> Option<u64> {
+        self.adapter.as_ref().and_then(|a| unsafe { a.GetDesc1() }.ok()).map(|d| d.DedicatedVideoMemory as u64)
     }
 
     /// Both of the system's memory groups for this process, in bytes: for
@@ -13916,13 +13923,15 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             bottom: height as i32,
         };
         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
+        // In the middle of the monitor settings.ini names (`crate::monitor`).
+        let (x, y) = crate::monitor::window_origin(rect.right - rect.left, rect.bottom - rect.top).unwrap_or((CW_USEDEFAULT, CW_USEDEFAULT));
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
             w!("larp-dilih"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            x,
+            y,
             rect.right - rect.left,
             rect.bottom - rect.top,
             None,

@@ -235,7 +235,7 @@ namespace Larp
                 // No file yet: one is made with the rows.
                 Settings.Push(Stored("synced", "1", "upscaler", "fsr"), opts, ini);
                 Same("a new settings.ini", File.ReadAllText(ini).Replace("\r\n", "|"),
-                    "[picture]|frame_generator = default|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|texture_detail = full|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_rate = 60|frame_generation = off|upscaler_mode = performance|upscaler = fsr|resolution = 2560x1440|");
+                    "[picture]|frame_generator = default|vram_limit = off|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|texture_detail = full|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_rate = 60|frame_generation = off|upscaler_mode = performance|upscaler = fsr|resolution = 2560x1440|");
                 File.WriteAllText(ini, "; larp's settings\n[picture]\nupscaler = dlss-rr ; mine\nupscaler_mode = default\nframe_rate = 40\ngamma = 12\ntexture_detail = 0.25\n[untested]\nwater_quality = high\n");
                 Store s = Stored("synced", "1", "upscaler_mode", "quality", "fps", "60");
                 Settings.Pull(s, opts, ini);
@@ -243,7 +243,7 @@ namespace Larp
                 s.Set("framegen", "2x");
                 Settings.Push(s, opts, ini);
                 Same("pushed", File.ReadAllText(ini).Replace("\r\n", "|"),
-                    "; larp's settings|[picture]|frame_generator = default|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_generation = 2x|resolution = 2560x1440|upscaler = dlss-rr ; mine|upscaler_mode = quality|frame_rate = 40|gamma = 12|texture_detail = full|[untested]|water_quality = high|");
+                    "; larp's settings|[picture]|frame_generator = default|vram_limit = off|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_generation = 2x|resolution = 2560x1440|upscaler = dlss-rr ; mine|upscaler_mode = quality|frame_rate = 40|gamma = 12|texture_detail = full|[untested]|water_quality = high|");
                 DateTime written = File.GetLastWriteTimeUtc(ini);
                 Settings.Push(s, opts, ini);
                 Same("nothing changed, nothing written", File.GetLastWriteTimeUtc(ini).Ticks.ToString(), written.Ticks.ToString());
@@ -270,7 +270,7 @@ namespace Larp
                 Settings.Pull(s, opts, ini);
                 Settings.Push(s, opts, ini);
                 Same("an older launcher's choices", File.ReadAllText(ini).Replace("\r\n", "|"),
-                    "[picture]|frame_generator = dlss|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|texture_detail = 1 level down|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_generation = 3x|resolution = 2560x1440|upscaler = dlss|upscaler_mode = performance|frame_rate = 40|");
+                    "[picture]|frame_generator = dlss|vram_limit = off|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|texture_detail = 1 level down|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_generation = 3x|resolution = 2560x1440|upscaler = dlss|upscaler_mode = performance|frame_rate = 40|");
                 // From then on the file's (F10's) value comes in.
                 File.WriteAllText(ini, File.ReadAllText(ini).Replace("upscaler = dlss", "upscaler = off"));
                 Settings.Pull(s, opts, ini);

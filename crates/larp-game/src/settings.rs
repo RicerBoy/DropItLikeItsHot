@@ -73,6 +73,30 @@ pub enum Target {
     Pad(PadPart),
     /// Game options of the layer's own (`larp_hle`): [`Extra`].
     Extra(Extra),
+    /// The monitor the window opens on (`larp_gpu::monitor`): 0 the primary
+    /// one, else its number in Windows' order.
+    Monitor,
+    /// DLSS multi frame generation past 2x on RTX 40 cards
+    /// (`larp_gpu::mfg_unlock`): 0 off, 1 on.
+    MfgUnlock,
+    /// The layer's cap on pictures shown a second (`larp_gpu::framecap`):
+    /// 0 off, 1 auto (just under the monitor's refresh), else the number.
+    FrameCap,
+    /// The layer's frame pacing (`larp_gpu::framecap`): 0 the cap alone,
+    /// 1 smooth.
+    FramePacing,
+    /// One setting of the HDR tone mapping before the interface
+    /// (`larp_gpu::tonemap`, hdr-larp's): `field` its dword
+    /// (`larp_gpu::tonemap::Field`), the tone mapper's with -1 for off.
+    HdrTonemap { field: u8 },
+    /// The video memory limit (`larp_gpu::cardmem::ask_percent`): 0 none, else
+    /// 50 to 90 percent of the card's own memory.
+    VramLimit,
+    /// The kept textures' cap (`larp_gpu::mips::ask_kept`): MiB.
+    KeptTextures,
+    /// The automatic kept textures' cap on cards of 12 GB or less
+    /// (`larp_gpu::mips::ask_auto_cap`): 0 off, 1 on.
+    KeptAutoCap,
 }
 
 /// A setting of the performance panel.
@@ -97,6 +121,8 @@ pub enum PadPart {
     Triggers,
     /// A DualSense's lightbar (`LARP_DS_LIGHTBAR`).
     Lightbar,
+    /// The cursor hidden in fullscreen while a pad plays (`LARP_PAD_HIDES_CURSOR`).
+    HidesCursor,
 }
 
 /// A game option of the layer's own (QoL ports for 1.2.4).
@@ -139,6 +165,17 @@ impl Target {
             Target::Pad(PadPart::Lightbar) => Some("magenta with a DualSense at the start"),
             Target::Extra(Extra::FirstPersonFov) => Some("the game's"),
             Target::Extra(Extra::ExitGame) => Some("off"),
+            Target::Pad(PadPart::HidesCursor) => Some("off"),
+            Target::Monitor => Some("primary"),
+            Target::MfgUnlock => Some("off"),
+            Target::FrameCap => Some("off"),
+            Target::FramePacing => Some("cap"),
+            Target::HdrTonemap { field: 0 } => Some("off"),
+            Target::HdrTonemap { field: 1 } => Some("the display's peak"),
+            Target::HdrTonemap { .. } => Some("neutral (hdr-larp's Reference preset)"),
+            Target::VramLimit => Some("off: the system's budget"),
+            Target::KeptTextures => Some("a 24th of the target on cards of 12 GB or less, else the budget alone"),
+            Target::KeptAutoCap => Some("on"),
         }
     }
 
@@ -161,7 +198,15 @@ impl Target {
             | Target::NvapiCvv
             | Target::Perf(_)
             | Target::Pad(_)
-            | Target::Extra(_) => false,
+            | Target::Extra(_)
+            | Target::Monitor
+            | Target::MfgUnlock
+            | Target::FrameCap
+            | Target::FramePacing
+            | Target::HdrTonemap { .. }
+            | Target::VramLimit
+            | Target::KeptTextures
+            | Target::KeptAutoCap => false,
         }
     }
 }
@@ -302,13 +347,15 @@ impl Setting {
         }
         match self.key {
             "resolution" | "frame_rate" | "sync_interval" | "desired_fps" | "exposure" | "gamma" | "hud_placement" | "hud_scale"
-            | "first_person" | "motion_blur" | "motion_blur_limit" | "motion_blur_scale" => Topic::Display,
+            | "first_person" | "motion_blur" | "motion_blur_limit" | "motion_blur_scale" | "monitor" | "frame_cap"
+            | "frame_pacing" => Topic::Display,
+            "hdr_tonemap" | "hdr_peak_nits" | "hdr_game_nits" | "hdr_black_floor" | "hdr_highlights" | "hdr_shadows" | "hdr_contrast" | "hdr_saturation" | "hdr_vignette" => Topic::Display,
             "upscaler" | "upscaler_mode" | "upscaler_sharpening" | "scaling_mode" | "taa" | "sharpen_intensity" | "texture_detail" => {
                 Topic::Upscaling
             }
             "rt_directional_shadows" | "rt_local_shadows" | "rt_lod_light_shadows" | "rt_dynamic_shadows" | "shadow_soft_shadows"
             | "bvh_quality" => Topic::RayTracing,
-            "frame_generation" | "frame_generator" | "reflex" => Topic::FrameGeneration,
+            "frame_generation" | "frame_generator" | "reflex" | "dlss_mfg_unlock" => Topic::FrameGeneration,
             _ => Topic::Detail,
         }
     }
@@ -536,6 +583,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_FRAME_GENERATOR"),
     },
     Setting {
+        key: "dlss_mfg_unlock",
+        page: Page::Picture,
+        label: "RTX 40: DLSS 3x and 4x",
+        about: "Lets DLSS frame generation make 3x and 4x on RTX 40 cards, through Streamline or Skodar: NVIDIA's model and Streamline are changed in memory, never on disk, and nothing changes where their versions do not match. RTX 40 has no hardware frame pacing past 2x; RTX 50 has 3x and 4x already. Taken at the next start (CNF's larp, after dashdogy's MFG Unlocker).",
+        target: Target::MfgUnlock,
+        choices: SWITCH,
+        when: When::Restart("Streamline's maximum is read at its start"),
+        env: Some("LARP_DLSSG_UNLOCK"),
+    },
+    Setting {
         key: "reflex",
         page: Page::Picture,
         label: "NVIDIA Reflex",
@@ -609,12 +666,173 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_EXIT_GAME"),
     },
     Setting {
+        key: "frame_cap",
+        page: Page::Picture,
+        label: "Pictures-shown cap",
+        about: "The layer's cap on the pictures the screen shows a second, frame generation's included (the game's own frame-rate cap above holds the game's frames): off; auto, just under the monitor's refresh (144 Hz: 138) so variable refresh (G-SYNC, FreeSync) stays in its range; or a number. LARP_FRAME_CAP also takes any number from 30 to 360 (larp-frontier).",
+        target: Target::FrameCap,
+        choices: &[
+            c("off", 0.0),
+            c("auto", 1.0),
+            c("60", 60.0),
+            c("90", 90.0),
+            c("120", 120.0),
+            c("138", 138.0),
+            c("144", 144.0),
+            c("165", 165.0),
+            c("225", 225.0),
+            c("240", 240.0),
+        ],
+        when: When::Restart("read once, at the first present"),
+        env: Some("LARP_FRAME_CAP"),
+    },
+    Setting {
+        key: "frame_pacing",
+        page: Page::Picture,
+        label: "Frame pacing",
+        about: "cap: the game runs as fast as it can under the caps. smooth: its frames are held to the time they have lately taken, so they come at one even rate (and frame generation's pictures with them), at some cost in average frame rate where they are uneven (larp-frontier).",
+        target: Target::FramePacing,
+        choices: &[c("cap", 0.0), c("smooth", 1.0)],
+        when: When::Restart("read once, at the first present"),
+        env: Some("LARP_FRAME_PACING"),
+    },
+    Setting {
+        key: "hdr_tonemap",
+        page: Page::Picture,
+        label: "HDR tone mapper",
+        about: "Tone mapping and grading of the game's HDR scene before its HUD (hdr-larp's, after RenoDX; built in). RenoDRT is the reference; game keeps the game's own curve with the grading below; off leaves the game's picture untouched. Only with HDR on, and only where a tone mapper was chosen at the start (its shaders are read then); the rows below change at once (larp-frontier).",
+        target: Target::HdrTonemap { field: 0 },
+        choices: &[c("off", -1.0), c("game", 0.0), c("renodrt", 1.0), c("aces", 2.0), c("dice", 3.0), c("reinhard", 4.0)],
+        when: When::Now,
+        env: Some("LARP_HDR_TONEMAP"),
+    },
+    Setting {
+        key: "hdr_peak_nits",
+        page: Page::Picture,
+        label: "HDR tone mapper peak",
+        about: "The brightest the tone mapper lets highlights go, in nits; display: what Windows reports for the monitor (or LARP_HDR_MAX_NITS). Run Windows HDR Calibration for it to be right.",
+        target: Target::HdrTonemap { field: 1 },
+        choices: &[c("display", 0.0), c("400", 400.0), c("600", 600.0), c("800", 800.0), c("1000", 1000.0), c("1500", 1500.0), c("2000", 2000.0), c("4000", 4000.0)],
+        when: When::Now,
+        env: Some("LARP_HDR_PEAK_NITS"),
+    },
+    Setting {
+        key: "hdr_game_nits",
+        page: Page::Picture,
+        label: "HDR scene paper white",
+        about: "How bright the scene's white is, in nits (203 the reference). The HUD's own is LARP_HDR_PAPER_WHITE.",
+        target: Target::HdrTonemap { field: 2 },
+        choices: &[c("150", 150.0), c("175", 175.0), c("203", 203.0), c("250", 250.0), c("300", 300.0)],
+        when: When::Now,
+        env: Some("LARP_HDR_GAME_NITS"),
+    },
+    Setting {
+        key: "hdr_black_floor",
+        page: Page::Picture,
+        label: "HDR black floor",
+        about: "Lowers raised blacks toward true black without crushing shadows (OLEDs: 0.05 to 0.2).",
+        target: Target::HdrTonemap { field: 11 },
+        choices: &[c("0", 0.0), c("0.05", 0.05), c("0.1", 0.1), c("0.15", 0.15), c("0.2", 0.2), c("0.3", 0.3)],
+        when: When::Now,
+        env: Some("LARP_HDR_FLARE"),
+    },
+    Setting {
+        key: "hdr_highlights",
+        page: Page::Picture,
+        label: "HDR highlights",
+        about: "Highlight gain (1 neutral).",
+        target: Target::HdrTonemap { field: 5 },
+        choices: &[c("0.5", 0.5), c("0.75", 0.75), c("0.9", 0.9), c("1", 1.0), c("1.1", 1.1), c("1.25", 1.25), c("1.5", 1.5)],
+        when: When::Now,
+        env: Some("LARP_HDR_HIGHLIGHTS"),
+    },
+    Setting {
+        key: "hdr_shadows",
+        page: Page::Picture,
+        label: "HDR shadows",
+        about: "Shadow lift or depth (1 neutral).",
+        target: Target::HdrTonemap { field: 6 },
+        choices: &[c("0.5", 0.5), c("0.75", 0.75), c("0.9", 0.9), c("1", 1.0), c("1.1", 1.1), c("1.25", 1.25), c("1.5", 1.5)],
+        when: When::Now,
+        env: Some("LARP_HDR_SHADOWS"),
+    },
+    Setting {
+        key: "hdr_contrast",
+        page: Page::Picture,
+        label: "HDR contrast",
+        about: "Contrast around mid grey (1 neutral).",
+        target: Target::HdrTonemap { field: 7 },
+        choices: &[c("0.75", 0.75), c("0.9", 0.9), c("1", 1.0), c("1.1", 1.1), c("1.25", 1.25)],
+        when: When::Now,
+        env: Some("LARP_HDR_CONTRAST"),
+    },
+    Setting {
+        key: "hdr_saturation",
+        page: Page::Picture,
+        label: "HDR saturation",
+        about: "Global saturation (1 neutral).",
+        target: Target::HdrTonemap { field: 8 },
+        choices: &[c("0.75", 0.75), c("0.9", 0.9), c("1", 1.0), c("1.1", 1.1), c("1.25", 1.25)],
+        when: When::Now,
+        env: Some("LARP_HDR_SATURATION"),
+    },
+    Setting {
+        key: "hdr_vignette",
+        page: Page::Picture,
+        label: "HDR vignette",
+        about: "The game's vignette in the tone mapped picture: 0 removed (hdr-larp's reference), 1 as the game draws it.",
+        target: Target::HdrTonemap { field: 14 },
+        choices: &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0)],
+        when: When::Now,
+        env: Some("LARP_HDR_VIGNETTE"),
+    },
+    Setting {
+        key: "vram_limit",
+        page: Page::Picture,
+        label: "Video memory limit",
+        about: "Keeps larp under a share of the card's own memory: its kept textures and pools stay under it, leaving room for OBS, a browser or a second program. Off: the budget Windows gives. Taken at once; Windows' budget still holds where it is lower, and the memory watch may hold it lower for a while. The game's own streaming is not changed (larp-frontier).",
+        target: Target::VramLimit,
+        choices: &[c("off", 0.0), c("90%", 90.0), c("85%", 85.0), c("80%", 80.0), c("75%", 75.0), c("70%", 70.0), c("65%", 65.0), c("60%", 60.0), c("55%", 55.0), c("50%", 50.0)],
+        when: When::Now,
+        env: Some("LARP_CARD_BUDGET_PERCENT"),
+    },
+    Setting {
+        key: "kept_textures",
+        page: Page::Picture,
+        label: "Kept texture cache",
+        about: "The most video memory the cache of texture detail the game let go may keep. By default a 24th of the target on cards of 12 GB or less (128 to 512 MB), else as much as the budget leaves. Taken at the next start (DelusionFix 1.6.0, larp-frontier).",
+        target: Target::KeptTextures,
+        choices: &[c("2 GB", 2048.0), c("4 GB", 4096.0), c("8 GB", 8192.0), c("16 GB", 16384.0)],
+        when: When::Restart("read once, at the first trim"),
+        env: Some("LARP_KEPT_MAX_MB"),
+    },
+    Setting {
+        key: "kept_auto_cap",
+        page: Page::Picture,
+        label: "Kept texture cap on 8-12 GB cards",
+        about: "On cards of 12 GB or less the texture cache is capped by default (a 24th of the target, 128 to 512 MB) so it does not crowd out what the game streams; off keeps as much as the budget leaves. Taken at the next start (larp-frontier).",
+        target: Target::KeptAutoCap,
+        choices: SWITCH,
+        when: When::Restart("read once, at the first trim"),
+        env: Some("LARP_KEPT_AUTO_CAP"),
+    },
+    Setting {
+        key: "monitor",
+        page: Page::Picture,
+        label: "Monitor",
+        about: "The monitor the game's window opens on, in its middle: primary (where Windows puts it), or its number in Windows' order (Settings > System > Display). LARP_MONITOR also takes a device name such as \\\\.\\DISPLAY2.",
+        target: Target::Monitor,
+        choices: &[c("primary", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
+        when: When::Restart("the window is made once, at the start"),
+        env: Some("LARP_MONITOR"),
+    },
+    Setting {
         key: "button_prompts",
         page: Page::Picture,
         label: "Button prompts",
-        about: "The button pictures in the game's prompts: auto shows PlayStation symbols when a DualSense or DualShock 4 is connected at the start, else Xbox's; keys shows the keyboard keys controls.ini binds.",
+        about: "The button pictures in the game's prompts: auto shows PlayStation symbols when a DualSense or DualShock 4 is connected at the start, else Xbox's; keys shows the keyboard keys controls.ini binds; last follows the input used last (key caps after the keyboard or mouse, the pad's pictures after a pad) in each menu or HUD part loaded after the switch.",
         target: Target::Pad(PadPart::Prompts),
-        choices: &[c("auto", 0.0), c("xbox", 1.0), c("playstation", 2.0), c("keys", 3.0)],
+        choices: &[c("auto", 0.0), c("xbox", 1.0), c("playstation", 2.0), c("keys", 3.0), c("last", 4.0)],
         when: When::Restart("the title loads its button pictures once, at start"),
         env: Some("LARP_PROMPTS"),
     },
@@ -637,6 +855,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("magenta", 0.0), c("red", 1.0), c("amber", 2.0), c("white", 3.0), c("off", 4.0)],
         when: When::Restart("read once, when the pads are first opened"),
         env: Some("LARP_DS_LIGHTBAR"),
+    },
+    Setting {
+        key: "pad_hides_cursor",
+        page: Page::Picture,
+        label: "Hide cursor on controller",
+        about: "In fullscreen the mouse cursor hides while a pad plays; moving the mouse, a mouse button or a key shows it again (CNF's larp, by way of larp-frontier).",
+        target: Target::Pad(PadPart::HidesCursor),
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Restart("read once, when the pads are first opened"),
+        env: Some("LARP_PAD_HIDES_CURSOR"),
     },
     Setting {
         key: "perf_position",
@@ -900,6 +1128,12 @@ mod tests {
         assert_eq!(topic("button_prompts"), Topic::Controller);
         assert_eq!(topic("first_person_fov"), Topic::Display);
         assert_eq!(topic("exit_game"), Topic::Display);
+        assert_eq!(topic("pad_hides_cursor"), Topic::Controller);
+        assert_eq!(topic("monitor"), Topic::Display);
+        assert_eq!(topic("frame_cap"), Topic::Display);
+        assert_eq!(topic("frame_pacing"), Topic::Display);
+        assert_eq!(topic("hdr_tonemap"), Topic::Display);
+        assert_eq!(topic("dlss_mfg_unlock"), Topic::FrameGeneration);
         for key in ["perf_position", "perf_size", "perf_layout", "perf_background"] {
             assert_eq!(topic(key), Topic::PerfOverlay);
         }

@@ -172,6 +172,54 @@ it changes speed or behaviour:
   apart. An older `controls.ini` still works (its keys bind on foot, in general and in menus). The launcher's mouse
   rows now win over `controls.ini`'s sensitivity and invert.
 
+From cuddlyblanket/larp-frontier (GPL-3.0-or-later), ported by hand, each off by default where it changes behaviour:
+- `LARP_UPSCALER_SCALE` takes a mode's name too: `quality`, `balanced`, `performance`, `ultra_performance`, `dlaa`.
+- **Short key taps no longer missed** (with `bindings.ini`): a key or mouse button pressed and let go between two of
+  the title's frames stays pressed until the title reads the pad (at most 100 ms). On; `LARP_KEY_TAPS=0` turns it off.
+  From gamingwithhomie's larp 1.1.8, by way of larp-frontier.
+- **Hide the cursor on a controller** (`pad_hides_cursor` in settings.ini and on F10's Controller page,
+  `LARP_PAD_HIDES_CURSOR=1`; off by default): in fullscreen the mouse cursor hides while a pad plays and comes back
+  with the mouse, a mouse button or a key. From CNF's larp, by way of larp-frontier.
+- **Button prompts that follow the input used last** (`button_prompts = last`, F10's Controller page, `LARP_PROMPTS=last`):
+  key caps after the keyboard or mouse, the pad's pictures after a pad, in each menu or HUD part loaded after the
+  switch. A held or drifting stick does not count as using the pad. The default (`auto`) is unchanged.
+- **Monitor choice** (`monitor` in settings.ini and on F10's Display page, `LARP_MONITOR`): the game's window opens
+  in the middle of the monitor named, by its number in Windows' order (or a device name such as `\\.\DISPLAY2`
+  in the variable). Default `primary`: where Windows puts it, as before. Taken at the next start.
+- **RTX 40: DLSS frame generation at 3x and 4x, built in** (`dlss_mfg_unlock`, F10's Frame generation page,
+  `LARP_DLSSG_UNLOCK=1`; off by default): through Streamline or Skodar, NVIDIA's model and Streamline's maximum are
+  changed in memory (never on disk), only where their bytes match; else 2x stays. Not done while the MFG Unlocker mod
+  is loaded. From CNF's larp, after dashdogy/MFG-Unlocker (MIT).
+- `LARP_DLSS_REUSE=1` (off by default): the DLSS feature of a context the game destroyed is kept and taken again by the
+  next context that asks for the same, instead of a new one made (a 1.5 to 2 s hold at scene changes and cut-scenes).
+- **A cap on the pictures shown and smooth frame pacing** (`frame_cap`, `frame_pacing` in settings.ini and on F10's
+  Display page; `LARP_FRAME_CAP=auto|<30..360>`, `LARP_FRAME_PACING=smooth`; both off by default): `auto` caps just
+  under the monitor's refresh so variable refresh stays in range, frame generation's pictures counted; smooth pacing
+  holds the game's frames to the time they have lately taken, for an even rate at some cost in average frame rate.
+- **HDR tone mapping before the HUD** (`hdr_tonemap` and its rows on F10's Display page, `LARP_HDR_TONEMAP`; off by
+  default): hdr-larp's RenoDRT, ACES, DICE or Reinhard (or the game's curve with the grading) to the display's peak, in
+  place of the game's final composite, under larp-dilih's HDR10 output; peak, scene white, black floor, contrast,
+  saturation and more change live. Needs the `replace-hdr` shaders in the build.
+- The game window's title bar follows Windows' dark or light theme (`LARP_DARK_TITLE=0` leaves it as before, `1` always
+  dark). Darner's, by way of larp-frontier.
+- A line at the start when the PC's memory runs below its rated speed (XMP or EXPO off in the firmware);
+  `LARP_NO_ADVISOR=1` silences it.
+- `larp zip-logs`: the newest logs, settings.ini, crash notes and the launcher's settings in one .zip for a bug report,
+  the Windows user name taken out of every path.
+- Key-cap prompts with Darner's `bindings.ini` name the keys it binds (F for Interact), not the stand-in pad's.
+- Ray tracing: the positions pass reads an instance's transform once a thread instead of three times a triangle; the
+  structures' map is read under a shared lock, and two buffer addresses are kept instead of asked for each frame.
+  Same results; less card and processor time in the structure builds (CNF's larp, by way of larp-frontier).
+- `LARP_RT_NARROW_BARRIERS=1` (off by default, for an A/B): the ray-tracing structure copies and instance arrays wait
+  on the buffers they wrote alone, not on every unordered-access write before them.
+- **Video memory limit (F10/launcher): keep larp under a share of your card, for OBS or a browser.** `vram_limit` = off or
+  50% to 90% of the card's own memory (`LARP_CARD_BUDGET_PERCENT`), taken at once; Windows' budget, `--card-budget` and
+  the memory watch still hold where lower, and the log says which one bounds.
+- **8–12 GB cards: the texture cache is capped by default** (a 24th of the memory target, 128 to 512 MB), so kept
+  texture detail no longer crowds out what the game streams. `kept_auto_cap = off` (`LARP_KEPT_AUTO_CAP=0`) turns it off;
+  `kept_textures` (2 to 16 GB) or `LARP_KEPT_MAX_MB` sets a cap of your own. Larger cards are unchanged.
+
+
 ## 1.2.3 (2026-12-07)
 **Against 1.2.2 on the same bench** (Jason's house, continuous pans, 1440p DLSS Quality + Ray Reconstruction, RT on,
 empty settings, RTX 5080; PERF-123-final vs PERF-REG-r122): **33.6 fps vs 28.8 (+17%)**, median frame 24.9 ms vs 30.1,

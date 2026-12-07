@@ -136,6 +136,10 @@ its look, the mouse is the right stick as before.
 The launcher's Mouse rows (the variables) win over `controls.ini` for `sensitivity` and `invert_y`; for
 the other settings `controls.ini` wins. With `bindings.ini` the 1:1 look is `NativeAim` there, as before.
 
+**Short taps** (with `bindings.ini`): a key or mouse button pressed and let go between two of the title's
+frames stays pressed until the title reads the pad once (at most 100 ms), so a quick tap is no longer missed
+(gamingwithhomie's larp 1.1.8 `taps.rs`, by way of cuddlyblanket/larp-frontier). `LARP_KEY_TAPS=0` turns it off.
+
 The default layout is the owner's keymap (another larp build's key mapper, preset 6), whole: every
 situation has its own keys, in a section of its own, and [general] works in all of them. The package
 ships it as `controls.ini` (in the repository: `crates/larp-hle/src/modules/gameinput/keymap.txt`);
@@ -217,6 +221,12 @@ here changes a 16:9 output on a 16:9 monitor.
   as Alt+Enter does (for scripts; the launcher's Window row does the same).
   `fullscreen` is taken as borderless (exclusive full screen shows nothing with
   this swap chain).
+- The window's title bar follows Windows' dark or light app theme (`LARP_DARK_TITLE`: unset or `auto`; `1` always
+  dark; `0` leaves it as Windows draws it). Darner's `theme.rs` by way of cuddlyblanket/larp-frontier.
+- `monitor` (settings.ini, F10's Display page; `LARP_MONITOR`): the monitor the window opens on, in its middle:
+  `primary` (the default, where Windows puts it) or its number in Windows' order (1 to 4); the variable also takes
+  a device name such as `\\.\DISPLAY2`. Borderless (Alt+Enter, `LARP_DISPLAY_MODE`) then covers that monitor. Taken
+  at the next start (cuddlyblanket/larp-frontier c1a7ca039).
 
 ## Resolutions
 
@@ -317,11 +327,47 @@ launcher now has rows for them).
   chain carries HDR10 metadata at the display's peak; the F10/F3 panels show at
   paper white; DLSS-G, FSR FG and MVFG treat the HDR10 picture as PQ.
 - `exposure` (F10 menu, live; `LARP_EXPOSURE` -2.0 to +2.0 EV).
+- **HDR tone mapping before the HUD** (`hdr_tonemap` in settings.ini and on F10's Display page, `LARP_HDR_TONEMAP`;
+  off by default): with HDR on, the game's final composite (its twelve `PS_Composite` variants) and its PQ output's
+  highlight shoulder are replaced by hdr-larp's (sov87, GPL-3.0-or-later; RenoDRT and the grading after RenoDX by
+  clshortfuse, MIT): `renodrt`, `aces`, `dice`, `reinhard` or `game` (the game's curve with the grading) to the display's
+  peak, without the game's second highlight curve. It sits under the HDR10 output above: only the scene before the
+  HUD changes; the HUD keeps its paper white. Live rows: `hdr_peak_nits` (`display` or nits), `hdr_game_nits` (the
+  scene's white, 203), `hdr_black_floor`, `hdr_highlights`, `hdr_shadows`, `hdr_contrast`, `hdr_saturation`,
+  `hdr_vignette`; by variable only: `LARP_HDR_EXPOSURE`, `_HIGHLIGHT_SATURATION`, `_BLOWOUT`, `_HUE_CORRECTION`,
+  `_GRADE_STRENGTH` (`crates/larp-gpu/src/tonemap.rs`). The replacements are read only when a tone mapper is chosen at
+  the start, from `<hash>.pixel.hdr.dxil`, built from the local shaders' `replace-hdr` folder (not `replace`: a build
+  of another branch refuses names it does not know there). Their pipelines get a root parameter of 16 constants
+  (`b13 space50`), filled at each draw. From cuddlyblanket/larp-frontier (a2dc2ee10, 4b46e2e40).
 - `LARP_PROMPTS=auto|playstation|xbox|keys` (launcher: Button prompts): `auto`
   shows PlayStation symbols with a DualSense/DS4, else Xbox; `keys` shows keyboard
   key caps of what `controls.ini` binds (mouse buttons as LMB, RMB, MMB, M4, M5).
+  With Darner's `bindings.ini` (`LARP_MNK_BINDINGS`) the key caps name its keys instead (the first key bound to
+  each control, the sprint key for running), not the stand-in pad's (larp-frontier b99a4868a).
+  `last` (settings.ini `button_prompts = last`, F10's Controller page) follows the input used last: key caps
+  after a key, a mouse button or the mouse moving, the pad's pictures (PlayStation with a DualSense/DS4, else
+  Xbox) after a pad's button, trigger or a stick pushed (a held or drifting stick does not count). The switch
+  shows in each menu or HUD part the game loads after it (cuddlyblanket/larp-frontier 7cf416bd8; the stick rule
+  after DelusionFix 1.6.0).
+- `pad_hides_cursor = on` (settings.ini, F10 Controller page; `LARP_PAD_HIDES_CURSOR=1`), off by default: in
+  fullscreen (the window covers its monitor) the mouse cursor hides while a pad plays; moving the mouse a few
+  pixels, a mouse button or a key shows it again. From CNF's larp 2026-12-06e by way of larp-frontier.
 - `LARP_TRAINER=1`: shares a page with a Z-ROX mod menu so the pad's D-pad, A, B,
   LB and RB move the menu, not the game, while it is open (needs a mod loader).
+
+## Logs for a bug report
+
+`larp zip-logs` puts the newest logs (`LARP_LOG_DIR`, the launcher's `%LOCALAPPDATA%\larp-launcher\logs`, the
+program's own `logs`; eight from each), the game's `settings.ini` and `crashes.log` (under `LARP_DATA_DIR`), the
+launcher's `launcher.ini` and the `.ini` files beside larp.exe into one `larp-logs-<time>.zip` in the first logs
+folder, with the Windows user name taken out of every `C:\Users\<name>` path (any case, either slash). UTF-16 logs
+are read too. From cuddlyblanket/larp-frontier (`apps/larp/src/ziplogs.rs`).
+
+## Memory speed line
+
+At the start larp reads the memory modules' rated and configured speeds (SMBIOS, read-only, no administrator
+rights) and, where they run more than 200 MT/s below their rating, prints a line that XMP or EXPO may be off in the
+firmware. `LARP_NO_ADVISOR=1` silences it. From cuddlyblanket/larp-frontier's `advisor.rs` (`apps/larp/src/advisor.rs`).
 
 ## NVIDIA CPU-visible VRAM
 
@@ -382,6 +428,25 @@ Luma sharpen and vibrance run in one pass of ours right after the title's final 
 (`PS_Composite` and its variants, the programs `LARP_NO_VIGNETTE` changes), on the tone
 mapped picture and before the HUD is drawn (`crates/larp-gpu/src/postfx.rs`).
 
+## Pictures-shown cap and frame pacing (larp-frontier)
+
+Both off by default; settings.ini and F10's Display page, taken at the next start (`crates/larp-gpu/src/framecap.rs`).
+
+- `frame_cap` (`LARP_FRAME_CAP`): a cap on the pictures the screen shows a second, frame generation's included. `auto`
+  is just under the monitor's refresh (`refresh - refresh x refresh / 3600`: 144 Hz 138, 240 Hz 224), so a screen of
+  variable refresh stays in its range; or a number (the variable takes 30 to 360). With frame generation the game's
+  own frames are held to the cap over the pictures shown for each. The presents wait for their time (a sleep, then
+  a short spin); Reflex's own limit is not used. The game's `frame_rate` above still caps the game's frames.
+- `frame_pacing` (`LARP_FRAME_PACING`): `cap` (the default) or `smooth`: every 120 frames the time 90 of 100 of the
+  last 120 took (and 3 %) becomes the least time between the game's frames: up at once when they are clearly slower,
+  down 3 % every fourth look while they keep to it, never slower than 20 a second. Frames then come at one even rate
+  rather than quick and slow by turns, which frame generation spreads over its pictures as judder; it costs average
+  frame rate where the game's frames are uneven (larp-frontier measured 20-38 fps against 37-43 with the cap alone on
+  a stuttering scene). It follows the presents the layer makes itself (no frame generation, Streamline's or Skodar's);
+  with the layer's own frame generation (NGX, FSR, MVFG) only the cap holds.
+
+Ported from cuddlyblanket/larp-frontier (70710131f, 9eda4bcbe, 3e28436d7, b5214a66d, c1a7ca039).
+
 ## Frame generation, DLAA, MFG Unlocker and mods
 
 - **DLSS frame generation** (`LARP_FRAME_GENERATION=2x|3x|4x`, `LARP_FRAME_GENERATOR=dlss`) is larp's own through
@@ -400,12 +465,27 @@ mapped picture and before the HUD is drawn (`crates/larp-gpu/src/postfx.rs`).
   and the interface is put back over its frames unmoved (MVFG's interface pass).
 - **DLAA**: `LARP_UPSCALER_SCALE=1.0` (settings `upscaler_mode=dlaa`, the launcher's "DLAA (100%)"): DLSS at the
   output's size, preset K unless `LARP_DLSS_PRESET` names one.
+  `LARP_UPSCALER_SCALE` also takes a mode's name: `dlaa`, `quality`, `balanced`, `performance`,
+  `ultra_performance` (larp-frontier).
+- **DLSS features kept across the game's context changes** (`LARP_DLSS_REUSE=1`, off by default): the game makes its
+  upscaler context again at frame resets (scene changes, cut-scenes, settings), and making a DLSS feature holds the
+  render thread 1.5 to 2 s. With the switch the last two features are kept and the next context asking for the same
+  output, render size (or less), kind (DLSS or RR), exposure and flags takes one again, its history reset; a feature
+  made anew lets them go. Costs the kept features' video memory meanwhile (cuddlyblanket/larp-frontier e3236731d).
 - **MFG Unlocker** (`LARP_MFG_UNLOCKER=1`, or `LARP_MFG_UNLOCKER_DLL=<path>`; the launcher's MFG Unlocker row):
   loads the MFG Unlocker mod's `winmm.dll` (beside larp.exe, in `mfg\`, `%LOCALAPPDATA%\larp\mfg\`; or
   `bin\mfg\MFGUnlocker.dll`, GIMZZY's layout) before the D3D12
   device and NGX are made, for DLSS frame generation on cards NVIDIA does not offer it on. It is a third party's and
   not shipped with larp: the player supplies it. `LARP_MFG_UNLOCKER=0` leaves a `winmm.dll` beside larp.exe unloaded.
   The log line "DLSS: NGX's frame generation capability" says what NGX reports, and whether the unlocker was loaded.
+- **RTX 40: DLSS 3x and 4x, built in** (`dlss_mfg_unlock = on` in settings.ini, F10's Frame generation page;
+  `LARP_DLSSG_UNLOCK=1`; off by default): for DLSS frame generation through Streamline (`LARP_FG_BACKEND=streamline`)
+  or Skodar, NVIDIA's model (`nvngx_dlssg.dll`) and Streamline's maximum (`sl.dlss_g.dll`) are changed in memory,
+  never on disk, so RTX 40 cards are offered 3x and 4x. Each change is made only where its bytes are found exactly
+  once; another version is left alone and 2x stays (the log and F10 say which). RTX 40 has no hardware frame pacing
+  past 2x. Not done while the MFG Unlocker mod above is loaded. Taken at the next start. From CNF's larp (after
+  dashdogy/MFG-Unlocker, MIT) by way of cuddlyblanket/larp-frontier (`crates/larp-gpu/src/mfg_unlock.rs`). Generated
+  frames do not count toward frame rate goals.
 - **Mods**: every `.dll`/`.asi` in `mods\` (beside larp.exe, the folder above, `%LOCALAPPDATA%\larp\mods`) is loaded at
   the start; `LARP_NO_MODS=1` turns that off. `LARP_HOST_NAME=<file name>` shows larp's main module under that name
   while the mods load, for mods that only start in a host program they know.
@@ -523,6 +603,13 @@ The mode is logged once; the RT report line of a diagnostics build
 (`--features diagnostics`, `LARP_LOG=info,larp_gpu::rt=debug`)
 counts the builds it changed a frame.
 
+## Narrow ray-tracing barriers (A/B)
+
+`LARP_RT_NARROW_BARRIERS=1` (off by default): the ray-tracing structure copies and the instance arrays wait on the
+buffers they wrote alone (UAV barriers on those resources) instead of on every unordered-access write before them.
+Less card idle inside the structure builds where other compute work is in flight. From CNF's larp 2026-12-07 by way
+of cuddlyblanket/larp-frontier (bdbfdeb50; on by default there), `crates/larp-gpu/src/rt.rs` `uav_barrier_for`.
+
 ## GIMZZY ports (dev switches, 1.2.3)
 
 From GIMZZY's larp fork v3.0.0 (GPL-3.0-or-later). All off by default; each is read once and logged when set.
@@ -620,6 +707,16 @@ the title's own Low: the fastest setup that still looked right in the tests (N12
 - `LARP_DENORMALS=flush` (off): title threads and the XMA decoder run with denormal floats flushed to zero
   (MXCSR FTZ and DAZ), as on the console.
 
+## Video memory limit (1.2.4)
+
+`vram_limit` (settings.ini, F10, the launcher's Advanced window; `LARP_CARD_BUDGET_PERCENT=50..90`), off by default:
+the budget of the card's memory the layer goes by (`crates/larp-gpu/src/cardmem.rs`) is held to that share of the
+card's own memory, so its kept textures and pools stay under it and leave room for OBS, a browser or a second
+program. Taken at once. The budget is the lowest of Windows' budget, `--card-budget`, the limit and the memory
+watch's trim (below); each is kept apart, so the limit and the watch never overwrite each other, and the log says
+which one bounds when that changes (`card memory: the budget is now bounded by ...`). The game's own streaming is
+not changed. From cuddlyblanket/larp-frontier (327d704).
+
 ## Memory watch (1.2.4)
 
 A failsafe for slow leaks, on by default. A thread wakes once a minute and reads the card's memory against the
@@ -694,7 +791,7 @@ All off by default; each is read once.
 |---|---|
 | `LARP_BYPASS_GAME_TAA=1` | The title's TAA setting, left at "default", is written as off while DLSS or FSR answers in place of the title's own upscaler. A TAA value chosen in `settings.ini`, F10 or the launcher stays. For an A/B of the card's time; check the picture (edges, shimmer) too. |
 | `LARP_EVEN_PACING=1` | The title's blocking wait for a frame to begin ends one frame interval (the title's own, e.g. 33.3 ms at a 30 fps cap) after the last frame began, instead of at once after a late frame (which caught up in a burst of short frames). A sleep that overshoots by under 2 ms keeps the cadence; a missed start begins a new one. Only matters where the frame rate reaches the title's cap. From VIda-LARP (Zelbrad), via larp-frontier. |
-| `LARP_KEPT_MAX_MB=<MB>\|auto` | A cap on the bytes of the streamed mip textures the layer keeps after the title let them go (found again, they are not decoded again), checked once a frame with the trim to the card's budget; the oldest go first. `auto`: a 24th of the card's memory target, within 128-512 MB (DelusionFix's default; 512 MB on a 16 GB card). Unset: no cap, only the budget's trim (as before). `LARP_KEPT_MIPS_MB` (CNF's name) is read when it is unset. |
+| `LARP_KEPT_MAX_MB=<MB>\|auto` | A cap on the bytes of the streamed mip textures the layer keeps after the title let them go (found again, they are not decoded again), checked once a frame with the trim to the card's budget; the oldest go first. `auto`: a 24th of the card's memory target, within 128-512 MB (DelusionFix's default), on any card. Unset: on a card whose target is 12 GB or less the same 24th by default (larp-frontier; settings.ini `kept_auto_cap = off` or `LARP_KEPT_AUTO_CAP=0` turns it off), larger cards only the budget's trim. settings.ini `kept_textures` (2 to 16 GB) sets a cap too. `LARP_KEPT_MIPS_MB` (CNF's name) is read when it is unset. |
 
 ## Profiling (DILIH port)
 

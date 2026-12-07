@@ -130,17 +130,41 @@ pub fn run(
     }
     // The settings file before the hooks that read it (the prompts and the DualSense read theirs at the start).
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
+    // Memory below its rated speed (XMP/EXPO off): a line (`advisor`, larp-frontier).
+    crate::advisor::check();
     // Button prompts (after gamingwithhomie/larp dfb445b01): PlayStation symbols (Cross / Circle /
     // Square / Triangle / L1-R2 / Touchpad) or PC keyboard key caps.
     //   LARP_PROMPTS=auto (default): PlayStation symbols if a DualSense/DS4 pad is connected
     //   LARP_PROMPTS=playstation|ps|dualsense: PlayStation symbols
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: keyboard key caps
     //   LARP_PROMPTS=xbox: the stock Xbox prompts
+    //   LARP_PROMPTS=last: key caps after the keyboard or mouse, the pad's pictures after a pad
+    //     (PlayStation with a DualSense/DS4, else Xbox), for each menu or HUD part loaded after
+    //     the switch (larp-frontier)
     // Unset: settings.ini's button_prompts (the F10 menu's Controller page).
     {
         use larp_game::prompts::Style;
         let prompts_env = std::env::var("LARP_PROMPTS").ok().or_else(|| larp_hle::settings::chosen("button_prompts").map(str::to_owned));
-        let style = match prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        let asked = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
+        if matches!(asked.as_deref(), Some("last" | "follow"))
+            && let Some(b) = build
+        {
+            let pad = larp_hle::modules::gameinput::playstation_pad_present().then_some(Style::PlayStation);
+            let keys = larp_hle::modules::gameinput::prompt_keys();
+            // The keyboard first where it drives the game, else the pad, until either is used.
+            larp_core::pad::note_input(keys.is_some() || std::env::var_os("LARP_MNK_BINDINGS").is_some());
+            if let Some(keys) = keys {
+                larp_game::prompts::use_bound_keys(keys);
+            }
+            let label = if pad.is_some() { "key caps or PlayStation symbols" } else { "key caps or the Xbox pictures" };
+            // SAFETY: the mapped image of this build, before the title runs.
+            match unsafe { larp_game::prompts::hook::install_auto(&image, b.key_prompts, pad) } {
+                Ok(()) => println!("prompts        {label}, by the input used last: hook placed"),
+                Err(refused) => println!("prompts        {label}: {refused}"),
+            }
+        }
+        let style = match asked.as_deref() {
+            Some("last" | "follow") => None,
             Some("xbox") => None,
             Some("playstation" | "ps" | "dualsense") => Some(Style::PlayStation),
             Some("keys" | "keycaps" | "keyboard" | "kb") => Some(Style::KeyCaps),

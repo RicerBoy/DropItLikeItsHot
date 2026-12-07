@@ -611,6 +611,10 @@ namespace Larp
                 new string[] { "Centre after 1.5 s", "Stay where turned", "The game's" },
                 "In a vehicle with the 1:1 mouse: the camera stays where the mouse turned it and centres behind the vehicle once the mouse is still 1.5 s, stays there, or centres as the game does with a pad. controls.ini's vehicle_auto_center wins.")
                 { Env = "LARP_VEHICLE_AUTO_CENTER", Sets = new string[] { null, "off", "on" } });
+            list.Add(new Opt(Group.Advanced, "vram_limit", "Video memory limit", "off",
+                new string[] { "off", "90%", "80%", "70%", "60%", "50%" },
+                new string[] { "Off", "90% of the card", "80% of the card", "70% of the card", "60% of the card", "50% of the card" },
+                "Keeps larp under a share of the card's own memory (its kept textures and pools), leaving room for OBS, a browser or a second program. Off: the budget Windows gives. The game's settings.ini keeps it, so the F10 menu shows and changes the same.") { Ini = "vram_limit" });
             list.Add(new Opt(Group.Advanced, "cvv", "NVIDIA CVV", "off",
                 new string[] { "off", "on" },
                 new string[] { "Off", "On" },
