@@ -111,13 +111,16 @@ namespace Larp
                     foreach (Match c in Regex.Matches(m.Groups[2].Value, "c\\(\"([^\"]*)\"")) takes.Add(c.Groups[1].Value);
                 }
                 Same(o.Key + ": settings.ini has " + o.Ini, (takes.Count > 1).ToString(), "True");
-                foreach (string v in o.Values) Same(o.Key + ": " + o.Ini + " takes " + v, takes.Contains(v).ToString(), "True");
+                // A row that Takes its own values (resolution's sizes) and its Custom need no entry.
+                foreach (string v in o.Values)
+                    if (o.Takes == null || !(o.Takes(v) || v == "custom")) Same(o.Key + ": " + o.Ini + " takes " + v, takes.Contains(v).ToString(), "True");
             }
             Same("--console takes series-x and series-s", all.Contains("SeriesX,").ToString() + all.Contains("SeriesS,").ToString(), "TrueTrue");
-            // The sizes: larp's own list, or (a monitor's own) wider than 16:9.
-            string sizes = string.Join("", settings.ToArray());
+            // The sizes: auto, Custom, or a size larp takes as it is (resolution.rs fit); larp's own list is such.
             foreach (string v in Array.Find(opts, o => o.Key == "resolution").Values)
-                Same("resolution: larp takes " + v, (sizes.Contains("c(\"" + v + "\"") || Settings.Shape(v) != null).ToString(), "True");
+                Same("resolution: larp takes " + v, (v == "auto" || v == "custom" || Settings.FitSize(v) == v).ToString(), "True");
+            foreach (Match c in Regex.Matches(Regex.Match(settings[0], "key: \"resolution\",.*?when:", RegexOptions.Singleline).Value, @"c\(""(\d+x\d+)"""))
+                Same("resolution: larp's " + c.Groups[1].Value + " is a size as it is", Settings.FitSize(c.Groups[1].Value), c.Groups[1].Value);
         }
 
         static int Main(string[] args)
@@ -144,26 +147,37 @@ namespace Larp
             // The F10 menu's About page: the version (three parts) and the log folder.
             Dictionary<string, string> about = Settings.Environment_(new Store(), opts, @"X:\pkg\bin\larp.exe");
             Same("env, F10's About", about["LARP_VERSION"].Split('.').Length + " " + (about["LARP_LOG_DIR"] == Store.LogDir), "3 True");
-            Same("env, nothing chosen", Env(new Store(), opts), "LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=0 LARP_NO_VIGNETTE=1 LARP_RESOLUTION=2560x1440 LARP_SHARPEN_MODE=nis LARP_VIBRANCE=0");
+            Same("env, nothing chosen", Env(new Store(), opts), "LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=0 LARP_NO_VIGNETTE=1 LARP_SHARPEN_MODE=nis LARP_VIBRANCE=0");
             Same("env, every row changed", Env(Stored("resolution", "1280x720", "vignette", "on", "lumasharpen", "0.65", "vibrance", "-0.3", "sharpen_mode", "cas", "log", "warn"), opts),
-                "LARP_LOG=warn LARP_LUMASHARPEN=0.65 LARP_MFG_UNLOCKER=0 LARP_RESOLUTION=1280x720 LARP_SHARPEN_MODE=cas LARP_VIBRANCE=-0.3");
+                "LARP_LOG=warn LARP_LUMASHARPEN=0.65 LARP_MFG_UNLOCKER=0 LARP_SHARPEN_MODE=cas LARP_VIBRANCE=-0.3");
             Same("env, values no list has", Env(Stored("resolution", "7680x4320", "lumasharpen", "off", "vignette", "menu"), opts),
-                "LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=0 LARP_NO_VIGNETTE=1 LARP_RESOLUTION=2560x1440 LARP_SHARPEN_MODE=nis LARP_VIBRANCE=0");
+                "LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=0 LARP_NO_VIGNETTE=1 LARP_SHARPEN_MODE=nis LARP_VIBRANCE=0");
             Same("further switches, several on a line", string.Join("|", Settings.ExtraItems("LARP_MEMORY_LINE=0 LARP_DRIVER_CACHE_PRESSURE_MB=0\nLARP_CACHE_DIR=C:\\My Games\\x\n# c=1\nreflex=boost")),
                 "LARP_MEMORY_LINE=0|LARP_DRIVER_CACHE_PRESSURE_MB=0|LARP_CACHE_DIR=C:\\My Games\\x|reflex=boost");
             Same("env, further switches", Env(Stored("extra", "reflex=boost\n# no\nLARP_RESOLUTION = 1920x1080"), opts),
                 "LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=0 LARP_NO_VIGNETTE=1 LARP_REFLEX=boost LARP_RESOLUTION=1920x1080 LARP_SHARPEN_MODE=nis LARP_VIBRANCE=0");
             Same("env, the other rows changed", Env(Stored("gradient", "off", "overlay", "off", "flare", "off", "dof", "off", "hdr", "on", "mfg_unlocker", "on", "fg_backend", "streamline", "movies", "all", "prompts", "keys", "cvv", "on", "resolution", "3440x1440", "vignette", "on"), opts),
-                "LARP_CVV=1 LARP_FG_BACKEND=streamline LARP_HDR=1 LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=1 LARP_NO_DOF=1 LARP_NO_LENS_FLARE=1 LARP_NO_SCREEN_GRADIENT=1 LARP_NO_SCREEN_OVERLAY=1 LARP_PROMPTS=keys LARP_RESOLUTION=3440x1440 LARP_SHARPEN_MODE=nis LARP_SKIP_BINK=all LARP_VIBRANCE=0");
+                "LARP_CVV=1 LARP_FG_BACKEND=streamline LARP_HDR=1 LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=1 LARP_NO_DOF=1 LARP_NO_LENS_FLARE=1 LARP_NO_SCREEN_GRADIENT=1 LARP_NO_SCREEN_OVERLAY=1 LARP_PROMPTS=keys LARP_SHARPEN_MODE=nis LARP_SKIP_BINK=all LARP_VIBRANCE=0");
             Same("env, the mouse rows", Env(Stored("mouse_mode", "stick", "mouse_sens", "2", "mouse_invert", "on", "vehicle_auto_center", "off"), opts),
-                "LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=0 LARP_MOUSE_INVERT_Y=1 LARP_MOUSE_MODE=stick LARP_MOUSE_SENS=2 LARP_NO_VIGNETTE=1 LARP_RESOLUTION=2560x1440 LARP_SHARPEN_MODE=nis LARP_VEHICLE_AUTO_CENTER=off LARP_VIBRANCE=0");
+                "LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=0 LARP_MOUSE_INVERT_Y=1 LARP_MOUSE_MODE=stick LARP_MOUSE_SENS=2 LARP_NO_VIGNETTE=1 LARP_SHARPEN_MODE=nis LARP_VEHICLE_AUTO_CENTER=off LARP_VIBRANCE=0");
             // The names of Upscaler quality: the render sizes larp makes (dlss.rs render_size), also of a wide size.
             Same("quality names, 1440p", string.Join("|", Settings.QualityNames("2560x1440")), "DLAA 100% \u00B7 2560x1440|Ultra quality 77% \u00B7 1968x1104|Quality 67% \u00B7 1712x960|Balanced 58% \u00B7 1488x832|Performance 50% \u00B7 1280x720|Ultra performance 33% \u00B7 848x480");
             Same("quality names, 1080p", string.Join("|", Settings.QualityNames("1920x1080")), "DLAA 100% \u00B7 1920x1072|Ultra quality 77% \u00B7 1472x832|Quality 67% \u00B7 1280x720|Balanced 58% \u00B7 1120x624|Performance 50% \u00B7 960x544|Ultra performance 33% \u00B7 640x368");
+            // Resolution: any size larp takes (resolution.rs fit) is kept, as larp would make it; others give the default.
+            Opt res = Array.Find(opts, o => o.Key == "resolution");
+            Same("resolution kept / made / refused", res.Of(Stored("resolution", "7680x4320")) + " " + res.Of(Stored("resolution", "3200x1800")) + " " + res.Of(Stored("resolution", "3441x1441")) + " " + res.Of(Stored("resolution", "banana")),
+                "7680x4320 3200x1800 2560x1440 2560x1440");
+            Same("sizes fitted", string.Join(",", new string[] { Settings.FitSize("3441x1441"), Settings.FitSize("1366x768"), Settings.FitSize("1600x1200"), Settings.FitSize("1280x1024"), Settings.FitSize("1024x768") ?? "null", Settings.FitSize("15360x4320") ?? "null", Settings.FitSize("2560 X 1600") }),
+                "3440x1440,1360x768,1600x896,1280x720,null,null,2560x1600");
+            Same("sizes listed", string.Join(",", Settings.Listed(new string[] { "1920x1080", "800x600", "2560x1440", "1920x1080", "1366x768", "1360x768", "3840x2160", "3440x1440" }).ToArray()),
+                "3840x2160,3440x1440,2560x1440,1920x1080,1360x768");
+            Same("resolution's list: auto first, custom last, each once", res.Values[0] + " " + res.Values[res.Values.Length - 1] + " " + (new HashSet<string>(res.Values).Count == res.Values.Length), "auto custom True");
+            Same("custom's name", res.NamesFor(Stored("resolution", "3200x1800"))[res.Values.Length - 1] + " / " + res.NamesFor(new Store())[res.Values.Length - 1], "Custom: 3200x1800 / Custom size...");
+            Same("quality names, auto", Settings.QualityNames("auto")[0].StartsWith("DLAA 100% · ").ToString(), "True");
             Same("shapes", Settings.Shape("2560x1440") + "," + Settings.Shape("3440x1440") + "," + Settings.Shape("2560x1080") + "," + Settings.Shape("5120x1440"), ",21:9,21:9,32:9");
             // The rows the F10 menu has are never given as variables (a variable fixes them there).
             Same("env, F10's rows", Env(Stored("upscaler", "fsr", "upscaler_mode", "dlaa", "framegen", "4x", "fps", "30", "textures", "2 levels down", "sharpening", "0.5", "framegen_by", "fsr", "exposure", "+1.0", "first_person", "on", "hud_scale", "150%", "hud_placement", "screen edges"), opts),
-                "LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=0 LARP_NO_VIGNETTE=1 LARP_RESOLUTION=2560x1440 LARP_SHARPEN_MODE=nis LARP_VIBRANCE=0");
+                "LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=0 LARP_NO_VIGNETTE=1 LARP_SHARPEN_MODE=nis LARP_VIBRANCE=0");
             Same("arguments", Settings.Arguments(Stored("game_exe", @"D:\g\game.exe", "console", "series-s"), opts), "run \"D:\\g\\game.exe\" --console series-s --execute -- -skipToIIS");
             Same("arguments, the intro played", Settings.Arguments(Stored("game_exe", "g.exe", "intro", "play"), opts), "run \"g.exe\" --console series-x --execute");
             Same("arguments, console not in the list", Settings.Arguments(Stored("game_exe", "g.exe", "console", "xbox"), opts), "run \"g.exe\" --console series-x --execute -- -skipToIIS");
@@ -182,7 +196,7 @@ namespace Larp
                 // No file yet: one is made with the rows.
                 Settings.Push(Stored("synced", "1", "upscaler", "fsr"), opts, ini);
                 Same("a new settings.ini", File.ReadAllText(ini).Replace("\r\n", "|"),
-                    "[picture]|frame_generator = default|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|texture_detail = full|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_rate = 60|frame_generation = off|upscaler_mode = performance|upscaler = fsr|");
+                    "[picture]|frame_generator = default|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|texture_detail = full|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_rate = 60|frame_generation = off|upscaler_mode = performance|upscaler = fsr|resolution = 2560x1440|");
                 File.WriteAllText(ini, "; larp's settings\n[picture]\nupscaler = dlss-rr ; mine\nupscaler_mode = default\nframe_rate = 40\ngamma = 12\ntexture_detail = 0.25\n[untested]\nwater_quality = high\n");
                 Store s = Stored("synced", "1", "upscaler_mode", "quality", "fps", "60");
                 Settings.Pull(s, opts, ini);
@@ -190,7 +204,7 @@ namespace Larp
                 s.Set("framegen", "2x");
                 Settings.Push(s, opts, ini);
                 Same("pushed", File.ReadAllText(ini).Replace("\r\n", "|"),
-                    "; larp's settings|[picture]|frame_generator = default|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_generation = 2x|upscaler = dlss-rr ; mine|upscaler_mode = quality|frame_rate = 40|gamma = 12|texture_detail = full|[untested]|water_quality = high|");
+                    "; larp's settings|[picture]|frame_generator = default|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_generation = 2x|resolution = 2560x1440|upscaler = dlss-rr ; mine|upscaler_mode = quality|frame_rate = 40|gamma = 12|texture_detail = full|[untested]|water_quality = high|");
                 DateTime written = File.GetLastWriteTimeUtc(ini);
                 Settings.Push(s, opts, ini);
                 Same("nothing changed, nothing written", File.GetLastWriteTimeUtc(ini).Ticks.ToString(), written.Ticks.ToString());
@@ -202,6 +216,11 @@ namespace Larp
                 Store old = Stored("synced", "1", "upscaler", "dlss-rr");
                 File.WriteAllText(ini, "[picture]\nupscaler_mode = quality\n");
                 Settings.Pull(old, opts, ini);
+                // F10's size, any WxH, comes in from the file.
+                File.WriteAllText(ini, "[picture]\nresolution = 3200x1800\n");
+                Store sized = Stored("synced", "1", "resolution", "2560x1440");
+                Settings.Pull(sized, opts, ini);
+                Same("F10's custom size pulled", sized.Get("resolution", ""), "3200x1800");
                 Same("an older store's dlss-rr", old.Get("upscaler", "") + "," + old.Get("rr", ""), "dlss,on");
                 File.WriteAllText(ini, "[picture]\nupscaler = dlss\n");
                 Settings.Pull(old, opts, ini);
@@ -212,7 +231,7 @@ namespace Larp
                 Settings.Pull(s, opts, ini);
                 Settings.Push(s, opts, ini);
                 Same("an older launcher's choices", File.ReadAllText(ini).Replace("\r\n", "|"),
-                    "[picture]|frame_generator = dlss|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|texture_detail = 1 level down|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_generation = 3x|upscaler = dlss|upscaler_mode = performance|frame_rate = 40|");
+                    "[picture]|frame_generator = dlss|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|texture_detail = 1 level down|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_generation = 3x|resolution = 2560x1440|upscaler = dlss|upscaler_mode = performance|frame_rate = 40|");
                 // From then on the file's (F10's) value comes in.
                 File.WriteAllText(ini, File.ReadAllText(ini).Replace("upscaler = dlss", "upscaler = off"));
                 Settings.Pull(s, opts, ini);

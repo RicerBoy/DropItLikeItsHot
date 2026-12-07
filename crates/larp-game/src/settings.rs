@@ -106,7 +106,8 @@ impl Target {
     /// title's value.
     pub const fn layer_default(self) -> Option<&'static str> {
         match self {
-            Target::Field { .. } | Target::OutputSize { .. } => None,
+            Target::Field { .. } => None,
+            Target::OutputSize { .. } => Some("auto: this display's size"),
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
@@ -359,10 +360,10 @@ pub const SETTINGS: &[Setting] = &[
         key: "resolution",
         page: Page::Picture,
         label: "Resolution",
-        about: "Output size the title renders at: its window, its back buffers and the targets sized from the output (the render size is a part of it).",
-        // Sizes wider than 16:9 (these and any other `WxH` of the
-        // environment) are made the title's own mode by `apps/larp`
-        // `ultrawide_output`; the 16:9 ones are the title's own.
+        about: "Output size the title renders at: its window, its back buffers and the targets sized from the output (the render size is a part of it). auto: this display's size. Any WxH works in the file (1440p, 4k too); odd sides are rounded (larp_hle::settings::resolution).",
+        // Any size but the title's own five (these, the display's modes and
+        // any `WxH` given, `larp_hle::settings::resolution`) is made the
+        // title's own mode by `apps/larp` `ultrawide_output`.
         // video.resolutionFullscreen: frame_settings_fill_device_cfg copies
         // it into the device config and takes the mode of that size from
         // the title's own fixed list (these five sizes; one not in it
@@ -371,17 +372,29 @@ pub const SETTINGS: &[Setting] = &[
         // buffers at the config's size, once; nothing makes the back
         // buffers again for a changed size.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
+        // The run's list is `resolution::setting`'s: auto's value is the
+        // display's size, and the display's own modes join these.
         choices: &[
+            c("auto", 0.0),
+            c("7680x4320", size(7680, 4320)),
+            c("7680x2160", size(7680, 2160)),
+            c("5120x2880", size(5120, 2880)),
+            c("5120x2160", size(5120, 2160)),
+            c("3840x2400", size(3840, 2400)),
             c("3840x2160", size(3840, 2160)),
             c("5120x1440", size(5120, 1440)),
+            c("3840x1600", size(3840, 1600)),
             c("3440x1440", size(3440, 1440)),
+            c("2560x1600", size(2560, 1600)),
+            c("3840x1080", size(3840, 1080)),
             c("2560x1440", size(2560, 1440)),
             c("2560x1080", size(2560, 1080)),
+            c("1920x1200", size(1920, 1200)),
             c("1920x1080", size(1920, 1080)),
             c("1664x936", size(1664, 936)),
             c("1280x720", size(1280, 720)),
         ],
-        when: When::Start("the title makes its window and back buffers at this size once, at start"),
+        when: When::Restart("the title makes its window and back buffers at this size once, at start"),
         env: Some("LARP_RESOLUTION"),
     },
     Setting {
@@ -859,6 +872,7 @@ mod tests {
     fn restart_options_are_in_the_file_and_the_menu() {
         let s = SETTINGS.iter().find(|s| s.key == "button_prompts").unwrap();
         assert!(matches!(s.when, When::Restart(_)) && !s.at_launch());
-        assert!(SETTINGS.iter().find(|s| s.key == "resolution").unwrap().at_launch());
+        let r = SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
+        assert!(matches!(r.when, When::Restart(_)) && !r.at_launch());
     }
 }

@@ -340,6 +340,23 @@ pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     aspect_viewport_for(buf, win)
 }
 
+/// The 16:9 UI plane's place in `vp` on a native output of `size`: as high as
+/// the picture and centered on a wider one (21:9, 32:9), as wide and centered on
+/// a narrower one (16:10), so none of it is cut off.
+fn ui_viewport(mut vp: D3D12_VIEWPORT, size: [u32; 2]) -> D3D12_VIEWPORT {
+    let (w9, h16) = (size[0] as f32 * 9.0, size[1] as f32 * 16.0);
+    if w9 >= h16 {
+        let width = vp.Width * h16 / w9;
+        vp.TopLeftX += (vp.Width - width) * 0.5;
+        vp.Width = width;
+    } else {
+        let height = vp.Height * w9 / h16;
+        vp.TopLeftY += (vp.Height - height) * 0.5;
+        vp.Height = height;
+    }
+    vp
+}
+
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
@@ -398,9 +415,7 @@ pub(crate) fn record(
             && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
             let source = plane.GetDesc();
             if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
-                let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
-                vp.TopLeftX += (vp.Width - width) * 0.5;
-                vp.Width = width;
+                vp = ui_viewport(vp, size);
             }
         }
         if !blend && window_viewport.is_some() {
@@ -421,6 +436,13 @@ mod tests {
 
     #[test]
     fn aspect_viewport_matches_16_9_and_letterboxes_16_10_and_21_9() {
+        let full = |w: u32, h: u32| D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: w as f32, Height: h as f32, MinDepth: 0.0, MaxDepth: 1.0 };
+        let ui = ui_viewport(full(3440, 1440), [3440, 1440]);
+        assert_eq!((ui.TopLeftX, ui.Width, ui.Height), (440.0, 2560.0, 1440.0));
+        let ui = ui_viewport(full(1920, 1200), [1920, 1200]);
+        assert_eq!((ui.TopLeftY, ui.Width, ui.Height), (60.0, 1920.0, 1080.0));
+        let ui = ui_viewport(full(3200, 1800), [3200, 1800]);
+        assert_eq!((ui.TopLeftX, ui.TopLeftY, ui.Width, ui.Height), (0.0, 0.0, 3200.0, 1800.0));
         assert!(aspect_viewport_for([3840, 2160], [1920, 1080]).is_none());
         assert!(aspect_viewport_for([3840, 2160], [2560, 1440]).is_none());
         // 1920x1200 (16:10): letterboxed vertically so displayed image is 1920x1080

@@ -343,6 +343,12 @@ mod tests {
         // An ultrawide output: scaled by its height, centred across.
         let g = geometry(3440, 1440);
         assert_eq!((g.scale, g.width, g.height, g.x), (1.6, 1664, 1024, 888));
+        // Every shape `resolution` takes: whole, inside the output, its shape kept.
+        for (w, h) in [(1280, 720), (1920, 1200), (2560, 1600), (3840, 1080), (5120, 1440), (7680, 2160), (16384, 1024), (5120, 2880), (7680, 4320)] {
+            let g = geometry(w, h);
+            assert!(g.x + g.width <= w && g.y + g.height <= h, "{w}x{h}");
+            assert!(((g.width as f32 / g.height as f32) - W / H).abs() < 0.01, "{w}x{h}");
+        }
     }
 
     #[test]

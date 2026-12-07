@@ -335,7 +335,32 @@ fn crop_grid_padding(render: [u32; 2], output: [u32; 2]) -> [u32; 2] {
 }
 
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
+    capped_render_size(width, height, f64::from(f32::from_bits(taken() as u32)))
+}
+
+/// The most 16x16 tiles of a render size: the final gather's indirect dispatch
+/// (8 groups a tile) runs in [`crate::indirect::SPLIT`] parts of
+/// [`crate::indirect::PART`] groups, and the title's screen-tile dispatches stay
+/// under one part. 4K's 32,400 fit; 5K or 8K at full size would not.
+pub const MOST_RENDER_TILES: u64 = crate::indirect::SPLIT as u64 * crate::indirect::PART as u64 / 8;
+// The final gather's 8 groups a tile fit the parts at the most tiles.
+const _: () = assert!(MOST_RENDER_TILES * 8 <= crate::indirect::SPLIT as u64 * crate::indirect::PART as u64);
+
+/// The largest render scale for a `width` x `height` output whose render size,
+/// each side rounded up to the grid, has at most [`MOST_RENDER_TILES`]: 1.0 up to
+/// 4K's pixels (5120x2880 0.75, 7680x4320 0.5).
+pub fn most_render_scale(width: i32, height: i32) -> f64 {
+    let tiles = |s: f64| (f64::from(width) * s / f64::from(GRID)).ceil() * (f64::from(height) * s / f64::from(GRID)).ceil();
+    let mut scale = 1.0;
+    while scale > 0.1 && tiles(scale) > MOST_RENDER_TILES as f64 {
+        scale -= 0.005;
+    }
+    scale
+}
+
+/// [`render_size`] at `scale`, kept under [`most_render_scale`].
+fn capped_render_size(width: i32, height: i32, scale: f64) -> (i32, i32) {
+    let scale = scale.min(most_render_scale(width, height));
     (render_side(width, scale), render_side(height, scale))
 }
 
@@ -1912,6 +1937,39 @@ mod tests {
         assert_eq!(perf_quality(render_side(1440, 2.0 / 3.0) as f32 / 1440.0), 2);
         assert_eq!(perf_quality(render_side(1440, 0.5) as f32 / 1440.0), 0);
         assert_eq!(perf_quality(render_side(1440, 1.0 / 3.0) as f32 / 1440.0), 3);
+    }
+
+    /// Every output `resolution` takes at each upscaler mode: the render size is on
+    /// the grid, inside the output, at its aspect within a grid line, and within
+    /// the tiles the title's dispatches hold; up to 4K's pixels it is the mode's.
+    #[test]
+    fn render_sizes_hold_at_every_output_and_mode() {
+        let outputs = [
+            (1280, 720), (1920, 1080), (2560, 1440), (3840, 2160), (5120, 2880), (7680, 4320),
+            (1920, 1200), (2560, 1600), (3840, 2400),
+            (2560, 1080), (3440, 1440), (3840, 1600), (5120, 2160),
+            (3840, 1080), (5120, 1440), (7680, 2160), (1360, 768), (16384, 1024),
+        ];
+        for (w, h) in outputs {
+            for scale in [1.0, 0.77, 2.0 / 3.0, 0.58, 0.5, 1.0 / 3.0] {
+                let (rw, rh) = capped_render_size(w, h, scale);
+                assert!(rw % GRID == 0 && rh % GRID == 0 && rw <= w && rh <= h, "{w}x{h} at {scale}: {rw}x{rh}");
+                assert!(i64::from(rw / GRID) * i64::from(rh / GRID) <= MOST_RENDER_TILES as i64, "{w}x{h} at {scale}: {rw}x{rh}");
+                // Each side within half a grid line of one scale: the output's aspect.
+                let off = (f64::from(rw) / f64::from(w) - f64::from(rh) / f64::from(h)).abs();
+                assert!(off <= 8.0 / f64::from(rw) + 8.0 / f64::from(rh) + 1e-9, "{w}x{h} at {scale}: {rw}x{rh}");
+                if u64::try_from(w * h).unwrap() <= 3840 * 2160 {
+                    assert_eq!((rw, rh), (render_side(w, scale), render_side(h, scale)));
+                }
+            }
+        }
+        assert_eq!(capped_render_size(3840, 2160, 1.0), (3840, 2160));
+        assert_eq!(capped_render_size(5120, 1440, 1.0), (5120, 1440));
+        assert_eq!(capped_render_size(7680, 4320, 0.5), (3840, 2160));
+        assert!(most_render_scale(5120, 2880) < 0.76 && most_render_scale(5120, 2880) > 0.74);
+        // The final gather's groups at the largest render size fit the parts.
+        let (rw, rh) = capped_render_size(3840, 2400, 1.0);
+        assert!(u64::try_from(rw / GRID * (rh / GRID) * 8).unwrap() <= u64::from(crate::indirect::SPLIT * crate::indirect::PART));
     }
 
     #[test]

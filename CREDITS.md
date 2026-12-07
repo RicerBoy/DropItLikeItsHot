@@ -204,6 +204,12 @@ the fork's commit and keeps its author:
   (56861f089, `Global::global_takes`).
 - java1202/larp (gamingwithhomie/larp PR #716), by java1202: oversized indirect dispatches split in four parts
   (780f73ff5, `indirect::SPLIT`).
+- Resolutions (`crates/larp-hle/src/settings/resolution.rs`, 1.2.4): the shorthand sizes (`1440p`, `4k`, ...) after
+  TrinityForever15/larp-rdna2 4acec1130 (ZerefDragnee1l's 655fba0ff), by TrinityForever15; every size off the title's
+  own list made native (`resolution::native`) after tomasoft/larp 0fe7ec18b by Tom Stefanou; the indirect split's
+  tests (`indirect.rs` tests) from Testarossa/larp fc92e7d52 (a023e58b1), by Testarossa (larpcity/larp PR #716); the
+  back-buffer pool's waste break and 192 MiB floor (`backbuffer_pool`) from Bad3r's aaa6561e2. Lostwhr/larp
+  8e0beb4c1 (native 2560x1080, the wider-than-16:9 branch) was here already.
 DLSS frame generation (`crates/larp-gpu/src/dlssfg.rs`, `dlss.rs`, `streamline.rs`):
 - The NGX path (the feature made and evaluated through NGX's core, `DLSSG.MultiFrameCount`/`MultiFrameIndex` for
   3x and 4x, shown and paced by larp) is CNF's, from larp's first import (f29cc5efb); larp's newer archive replaced

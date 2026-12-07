@@ -18,7 +18,7 @@ $env:LARP_LAUNCHER_DIR = Join-Path ([IO.Path]::GetTempPath()) ("larp-launcher-te
 try {
     # A window program: its output is read through a pipe, which also waits for it.
     $said = (& (Join-Path $out 'larp-launcher.exe') --print-env | Out-String)
-    foreach ($want in '--console series-x --execute -- -skipToIIS', 'LARP_RESOLUTION=2560x1440', 'LARP_NO_VIGNETTE=1', 'upscaler_mode = performance', 'window = borderless') {
+    foreach ($want in '--console series-x --execute -- -skipToIIS', 'resolution = 2560x1440', 'LARP_NO_VIGNETTE=1', 'upscaler_mode = performance', 'window = borderless') {
         if (-not $said.Contains($want)) { throw "--print-env does not say '$want':`n$said" }
     }
     'launcher --print-env: as expected'

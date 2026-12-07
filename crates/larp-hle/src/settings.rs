@@ -18,12 +18,14 @@
 //! boundary before it makes the renderer's resources again
 //! (`larp_game::settings::When::Reset`).
 //!
-//! An option the title takes only at its start (the output size) is given
-//! at the launch by its environment variable and is in neither the file nor
-//! the menu (`larp_game::settings::Setting::at_launch`).
+//! An option the title takes only at its start is given at the launch by its
+//! environment variable and is in neither the file nor the menu
+//! (`larp_game::settings::Setting::at_launch`). The output size is read at the
+//! start from either ([`resolution`]).
 
 mod file;
 mod menu;
+pub mod resolution;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -144,25 +146,17 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     {
         return Some(Some(i));
     }
+    // Any other size `resolution` takes (`1440p`, `3441x1441`): the run's list has it
+    // (`resolution::setting`).
+    if matches!(s.target, Target::OutputSize { .. }) {
+        let ((w, h), _) = resolution::resolve(value).ok()?;
+        return s.choices.iter().position(|c| c.text != "auto" && c.value == size(w, h)).map(Some);
+    }
     let n = value.parse::<f64>().ok()?;
     s.choices
         .iter()
         .position(|c| (c.value - n).abs() < 1e-4)
         .map(Some)
-}
-
-/// Whether an output of `w` x `h` is wider than 16:9 (21:9, 32:9): one made
-/// the title's own display mode (`apps/larp` `ultrawide_output`).
-pub fn wider_than_16_9((w, h): (u32, u32)) -> bool {
-    u64::from(w) * 9 > u64::from(h) * 16
-}
-
-/// A `WxH` text of a size wider than 16:9, 720 to 4320 high and at most
-/// 16384 wide (the largest texture side).
-fn wide_size(text: &str) -> Option<(u32, u32)> {
-    let (w, h) = text.trim().to_ascii_lowercase().split_once('x').map(|(w, h)| (w.trim().parse().ok(), h.trim().parse().ok()))?;
-    let size = (w?, h?);
-    (wider_than_16_9(size) && (720..=4320).contains(&size.1) && size.0 <= 16384).then_some(size)
 }
 
 /// The environment's value for `s`, if a variable fixes it.
@@ -221,14 +215,14 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "4" => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        // One of the listed sizes, by its text (`2560x1440`), or any size
-        // wider than 16:9 (a monitor's own, made the title's mode).
-        Target::OutputSize { .. } => s
-            .choices
-            .iter()
-            .find(|c| c.text.eq_ignore_ascii_case(text.trim()))
-            .map(|c| c.value)
-            .or_else(|| wide_size(&text).map(|(w, h)| larp_game::settings::size(w, h))),
+        // Any size `resolution` takes; an unusable one leaves auto.
+        Target::OutputSize { .. } => match resolution::resolve(&text) {
+            Ok(((w, h), _)) => Some(size(w, h)),
+            Err(why) => {
+                tracing::warn!("settings: {var}={text}: {why}; resolution auto is used");
+                None
+            }
+        },
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
         Target::TextureDetail | Target::FirstPerson | Target::WeatherFix => match text.trim() {
@@ -355,6 +349,7 @@ pub fn load(path: PathBuf) {
     let file = file::File::parse(&text);
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
+        .map(|def| resolution::setting(def, file.entries().filter(|e| e.key == def.key).last().map(|e| e.value)))
         .map(|def| Opt {
             def,
             wanted: None,
@@ -407,6 +402,10 @@ pub fn load(path: PathBuf) {
     }
     for o in &mut opts {
         o.running = o.wanted;
+        // The output size at default is auto, its first choice.
+        if matches!(o.def.target, Target::OutputSize { .. }) {
+            o.running = o.running.or(Some(0));
+        }
     }
     // Reflex last: its default follows frame generation (see `ours`).
     let (reflex, rest): (Vec<_>, Vec<_>) = opts.iter().partition(|o| matches!(o.def.target, Target::Reflex));
@@ -420,6 +419,7 @@ pub fn load(path: PathBuf) {
         .collect();
     let fixed: Vec<String> = opts
         .iter()
+        .filter(|o| !matches!(o.def.target, Target::OutputSize { .. }))
         .filter_map(|o| {
             o.env
                 .as_ref()
@@ -446,11 +446,15 @@ pub fn load(path: PathBuf) {
         }
     );
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
-        let given = match &o.env {
-            Some((_, v)) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
-            None => "the title's own, its saved setting".to_owned(),
+        let (given, from) = match (&o.env, o.wanted) {
+            (Some((text, _)), _) => (text.clone(), o.def.env.unwrap_or_default().to_owned()),
+            (None, Some(i)) => (
+                file.entries().filter(|e| e.key == o.def.key).last().map_or(o.def.choices[i].text, |e| e.value).to_owned(),
+                path.display().to_string(),
+            ),
+            (None, None) => ("auto".to_owned(), "the default".to_owned()),
         };
-        println!("resolution     the title's output size this run: {given}");
+        resolution::report(&given, &from, o.written().map(size_of));
     }
     *state() = Some(State {
         path,
@@ -475,13 +479,13 @@ pub fn chosen(key: &str) -> Option<&'static str> {
     o.running.map(|i| o.def.choices[i].text)
 }
 
-/// The output size this run asks for (the environment's); `None` where the
-/// title keeps its own saved one. Known from [`load`] on.
+/// The output size this run asks for: the environment's, else the file's, else
+/// auto ([`resolution`]). Known from [`load`] on (`None` before it).
 pub fn output_size() -> Option<(u32, u32)> {
     let guard = state();
     let s = guard.as_ref()?;
     let o = s.opts.iter().find(|o| matches!(o.def.target, Target::OutputSize { .. }))?;
-    o.env.as_ref().map(|(_, v)| size_of(*v))
+    o.written().map(size_of)
 }
 
 /// The title's settings manager is hooked: its apply always, its update's
@@ -835,49 +839,18 @@ mod floor_tests {
     }
 }
 
-#[cfg(test)]
-mod wide_tests {
-    use super::{wide_size, wider_than_16_9};
-
-    #[test]
-    fn only_sizes_wider_than_16_9_go_native() {
-        assert_eq!(wide_size("3440x1440"), Some((3440, 1440)));
-        assert_eq!(wide_size(" 5120X1440 "), Some((5120, 1440)));
-        assert_eq!(wide_size("2560x1080"), Some((2560, 1080)));
-        assert_eq!(wide_size("3840x1600"), Some((3840, 1600)));
-        assert_eq!(wide_size("2560x1440"), None);
-        assert_eq!(wide_size("1920x1200"), None);
-        assert_eq!(wide_size("20000x1440"), None);
-        assert_eq!(wide_size("3440x"), None);
-        assert!(!wider_than_16_9((3840, 2160)) && wider_than_16_9((2560, 1080)));
-    }
-}
-
 /// The output size this run's first settings apply made current: the size
 /// the title makes its targets at, once (`(0, 0)` before it).
 static RUN_OUTPUT: std::sync::Mutex<(u32, u32)> = std::sync::Mutex::new((0, 0));
-
-/// Called once with the run's output size at the first settings apply,
-/// before the title makes its back buffers ([`on_output`]).
-static ON_OUTPUT: std::sync::OnceLock<Box<dyn Fn(u32, u32) + Send + Sync>> = std::sync::OnceLock::new();
-
-/// `f` is called once with the run's output size, at the title's first
-/// settings apply: the size whichever way it was chosen (the environment,
-/// or the title's own saved one), for what must be sized from it
-/// before the title makes its back buffers (`apps/larp` hooks'
-/// `backbuffer_budget`).
-pub fn on_output(f: impl Fn(u32, u32) + Send + Sync + 'static) {
-    let _ = ON_OUTPUT.set(Box::new(f));
-}
 
 /// Retail b99f876b: the UI plane (the video settings' `uiOverlay` +0x638 and
 /// `uiResolution` +0x63C, +0x640). With it on, the title makes a second set
 /// of back buffers at that size, draws its interface into it and hands both
 /// planes over (`larp_gpu` planes stretches each over the window). With an
-/// output other than 4K it is on at 4K, as the back-buffer budget sized for
-/// that output expects (`apps/larp` hooks' `backbuffer_budget`); at 4K it is
-/// off, as the stock budget expects (a flag the title saved from a run at
-/// another size would otherwise stay on). The size is the run's, from its
+/// output other than 4K it is on at 4K, as the back-buffer pool sized for
+/// that output expects (`apps/larp` hooks' `backbuffer_pool`); at 4K it is
+/// off (a flag the title saved from a run at another size would otherwise
+/// stay on). The size is the run's, from its
 /// first apply: the title makes its back buffers once.
 ///
 /// # Safety
@@ -902,9 +875,6 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
                 read(block, 0x63C, Kind::U32),
                 read(block, 0x640, Kind::U32)
             );
-            if let Some(f) = ON_OUTPUT.get() {
-                f(run.0, run.1);
-            }
             // The window's picture keeps the output's size when the UI plane is larger.
             larp_gpu::set_present_size(run.0, run.1);
         }
