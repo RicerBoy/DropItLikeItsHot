@@ -19,6 +19,7 @@ mod submitzones;
 pub mod framewaits;
 pub mod monitor;
 pub mod mfg_unlock;
+pub mod framecap;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;

@@ -318,6 +318,25 @@ Luma sharpen and vibrance run in one pass of ours right after the title's final 
 (`PS_Composite` and its variants, the programs `LARP_NO_VIGNETTE` changes), on the tone
 mapped picture and before the HUD is drawn (`crates/larp-gpu/src/postfx.rs`).
 
+## Pictures-shown cap and frame pacing (larp-frontier)
+
+Both off by default; settings.ini and F10's Display page, taken at the next start (`crates/larp-gpu/src/framecap.rs`).
+
+- `frame_cap` (`LARP_FRAME_CAP`): a cap on the pictures the screen shows a second, frame generation's included. `auto`
+  is just under the monitor's refresh (`refresh - refresh x refresh / 3600`: 144 Hz 138, 240 Hz 224), so a screen of
+  variable refresh stays in its range; or a number (the variable takes 30 to 360). With frame generation the game's
+  own frames are held to the cap over the pictures shown for each. The presents wait for their time (a sleep, then
+  a short spin); Reflex's own limit is not used. The game's `frame_rate` above still caps the game's frames.
+- `frame_pacing` (`LARP_FRAME_PACING`): `cap` (the default) or `smooth`: every 120 frames the time 90 of 100 of the
+  last 120 took (and 3 %) becomes the least time between the game's frames: up at once when they are clearly slower,
+  down 3 % every fourth look while they keep to it, never slower than 20 a second. Frames then come at one even rate
+  rather than quick and slow by turns, which frame generation spreads over its pictures as judder; it costs average
+  frame rate where the game's frames are uneven (larp-frontier measured 20-38 fps against 37-43 with the cap alone on
+  a stuttering scene). It follows the presents the layer makes itself (no frame generation, Streamline's or Skodar's);
+  with the layer's own frame generation (NGX, FSR, MVFG) only the cap holds.
+
+Ported from cuddlyblanket/larp-frontier (70710131f, 9eda4bcbe, 3e28436d7, b5214a66d, c1a7ca039).
+
 ## Frame generation, DLAA, MFG Unlocker and mods
 
 - **DLSS frame generation** (`LARP_FRAME_GENERATION=2x|3x|4x`, `LARP_FRAME_GENERATOR=dlss`) is larp's own through

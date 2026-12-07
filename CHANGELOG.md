@@ -125,6 +125,10 @@ From cuddlyblanket/larp-frontier (GPL-3.0-or-later), ported by hand, each off by
   is loaded. From CNF's larp, after dashdogy/MFG-Unlocker (MIT).
 - `LARP_DLSS_REUSE=1` (off by default): the DLSS feature of a context the game destroyed is kept and taken again by the
   next context that asks for the same, instead of a new one made (a 1.5 to 2 s hold at scene changes and cut-scenes).
+- **A cap on the pictures shown and smooth frame pacing** (`frame_cap`, `frame_pacing` in settings.ini and on F10's
+  Display page; `LARP_FRAME_CAP=auto|<30..360>`, `LARP_FRAME_PACING=smooth`; both off by default): `auto` caps just
+  under the monitor's refresh so variable refresh stays in range, frame generation's pictures counted; smooth pacing
+  holds the game's frames to the time they have lately taken, for an even rate at some cost in average frame rate.
 
 ## 1.2.3 (2026-12-07)
 **Against 1.2.2 on the same bench** (Jason's house, continuous pans, 1440p DLSS Quality + Ray Reconstruction, RT on,

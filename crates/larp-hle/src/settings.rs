@@ -269,6 +269,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if t.eq_ignore_ascii_case("primary") => Some(0.0),
             t => Some(t.parse::<u32>().map_or(-1.0, f64::from)),
         },
+        // Any text goes: `larp_gpu::framecap` reads the variable itself (`auto`, `off`, 30 to 360).
+        Target::FrameCap | Target::FramePacing => {
+            Some(s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map_or(-1.0, |c| c.value))
+        }
         // No variable.
         Target::Perf(_) => None,
     };
@@ -322,6 +326,13 @@ fn ours(target: Target, value: Option<f64>) {
         // Read when the window is made; -1: the variable's device name, read there.
         Target::Monitor => larp_gpu::monitor::ask(value.filter(|v| *v >= 0.0).map_or(0, |v| v as u32)),
         Target::MfgUnlock => larp_gpu::mfg_unlock::set(value == Some(1.0)),
+        // Read at the first present; the variables there win.
+        Target::FrameCap => larp_gpu::framecap::ask_cap(match value {
+            Some(1.0) => Some("auto".to_owned()),
+            Some(v) if v >= 30.0 => Some(format!("{v}")),
+            _ => None,
+        }),
+        Target::FramePacing => larp_gpu::framecap::ask_smooth(value == Some(1.0)),
         // Read at the start ([`chosen`]).
         Target::Pad(_) | Target::Field { .. } | Target::OutputSize { .. } => {}
     }
@@ -347,7 +358,9 @@ fn ours_status(target: Target) -> String {
         | Target::OutputSize { .. }
         | Target::Perf(_)
         | Target::Pad(_)
-        | Target::Monitor => String::new(),
+        | Target::Monitor
+        | Target::FrameCap
+        | Target::FramePacing => String::new(),
     }
 }
 
@@ -679,7 +692,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Perf(_)
             | Target::Pad(_)
             | Target::Monitor
-            | Target::MfgUnlock => None,
+            | Target::MfgUnlock
+            | Target::FrameCap
+            | Target::FramePacing => None,
         }
     }
 }
@@ -715,7 +730,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Perf(_)
             | Target::Pad(_)
             | Target::Monitor
-            | Target::MfgUnlock => {}
+            | Target::MfgUnlock
+            | Target::FrameCap
+            | Target::FramePacing => {}
         }
     }
 }

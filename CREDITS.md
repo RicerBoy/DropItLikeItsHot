@@ -340,3 +340,6 @@ From cuddlyblanket/larp-frontier (github.com/cuddlyblanket/larp-frontier, GPL-3.
   default, a settings.ini / F10 option, also on the Skodar path, and left to the MFG Unlocker mod where that is loaded.
 - e3236731d, in part: DLSS features of destroyed contexts reused (`crates/larp-gpu/src/dlss.rs` `SPARE`, `spare_fits`);
   here behind `LARP_DLSS_REUSE=1`, the first frame on a reused feature reset.
+- 70710131f, 9eda4bcbe, 3e28436d7, b5214a66d: the frame cap and smooth pacing (`crates/larp-gpu/src/framecap.rs`); here
+  both off by default, settings.ini / F10 options, the presents always paced (no Reflex limit), the auto cap on the
+  monitor of `monitor` (c1a7ca039).

@@ -100,6 +100,11 @@ fn chosen() -> Option<&'static Monitor> {
         .as_ref()
 }
 
+/// The chosen monitor's device name (`\\.\DISPLAY2`); `None`: the primary one.
+pub(crate) fn chosen_device() -> Option<&'static str> {
+    chosen().map(|m| m.device.as_str())
+}
+
 /// Where a window of `width` x `height` (its outer size) goes so that it is
 /// in the middle of the chosen monitor; `None`: where Windows puts it.
 pub(crate) fn window_origin(width: i32, height: i32) -> Option<(i32, i32)> {

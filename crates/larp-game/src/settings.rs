@@ -80,6 +80,12 @@ pub enum Target {
     /// DLSS multi frame generation past 2x on RTX 40 cards
     /// (`larp_gpu::mfg_unlock`): 0 off, 1 on.
     MfgUnlock,
+    /// The layer's cap on pictures shown a second (`larp_gpu::framecap`):
+    /// 0 off, 1 auto (just under the monitor's refresh), else the number.
+    FrameCap,
+    /// The layer's frame pacing (`larp_gpu::framecap`): 0 the cap alone,
+    /// 1 smooth.
+    FramePacing,
 }
 
 /// A setting of the performance panel.
@@ -138,6 +144,8 @@ impl Target {
             Target::Pad(PadPart::HidesCursor) => Some("off"),
             Target::Monitor => Some("primary"),
             Target::MfgUnlock => Some("off"),
+            Target::FrameCap => Some("off"),
+            Target::FramePacing => Some("cap"),
         }
     }
 
@@ -162,7 +170,9 @@ impl Target {
             | Target::Perf(_)
             | Target::Pad(_)
             | Target::Monitor
-            | Target::MfgUnlock => false,
+            | Target::MfgUnlock
+            | Target::FrameCap
+            | Target::FramePacing => false,
         }
     }
 }
@@ -302,7 +312,8 @@ impl Setting {
         }
         match self.key {
             "resolution" | "frame_rate" | "sync_interval" | "desired_fps" | "exposure" | "gamma" | "hud_placement" | "hud_scale"
-            | "first_person" | "weather_fix" | "motion_blur" | "motion_blur_limit" | "motion_blur_scale" | "monitor" => Topic::Display,
+            | "first_person" | "weather_fix" | "motion_blur" | "motion_blur_limit" | "motion_blur_scale" | "monitor" | "frame_cap"
+            | "frame_pacing" => Topic::Display,
             "upscaler" | "upscaler_mode" | "upscaler_sharpening" | "scaling_mode" | "taa" | "sharpen_intensity" | "texture_detail" => {
                 Topic::Upscaling
             }
@@ -582,6 +593,37 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_WEATHER_FIX"),
+    },
+    Setting {
+        key: "frame_cap",
+        page: Page::Picture,
+        label: "Pictures-shown cap",
+        about: "The layer's cap on the pictures the screen shows a second, frame generation's included (the game's own frame-rate cap above holds the game's frames): off; auto, just under the monitor's refresh (144 Hz: 138) so variable refresh (G-SYNC, FreeSync) stays in its range; or a number. LARP_FRAME_CAP also takes any number from 30 to 360 (larp-frontier).",
+        target: Target::FrameCap,
+        choices: &[
+            c("off", 0.0),
+            c("auto", 1.0),
+            c("60", 60.0),
+            c("90", 90.0),
+            c("120", 120.0),
+            c("138", 138.0),
+            c("144", 144.0),
+            c("165", 165.0),
+            c("225", 225.0),
+            c("240", 240.0),
+        ],
+        when: When::Restart("read once, at the first present"),
+        env: Some("LARP_FRAME_CAP"),
+    },
+    Setting {
+        key: "frame_pacing",
+        page: Page::Picture,
+        label: "Frame pacing",
+        about: "cap: the game runs as fast as it can under the caps. smooth: its frames are held to the time they have lately taken, so they come at one even rate (and frame generation's pictures with them), at some cost in average frame rate where they are uneven (larp-frontier).",
+        target: Target::FramePacing,
+        choices: &[c("cap", 0.0), c("smooth", 1.0)],
+        when: When::Restart("read once, at the first present"),
+        env: Some("LARP_FRAME_PACING"),
     },
     Setting {
         key: "monitor",
@@ -895,6 +937,8 @@ mod tests {
         assert_eq!(topic("button_prompts"), Topic::Controller);
         assert_eq!(topic("pad_hides_cursor"), Topic::Controller);
         assert_eq!(topic("monitor"), Topic::Display);
+        assert_eq!(topic("frame_cap"), Topic::Display);
+        assert_eq!(topic("frame_pacing"), Topic::Display);
         assert_eq!(topic("dlss_mfg_unlock"), Topic::FrameGeneration);
         for key in ["perf_position", "perf_size", "perf_layout", "perf_background"] {
             assert_eq!(topic(key), Topic::PerfOverlay);
