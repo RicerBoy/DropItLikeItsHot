@@ -3,9 +3,13 @@
 //!
 //! NVIDIA's Windows driver keeps settings per application in profiles (its
 //! driver settings database, by the program's file name) and applies a
-//! process's profile to it. Setting [`SETTING`] is not in NVAPI's header;
-//! with bit [`BIT`] the driver's heap for shaders is larger, and without it
-//! the title under the layer is reported to crash on that driver. Until now
+//! process's profile to it. Setting [`SETTING`] is not in NVAPI's header:
+//! it is the size in bytes of the driver's heap for shaders (512 MiB by
+//! default), and at that default the title under the layer is reported to
+//! crash on that driver (0x887A0005, device removed). It is set to
+//! [`wanted`] (2048 MiB on cards with 12 GB or more, 1024 MiB below, as
+//! larpcity's `nv-profile --mb`), a larger size set on purpose kept
+//! ([`target`]). Until now
 //! each user set it by hand with NVIDIA Profile Inspector (a profile, the
 //! setting, the program added to it). Those steps are made here through
 //! NVAPI's driver settings calls, before the host device is made:
@@ -15,7 +19,7 @@
 //!   and used. With none, the program's file name is put into a profile of
 //!   our own ([`PROFILE`]), made if it is not there, so a renamed program
 //!   gets its own entry in the same profile.
-//! - The bit is added to the value the profile has, and the database is
+//! - The size ([`target`]) replaces the value the profile has, and the database is
 //!   saved only when the profile or the value changed: every start after
 //!   the first reads and writes nothing more.
 //! - The change is the user's driver configuration: it stays when the
@@ -58,9 +62,39 @@ const FIND_APPLICATION_BY_NAME: u32 = 0xEEE5_66B2;
 const SET_SETTING: u32 = 0x577D_D202;
 const GET_SETTING: u32 = 0x73BF_8338;
 
-/// The setting and the bit of its value that is set.
+/// The setting: the driver's shader heap size, in bytes.
 const SETTING: u32 = 0x001A_BC0F;
-const BIT: u32 = 0x4000_0000;
+const MIB: u32 = 1 << 20;
+
+/// The heap size for a card with `vram` bytes of its own memory: 2048 MiB
+/// from 12 GB up (0 = not known, taken as a small card), else 1024 MiB.
+fn wanted(vram: u64) -> u32 {
+    if vram >= 12 << 30 { 2048 * MIB } else { 1024 * MIB }
+}
+
+/// The value to leave in the profile: `before` where it is at least
+/// `want`, else `want`. 1536 and 3072 MiB are what earlier builds made by
+/// OR-ing 1024 MiB into 512 MiB or 2048 MiB (the size taken for a bit);
+/// they are put right.
+fn target(before: u32, want: u32) -> u32 {
+    const OURS: [u32; 2] = [1536 * MIB, 3072 * MIB];
+    if before >= want && !OURS.contains(&before) { before } else { want }
+}
+
+/// The largest own memory of an NVIDIA card in the system, in bytes (0
+/// where none is found). Read before the host device is made.
+fn nvidia_vram() -> u64 {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    // SAFETY: plain queries.
+    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else { return 0 };
+    (0..)
+        .map_while(|i| unsafe { factory.EnumAdapters1(i) }.ok())
+        .filter_map(|a| unsafe { a.GetDesc1() }.ok())
+        .filter(|d| d.VendorId == crate::vendor::NVIDIA)
+        .map(|d| d.DedicatedVideoMemory as u64)
+        .max()
+        .unwrap_or(0)
+}
 
 /// The profile a program with none is put into.
 const PROFILE: &str = "larp";
@@ -286,7 +320,7 @@ fn ok(status: i32, call: &str) -> Result<(), Refused> {
     if status == 0 { Ok(()) } else { Err(Refused { why: format!("{call}: status {status}"), status }) }
 }
 
-/// Has the bit in the setting of this program's profile (the module's
+/// Has the size ([`target`]) in the setting of this program's profile (the module's
 /// comment), through `api`. With `dry` (`LARP_NVPROFILE=report`) only the
 /// reads are made: no profile or application is created, no setting set
 /// and the database not saved; what would be done is returned.
@@ -322,7 +356,7 @@ fn write(api: &Api, dry: bool) -> Result<Done, Refused> {
         if dry {
             if made_profile {
                 // Nothing to read: a profile made now would hold no value.
-                return Ok(Done { added, made_profile, present: false, before: 0, now: BIT });
+                return Ok(Done { added, made_profile, present: false, before: 0, now: wanted(nvidia_vram()) });
             }
             ok(status, "NvAPI_DRS_FindProfileByName")?;
         } else if status == PROFILE_NOT_FOUND {
@@ -358,7 +392,7 @@ fn write(api: &Api, dry: bool) -> Result<Done, Refused> {
         SETTING_NOT_FOUND => (false, 0),
         _ => return Err(Refused { why: format!("NvAPI_DRS_GetSetting: status {status}"), status }),
     };
-    let now = before | BIT;
+    let now = target(before, wanted(nvidia_vram()));
     if dry {
         return Ok(Done { added, made_profile, present, before, now });
     }
@@ -381,16 +415,16 @@ fn write(api: &Api, dry: bool) -> Result<Done, Refused> {
 pub enum Outcome {
     /// No NVAPI driver settings here (Wine, another card's driver): why.
     NotHere(String),
-    /// The bit was in the profile already: the setting's value.
+    /// The size was in the profile already: the setting's value.
     Set(u32),
-    /// The bit was written.
+    /// The size was written.
     Written(Done),
     /// A step failed: why, and whether it was refused for want of
     /// administrator rights.
     Refused { why: String, needs_administrator: bool },
 }
 
-/// Has the bit in this program's profile (the module's comment), saying
+/// Has the size in this program's profile (the module's comment), saying
 /// what was found or done.
 pub fn ensure() -> Outcome {
     if crate::host::on_wine() {
@@ -419,8 +453,8 @@ pub(crate) fn apply() {
         Mode::Skip => {
             tracing::warn!(
                 setting = format_args!("{SETTING:#010x}"),
-                bit = format_args!("{BIT:#010x}"),
-                "NVIDIA driver profile: LARP_NVPROFILE=0, nothing read or written; without this bit in the program's \
+                heap_mib = wanted(nvidia_vram()) >> 20,
+                "NVIDIA driver profile: LARP_NVPROFILE=0, nothing read or written; without this size in the program's \
                  profile (set by hand, by `larp nvprofile`, or by an earlier start) the title is reported to crash on \
                  that driver"
             );
@@ -447,7 +481,7 @@ pub(crate) fn apply() {
         ),
         Outcome::Refused { why, needs_administrator: true } => tracing::warn!(
             %setting,
-            bit = format_args!("{BIT:#010x}"),
+            heap_mib = wanted(nvidia_vram()) >> 20,
             why,
             "NVIDIA driver profile: the shader heap setting is not set, and writing it needs administrator rights: \
              run `larp nvprofile` as administrator once (the package's configure.cmd does, with one prompt), or set \
@@ -455,7 +489,7 @@ pub(crate) fn apply() {
         ),
         Outcome::Refused { why, needs_administrator: false } => tracing::warn!(
             %setting,
-            bit = format_args!("{BIT:#010x}"),
+            heap_mib = wanted(nvidia_vram()) >> 20,
             why,
             "NVIDIA driver profile: the shader heap setting could not be written; set it by hand in this program's \
              profile (NVIDIA Profile Inspector)"
@@ -480,7 +514,7 @@ fn report() {
     match write(&api, true) {
         Ok(Done { added, made_profile, present, before, now }) => tracing::info!(
             %setting,
-            bit = format_args!("{BIT:#010x}"),
+            heap_mib = wanted(nvidia_vram()) >> 20,
             profile = if added { PROFILE } else { "the driver's profile for this program's path" },
             value_there_now = %if present { format!("{before:#010x}") } else { "absent".to_owned() },
             value_that_would_be_written = %if now != before || !present { format!("{now:#010x}") } else { "none (already set)".to_owned() },
@@ -529,5 +563,40 @@ pub fn command() -> i32 {
                 1
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn size_by_card_memory() {
+        assert_eq!(wanted(0), 1024 * MIB);
+        assert_eq!(wanted(8 << 30), 1024 * MIB);
+        assert_eq!(wanted((12 << 30) - 1), 1024 * MIB);
+        assert_eq!(wanted(12 << 30), 2048 * MIB);
+        assert_eq!(wanted(16 << 30), 2048 * MIB);
+    }
+
+    #[test]
+    fn value_left_in_the_profile() {
+        let (small, large) = (1024 * MIB, 2048 * MIB);
+        // Unset or the driver's 512 MiB: raised.
+        assert_eq!(target(0, large), large);
+        assert_eq!(target(512 * MIB, large), large);
+        assert_eq!(target(512 * MIB, small), small);
+        // A size already there and big enough: kept, so nothing is written.
+        assert_eq!(target(large, large), large);
+        assert_eq!(target(small, small), small);
+        assert_eq!(target(large, small), large);
+        assert_eq!(target(4095 * MIB, large), 4095 * MIB);
+        // 1024 on a large card: raised to 2048.
+        assert_eq!(target(small, large), large);
+        // What the OR-ing builds made: put right, on both card sizes.
+        assert_eq!(target(1536 * MIB, large), large);
+        assert_eq!(target(1536 * MIB, small), small);
+        assert_eq!(target(3072 * MIB, large), large);
+        assert_eq!(target(3072 * MIB, small), small);
     }
 }
