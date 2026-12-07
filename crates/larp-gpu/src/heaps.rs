@@ -517,8 +517,8 @@ pub(crate) fn counts() -> [u64; 5] {
 
 // ------------------------------------------------------------ heap ahead
 
-// `LARP_HEAP_AHEAD=report|1` (off by default; unset, one cached load at a
-// heap's making and at a cut that finds room).
+// `LARP_HEAP_AHEAD=0|report|1` (1, on, by default since 1.2.4; `0`, one
+// cached load at a heap's making and at a cut that finds room).
 //
 // F1-stall-bus-alias: 35 of the 56 host calls of 20 ms+ were makes of a
 // 128 MiB heap here (`take`'s slow path), 33 of them on the title's
@@ -701,9 +701,11 @@ fn ahead_mode() -> u8 {
     static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *M.get_or_init(|| {
         let m = match std::env::var("LARP_HEAP_AHEAD").as_deref().map(str::trim) {
+            // On by default since 1.2.4: it won both interleaved pairs on the porch bench
+            // (PERF-HA-*: 32.2 vs 31.2 and 34.4 vs 32.2 fps, 1.0/1.2 vs 2.8/1.8 long frames a minute).
+            Ok("0") => 0,
             Ok("report") => 1,
-            Ok("1") => 2,
-            _ => 0,
+            _ => 2,
         };
         if m != 0 {
             let _ = ms_now(); // the clock of "after warm" starts here

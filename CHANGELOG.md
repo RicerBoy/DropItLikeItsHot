@@ -1,6 +1,9 @@
 # larp-dilih changelog
 
 ## 1.2.4 (not released yet)
+- **Heap ahead on by default** (`LARP_HEAP_AHEAD`, `0` turns it off): the next buffer heap is made on a worker
+  before a pool runs out, not on a game thread at that moment. On the porch bench it won both interleaved pairs:
+  33.3 against 31.7 fps on average, and about half the long frames (1.1 against 2.3 a minute).
 - **Crash fix: lower resolutions no longer end the game at start** (a breakpoint, 0x80000003, at title+0x247af2d,
   seen in a player's crash log): the title's back-buffer pool breaks when smaller back buffers leave more than 2 MiB
   of it unused; that check is removed and the pool raised to 192 MiB (Bad3r, from larp-linux 9a1a24e).
