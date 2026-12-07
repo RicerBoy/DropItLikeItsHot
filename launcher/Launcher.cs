@@ -756,6 +756,41 @@ namespace Larp
         }
     }
 
+    // Safe settings (owner 2026-12-07: "never ever allow the game to run on settings that dont make sense"): rows
+    // that contradict each other, or need a card this PC does not have, put right before they are written. larp.exe
+    // holds the same rules (crates\larp-hle\src\settings\coherent.rs, larp-gpu's fallbacks); here the rows show it.
+    static class Coherent
+    {
+        // A card named `card` (null: none found, left as chosen) runs DLSS, DLSS frame generation and Ray Reconstruction:
+        // an RTX card, as Recommended and Low-end tell it.
+        public static bool Dlss(string card)
+        {
+            return card == null || card.IndexOf("RTX", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        // The rows put right in `s`; what changed, one sentence each ("" when nothing did).
+        public static string Fix(Store s, string card)
+        {
+            List<string> said = new List<string>();
+            Action<string, string, string> set = delegate(string key, string to, string why)
+            {
+                if (s.Get(key, "") == to) return;
+                s.Set(key, to);
+                said.Add(why);
+            };
+            if (!Dlss(card))
+            {
+                if (s.Get("upscaler", "dlss") == "dlss") set("upscaler", "fsr", "DLSS needs an NVIDIA RTX card: AMD FSR upscales.");
+                string by = s.Get("framegen_by", "");
+                if (by == "dlss" || by == "skodar") set("framegen_by", "default", "DLSS frame generation needs an NVIDIA RTX card: the frame generator is Automatic.");
+            }
+            if (s.Get("rr", "") == "on" && s.Get("upscaler", "dlss") != "dlss") set("rr", "off", "Ray Reconstruction works only with NVIDIA DLSS: off.");
+            string framegen = s.Get("framegen", "off");
+            if (s.Get("upscaler", "dlss") == "off" && framegen != "off") set("framegen", "off", "Frame generation needs DLSS or FSR upscaling: off.");
+            return string.Join(" ", said.ToArray());
+        }
+    }
+
     class MainForm : ScaledForm
     {
         readonly Store store = Store.Load();
@@ -851,7 +886,14 @@ namespace Larp
 
         // The game's settings.ini, read into the rows / written from them (nothing without larp.exe).
         void Pull() { string larp = Settings.LarpExe(); if (larp != null) Settings.Pull(store, opts, Settings.IniFile(store, larp)); }
-        public void Push() { string larp = Settings.LarpExe(); if (larp != null) Settings.Push(store, opts, Settings.IniFile(store, larp)); }
+        public void Push()
+        {
+            double vram;
+            string fixes = Coherent.Fix(store, Machine.Card(out vram));
+            if (fixes.Length > 0) { store.Save(); status.Text = fixes; main.Fill(); }
+            string larp = Settings.LarpExe();
+            if (larp != null) Settings.Push(store, opts, Settings.IniFile(store, larp));
+        }
         void Fill() { main.Fill(); picture.Fill(); }
 
         // While larp runs (the game or a precompile) nothing is changed here: the game's F10 menu owns settings.ini.

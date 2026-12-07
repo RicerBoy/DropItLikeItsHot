@@ -296,13 +296,26 @@ pub(crate) fn swap_chain_buffers() -> u32 {
 
 /// The generator [`ask_generator`] named; unless it named one, DLSS where it
 /// can generate, else FSR where it can.
+/// [`chosen`] said that the generator named needs an NVIDIA card.
+static SAID_NOT_NVIDIA: AtomicBool = AtomicBool::new(false);
+
 fn chosen() -> Generator {
-    match ASKED_GENERATOR.load(Relaxed) {
-        1 if crate::vendor::vendor() == crate::vendor::NVIDIA => Generator::Dlss,
+    let asked = ASKED_GENERATOR.load(Relaxed);
+    let vendor = crate::vendor::vendor();
+    let skodar_ok = crate::vendor::nvidia_only().is_ok();
+    // DLSS or Skodar named on a card that is not NVIDIA's: the default's choice, said once.
+    if ((asked == 1 && vendor != 0 && vendor != crate::vendor::NVIDIA) || (asked == 5 && !skodar_ok))
+        && !SAID_NOT_NVIDIA.swap(true, Relaxed)
+    {
+        let why = format!("needs an NVIDIA card; this one is {}'s", crate::vendor::name(vendor));
+        larp_core::sense::fixed("frame_generator", if asked == 1 { "dlss" } else { "skodar" }, &why, "automatic");
+    }
+    match asked {
+        1 if vendor == crate::vendor::NVIDIA => Generator::Dlss,
         2 => Generator::Fsr,
         3 => Generator::Mvfg,
         4 => Generator::Ditto,
-        5 => Generator::Skodar,
+        5 if skodar_ok => Generator::Skodar,
         // DLSS asked on another card (AMD, Intel), where it is not there: FSR's
         _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
         _ => Generator::Dlss,

@@ -181,6 +181,8 @@ enum Console {
 fn main() -> Result<()> {
     agility::choose();
     larp_core::logging::init();
+    // SAFETY: no other thread runs yet.
+    unsafe { larp_core::sense::scrub_env() };
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
@@ -226,6 +228,8 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
+            let stream_budget = larp_core::sense::budget_mb("--stream-budget", stream_budget);
+            let card_budget = larp_core::sense::budget_mb("--card-budget", card_budget);
             if execute {
                 // Before anything that can pull a mod in (`host_name::apply`); MFG Unlocker
                 // before the D3D12 device, NGX and Streamline are set up in `run`.

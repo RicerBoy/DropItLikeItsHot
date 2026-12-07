@@ -65,6 +65,9 @@ pub(crate) fn caps(host: &Host) -> VrsCaps {
             additional_rates = caps.additional_rates,
             "host device: variable rate shading"
         );
+        if enabled() && !caps.tier2() {
+            larp_core::sense::fixed("LARP_VRS", "1", "the card has no variable rate shading tier 2", "off");
+        }
         caps
     })
 }

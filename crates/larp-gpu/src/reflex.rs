@@ -247,7 +247,8 @@ fn give(wanted: u8) {
         None => false,
         Some(Err(why)) => {
             if on {
-                tracing::info!("Reflex: not available: {why}");
+                let asked = if wanted == Mode::Boost as u8 { "boost" } else { "on" };
+                larp_core::sense::fixed("reflex", asked, &format!("not available: {why}"), "off");
             }
             false
         }

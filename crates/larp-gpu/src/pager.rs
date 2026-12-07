@@ -206,6 +206,13 @@ fn lower_budget() {
     if asked == 0 {
         return;
     }
+    if source == "--stream-budget" {
+        let physical = card_memory().1 & !0xFFFF;
+        if physical != 0 && asked > physical {
+            larp_core::sense::fixed(source, asked >> 20, "more than the card's own memory", physical >> 20);
+            asked = physical;
+        }
+    }
     let t = title();
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };

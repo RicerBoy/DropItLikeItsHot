@@ -153,7 +153,7 @@ pub fn display_info() -> Option<[f32; 3]> {
             return None;
         }
         let Some(d) = output_desc() else {
-            tracing::warn!("HDR: could not query DXGI output; falling back to SDR");
+            larp_core::sense::fixed("LARP_HDR", "1", "the display could not be asked whether it has HDR", "SDR");
             return None;
         };
         tracing::info!(
@@ -164,10 +164,7 @@ pub fn display_info() -> Option<[f32; 3]> {
             "HDR display output queried via DXGI"
         );
         if d.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
-            tracing::warn!(
-                color_space = d.ColorSpace.0,
-                "HDR: Windows display is not in HDR mode; falling back to SDR"
-            );
+            larp_core::sense::fixed("LARP_HDR", "1", "Windows has the display in SDR, not HDR", "SDR");
             return None;
         }
         let override_max = std::env::var("LARP_HDR_MAX_NITS")

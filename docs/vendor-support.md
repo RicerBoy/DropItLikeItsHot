@@ -31,7 +31,7 @@ heaps (ReBAR), memory, and what larp does differently on that card. Testers: alw
 | Console wave64 compute | 32-lane forms (the console's wave split into two host waves) | Runs at wave64, as on the console; a program that does not translate so gets the 32-lane forms | 32-lane forms |
 | AMD shader switches | Off | On (see below) | Off |
 | View heap | 1,000,000 views (the driver's cap) | 1,000,000 by default (was 2,097,152) | 1,000,000, or the driver's cap |
-| Known issues | - | Breakable glass prepass crashes `amdxc64` (left out; `LARP_AMD_GLASS_PREPASS=1` keeps it); amdxc64 null fault on buffer size queries (fixed, from port/larp-homie) | Arc B580 hung with a mesh pipeline left bound (upstream fix 63d8873c2); not ported (see below) |
+| Known issues | - | Breakable glass prepass crashes `amdxc64` (left out; `LARP_AMD_GLASS_PREPASS=1` with `LARP_DEV=1` keeps it); amdxc64 null fault on buffer size queries (fixed, from port/larp-homie) | Arc B580 hung with a mesh pipeline left bound (upstream fix 63d8873c2); not ported (see below) |
 
 ### NVIDIA
 
@@ -77,7 +77,7 @@ generation, Reflex and the driver profile are used where the driver and the mode
   upscaler without auto exposure. `LARP_FSR_PRE_EXPOSURE=<number>` replaces the pre-exposure (`0.25`
   with auto exposure off was reported against FSR 4's dark shadows on RDNA 3/4).
 - **From port/larp-homie:** the `amdxc64` buffer-size handle fix (RX 9060 XT/9070/9070 XT exit
-  -1073741819) and leaving out the breakable glass prepass (`LARP_AMD_GLASS_PREPASS=1` keeps it).
+  -1073741819) and leaving out the breakable glass prepass (`LARP_AMD_GLASS_PREPASS=1` with `LARP_DEV=1` keeps it).
 - **Not ported:** DILIH's AMD loss guard (it turns DILIH's relay off; larp has no relay). DILIH's
   "at most eight warm processes on AMD" (larp has no warm processes). `LARP_LEGACY_FINITE`, which
   Darner kept off for speckles, is already off by default in larp.

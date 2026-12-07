@@ -57,6 +57,11 @@ pub(crate) fn nvidia_only() -> Result<(), String> {
     nvidia_only_for(vendor(), crate::host::on_wine())
 }
 
+/// Whether NVIDIA's features may be tried ([`nvidia_only`]), for the settings menu's choices.
+pub fn nvidia_features() -> bool {
+    nvidia_only().is_ok()
+}
+
 fn nvidia_only_for(vendor: u32, wine: bool) -> Result<(), String> {
     if wine || vendor == 0 || vendor == NVIDIA {
         Ok(())
