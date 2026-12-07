@@ -1,5 +1,7 @@
 # larp-dilih
 
+**Community:** join us on Fluxer for help, news and testing: https://fluxer.gg/fXDfEjlF
+
 ## Running a build
 
 ### What you need
