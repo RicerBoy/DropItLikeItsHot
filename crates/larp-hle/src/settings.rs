@@ -293,6 +293,12 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "0" | "off" => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (50.0..=90.0).contains(v)),
         },
+        // MiB, or `auto` (the cap on every card), which `larp_gpu::mips` reads itself.
+        Target::KeptTextures => Some(text.trim().parse::<u32>().map_or(-1.0, f64::from)),
+        Target::KeptAutoCap => match text.trim() {
+            "0" | "off" => Some(0.0),
+            _ => Some(1.0),
+        },
         // No variable.
         Target::Perf(_) => None,
     };
@@ -354,6 +360,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FramePacing => larp_gpu::framecap::ask_smooth(value == Some(1.0)),
         Target::HdrTonemap { field } => larp_gpu::tonemap::ask(field, value),
         Target::VramLimit => larp_gpu::cardmem::ask_percent(value.map_or(0, |v| v as u32)),
+        Target::KeptTextures => larp_gpu::mips::ask_kept(value.filter(|v| *v >= 0.0).map(|v| v as u64)),
+        Target::KeptAutoCap => larp_gpu::mips::ask_auto_cap(value != Some(0.0)),
         // Read at the start ([`chosen`]).
         Target::Pad(_) | Target::Field { .. } | Target::OutputSize { .. } => {}
     }
@@ -382,7 +390,7 @@ fn ours_status(target: Target) -> String {
         | Target::FrameCap
         | Target::FramePacing => String::new(),
         Target::HdrTonemap { .. } => larp_gpu::tonemap::status(),
-        Target::VramLimit => String::new(),
+        Target::VramLimit | Target::KeptTextures | Target::KeptAutoCap => String::new(),
     }
 }
 
@@ -717,7 +725,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameCap
             | Target::FramePacing
             | Target::HdrTonemap { .. }
-            | Target::VramLimit => None,
+            | Target::VramLimit
+            | Target::KeptTextures
+            | Target::KeptAutoCap => None,
         }
     }
 }
@@ -756,7 +766,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameCap
             | Target::FramePacing
             | Target::HdrTonemap { .. }
-            | Target::VramLimit => {}
+            | Target::VramLimit
+            | Target::KeptTextures
+            | Target::KeptAutoCap => {}
         }
     }
 }

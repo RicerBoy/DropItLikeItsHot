@@ -90,6 +90,11 @@ pub enum Target {
     /// The video memory limit (`larp_gpu::cardmem::ask_percent`): 0 none, else
     /// 50 to 90 percent of the card's own memory.
     VramLimit,
+    /// The kept textures' cap (`larp_gpu::mips::ask_kept`): MiB.
+    KeptTextures,
+    /// The automatic kept textures' cap on cards of 12 GB or less
+    /// (`larp_gpu::mips::ask_auto_cap`): 0 off, 1 on.
+    KeptAutoCap,
 }
 
 /// A setting of the performance panel.
@@ -153,6 +158,8 @@ impl Target {
             Target::HdrTonemap { field: 1 } => Some("the display's peak"),
             Target::HdrTonemap { .. } => Some("neutral (hdr-larp's Reference preset)"),
             Target::VramLimit => Some("off: the system's budget"),
+            Target::KeptTextures => Some("a 24th of the target on cards of 12 GB or less, else the budget alone"),
+            Target::KeptAutoCap => Some("on"),
         }
     }
 
@@ -180,7 +187,9 @@ impl Target {
             | Target::FrameCap
             | Target::FramePacing
             | Target::HdrTonemap { .. }
-            | Target::VramLimit => false,
+            | Target::VramLimit
+            | Target::KeptTextures
+            | Target::KeptAutoCap => false,
         }
     }
 }
@@ -723,6 +732,26 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("90%", 90.0), c("85%", 85.0), c("80%", 80.0), c("75%", 75.0), c("70%", 70.0), c("65%", 65.0), c("60%", 60.0), c("55%", 55.0), c("50%", 50.0)],
         when: When::Now,
         env: Some("LARP_CARD_BUDGET_PERCENT"),
+    },
+    Setting {
+        key: "kept_textures",
+        page: Page::Picture,
+        label: "Kept texture cache",
+        about: "The most video memory the cache of texture detail the game let go may keep. By default a 24th of the target on cards of 12 GB or less (128 to 512 MB), else as much as the budget leaves. Taken at the next start (DelusionFix 1.6.0, larp-frontier).",
+        target: Target::KeptTextures,
+        choices: &[c("2 GB", 2048.0), c("4 GB", 4096.0), c("8 GB", 8192.0), c("16 GB", 16384.0)],
+        when: When::Restart("read once, at the first trim"),
+        env: Some("LARP_KEPT_MAX_MB"),
+    },
+    Setting {
+        key: "kept_auto_cap",
+        page: Page::Picture,
+        label: "Kept texture cap on 8-12 GB cards",
+        about: "On cards of 12 GB or less the texture cache is capped by default (a 24th of the target, 128 to 512 MB) so it does not crowd out what the game streams; off keeps as much as the budget leaves. Taken at the next start (larp-frontier).",
+        target: Target::KeptAutoCap,
+        choices: SWITCH,
+        when: When::Restart("read once, at the first trim"),
+        env: Some("LARP_KEPT_AUTO_CAP"),
     },
     Setting {
         key: "monitor",

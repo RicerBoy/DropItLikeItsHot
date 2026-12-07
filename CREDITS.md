@@ -359,3 +359,5 @@ From cuddlyblanket/larp-frontier (github.com/cuddlyblanket/larp-frontier, GPL-3.
 - 327d704 (the memory write-up's `cardmem.rs`): the video memory limit (`vram_limit`, `ask_percent`), by cuddlyblanket;
   here one place makes the budget the lowest of the system's, `--card-budget`, the limit and the memory watch's hold
   (`cardmem::bound`).
+- 327d704 (the write-up's `kept_texture_cap.rs`): the kept-texture cap on cards of 12 GB or less, on by default, by
+  cuddlyblanket after DelusionFix 1.6.0's cap (DelusionalWizard, community larp 1.2); merged with our `LARP_KEPT_MAX_MB`.

@@ -1688,7 +1688,7 @@ impl Store {
         };
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-        if let Some(cap) = kept_cap(kept_cap_setting(), f.target()) {
+        if let Some(cap) = kept_cap(kept_cap_setting(), auto_cap(), f.target()) {
             while self.kept_bytes > cap && self.drop_oldest(frame).is_some() {}
         }
         let going: u64 = self.going.iter().map(|g| g.2).sum();
@@ -1719,37 +1719,85 @@ impl Store {
     }
 }
 
-/// `LARP_KEPT_MAX_MB` (or CNF's name for it, `LARP_KEPT_MIPS_MB`), read
-/// once: a cap on the kept textures' bytes besides the trim to the card's
-/// budget ([`kept_cap`]). Unset: none, as before.
+/// settings.ini's `kept_textures` (MiB as text) and `kept_auto_cap`
+/// (`larp_hle::settings`, at its load, before the first trim); the variables win.
+static ASKED_KEPT: Mutex<Option<String>> = Mutex::new(None);
+static AUTO_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// settings.ini's `kept_textures`: that many MiB at most kept (`None`: its default).
+pub fn ask_kept(mb: Option<u64>) {
+    *ASKED_KEPT.lock().unwrap_or_else(|e| e.into_inner()) = mb.map(|mb| mb.to_string());
+}
+
+/// settings.ini's `kept_auto_cap`: the automatic cap on cards of 12 GB or less.
+pub fn ask_auto_cap(on: bool) {
+    AUTO_OFF.store(!on, Relaxed);
+}
+
+/// `LARP_KEPT_MAX_MB` (or CNF's name for it, `LARP_KEPT_MIPS_MB`), else
+/// settings.ini's `kept_textures`, read once: a cap on the kept textures'
+/// bytes besides the trim to the card's budget ([`kept_cap`]).
 fn kept_cap_setting() -> Option<&'static str> {
     static SET: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    SET.get_or_init(|| ["LARP_KEPT_MAX_MB", "LARP_KEPT_MIPS_MB"].into_iter().find_map(|n| std::env::var(n).ok()))
-        .as_deref()
+    SET.get_or_init(|| {
+        ["LARP_KEPT_MAX_MB", "LARP_KEPT_MIPS_MB"]
+            .into_iter()
+            .find_map(|n| std::env::var(n).ok())
+            .or_else(|| ASKED_KEPT.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    })
+    .as_deref()
+}
+
+/// Whether the automatic cap holds on cards of 12 GB or less
+/// (`LARP_KEPT_AUTO_CAP=0` or `kept_auto_cap = off`: no). Read once.
+fn auto_cap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_KEPT_AUTO_CAP") {
+        Ok(v) => !matches!(v.trim(), "0" | "off"),
+        Err(_) => !AUTO_OFF.load(Relaxed),
+    })
+}
+
+/// The automatic cap: a 24th of the target within 128..512 MiB (DelusionFix
+/// v1.6.0's default, from community larp 1.2).
+fn twenty_fourth(target: u64) -> u64 {
+    (target / 24).clamp(128 << 20, 512 << 20)
 }
 
 /// The kept textures' cap `setting` asks for with the card's memory target
-/// `target`: `auto`, a 24th of the target within 128..512 MiB (DelusionFix
-/// v1.6.0's default, from community larp 1.2); a number, that many MiB;
-/// anything else, none.
-fn kept_cap(setting: Option<&str>, target: u64) -> Option<u64> {
-    match setting?.trim() {
-        s if s.eq_ignore_ascii_case("auto") => Some((target / 24).clamp(128 << 20, 512 << 20)),
-        s => s.parse::<u64>().ok().map(|mb| mb.saturating_mul(1 << 20)),
+/// `target`: `auto`, [`twenty_fourth`] on any card; a number, that many MiB;
+/// anything else, none. With no setting, on a card whose target is 12 GB or
+/// less, [`twenty_fourth`] where `auto` is on (larp-frontier: there the kept
+/// levels crowded out what the game streams; larger cards keep their whole
+/// cache, bounded by the budget alone).
+fn kept_cap(setting: Option<&str>, auto: bool, target: u64) -> Option<u64> {
+    match setting.map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("auto") => Some(twenty_fourth(target)),
+        Some(s) => s.parse::<u64>().ok().map(|mb| mb.saturating_mul(1 << 20)),
+        None if auto && target <= 12 << 30 => Some(twenty_fourth(target)),
+        None => None,
     }
 }
 
 #[cfg(test)]
 #[test]
-fn kept_cap_is_off_unless_asked_and_auto_follows_the_target() {
+fn kept_cap_follows_the_setting_and_caps_small_cards_by_default() {
     const MB: u64 = 1 << 20;
-    assert_eq!(kept_cap(None, 16_000 * MB), None);
-    assert_eq!(kept_cap(Some("junk"), 16_000 * MB), None);
-    assert_eq!(kept_cap(Some(" 256 "), 0), Some(256 * MB));
-    assert_eq!(kept_cap(Some("0"), 16_000 * MB), Some(0));
-    assert_eq!(kept_cap(Some("auto"), 0), Some(128 * MB));
-    assert_eq!(kept_cap(Some("AUTO"), 7680 * MB), Some(320 * MB));
-    assert_eq!(kept_cap(Some("auto"), u64::MAX), Some(512 * MB));
+    // Large cards: no cap unless asked.
+    assert_eq!(kept_cap(None, true, 16_000 * MB), None);
+    assert_eq!(kept_cap(Some("junk"), true, 16_000 * MB), None);
+    // 12 GB or less: a 24th by default, none with the automatic cap off.
+    assert_eq!(kept_cap(None, true, 7680 * MB), Some(320 * MB));
+    assert_eq!(kept_cap(None, true, 12 << 30), Some(512 * MB));
+    assert_eq!(kept_cap(None, true, 2 << 30), Some(128 * MB));
+    assert_eq!(kept_cap(None, false, 7680 * MB), None);
+    // A setting wins on any card.
+    assert_eq!(kept_cap(Some(" 256 "), true, 0), Some(256 * MB));
+    assert_eq!(kept_cap(Some("4096"), true, 7680 * MB), Some(4096 * MB));
+    assert_eq!(kept_cap(Some("0"), false, 16_000 * MB), Some(0));
+    assert_eq!(kept_cap(Some("auto"), false, 0), Some(128 * MB));
+    assert_eq!(kept_cap(Some("AUTO"), true, 7680 * MB), Some(320 * MB));
+    assert_eq!(kept_cap(Some("auto"), true, u64::MAX), Some(512 * MB));
 }
 
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the

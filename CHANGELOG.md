@@ -156,6 +156,9 @@ From cuddlyblanket/larp-frontier (GPL-3.0-or-later), ported by hand, each off by
 - **Video memory limit (F10/launcher): keep larp under a share of your card, for OBS or a browser.** `vram_limit` = off or
   50% to 90% of the card's own memory (`LARP_CARD_BUDGET_PERCENT`), taken at once; Windows' budget, `--card-budget` and
   the memory watch still hold where lower, and the log says which one bounds.
+- **8–12 GB cards: the texture cache is capped by default** (a 24th of the memory target, 128 to 512 MB), so kept
+  texture detail no longer crowds out what the game streams. `kept_auto_cap = off` (`LARP_KEPT_AUTO_CAP=0`) turns it off;
+  `kept_textures` (2 to 16 GB) or `LARP_KEPT_MAX_MB` sets a cap of your own. Larger cards are unchanged.
 
 
 ## 1.2.3 (2026-12-07)
