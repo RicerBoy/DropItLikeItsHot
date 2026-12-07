@@ -150,6 +150,27 @@ impl PadState {
     }
 }
 
+/// Whether a stick of `pad` was pushed past half way since the last poll
+/// (`held`: it was at the last poll; updated). From larp-frontier, after
+/// DelusionFix 1.6.0.
+fn stick_pushed(held: &mut bool, pad: &PadState) -> bool {
+    let now = [pad.left_x, pad.left_y, pad.right_x, pad.right_y].iter().any(|v| v.abs() > 0.5);
+    let pushed = now && !*held;
+    *held = now;
+    pushed
+}
+
+#[cfg(test)]
+#[test]
+fn a_held_stick_counts_once() {
+    let mut held = false;
+    let pad = PadState { left_x: 0.8, ..Default::default() };
+    assert!(stick_pushed(&mut held, &pad));
+    assert!(!stick_pushed(&mut held, &pad), "held: not again");
+    assert!(!stick_pushed(&mut held, &PadState::default()));
+    assert!(stick_pushed(&mut held, &pad), "pushed anew");
+}
+
 /// A pad of the host's (not the script, not the keyboard) is the device in use: set when one
 /// presses something new ([`taken_by_pad`]), cleared when the keyboard or a mouse button is used
 /// (`mouse::handle_window_message`). Before 1.1 it was set once for the whole run, so a pad's
@@ -637,6 +658,8 @@ struct State {
     running: Vec<(u64, ThreadId)>,
     /// Key and mouse-button taps kept until the title reads the pad ([`taps`]).
     taps: taps::Taps,
+    /// A host pad's stick was past half way at the last poll ([`stick_pushed`]).
+    stick_held: bool,
 }
 
 pub struct Hub {
@@ -689,6 +712,7 @@ impl Hub {
                 pending: Vec::new(),
                 running: Vec::new(),
                 taps: Default::default(),
+                stick_held: false,
             }),
             returned: Condvar::new(),
         }));
@@ -826,6 +850,17 @@ impl State {
         };
         // A tap shorter than a title frame stays pressed until the title reads it (`taps`).
         let typed = self.taps.poll(typed, taps::on() && mnk::enabled(), now);
+        // The input used last, for the button prompts (`button_prompts = last`): a host pad pressing
+        // something, or the keys and mouse buttons (and the mouse moving). A stick counts when it is
+        // pushed, not while it stays held or drifts (DelusionFix 1.6.0's rising-edge rule).
+        let pad_used = stick_pushed(&mut self.stick_held, &pad)
+            || pad.buttons != 0
+            || pad.left_trigger > 0.25
+            || pad.right_trigger > 0.25;
+        let keys_used = typed.pressed() || crate::mouselook::moved_lately();
+        if (pad_used || keys_used) && larp_core::pad::note_input(keys_used && !pad_used) {
+            tracing::debug!(keyboard = keys_used && !pad_used, "input: the input used last changed (button prompts)");
+        }
         self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events

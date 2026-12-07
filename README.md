@@ -244,6 +244,11 @@ launcher now has rows for them).
 - `LARP_PROMPTS=auto|playstation|xbox|keys` (launcher: Button prompts): `auto`
   shows PlayStation symbols with a DualSense/DS4, else Xbox; `keys` shows keyboard
   key caps of what `controls.ini` binds (mouse buttons as LMB, RMB, MMB, M4, M5).
+  `last` (settings.ini `button_prompts = last`, F10's Controller page) follows the input used last: key caps
+  after a key, a mouse button or the mouse moving, the pad's pictures (PlayStation with a DualSense/DS4, else
+  Xbox) after a pad's button, trigger or a stick pushed (a held or drifting stick does not count). The switch
+  shows in each menu or HUD part the game loads after it (cuddlyblanket/larp-frontier 7cf416bd8; the stick rule
+  after DelusionFix 1.6.0).
 - `pad_hides_cursor = on` (settings.ini, F10 Controller page; `LARP_PAD_HIDES_CURSOR=1`), off by default: in
   fullscreen (the window covers its monitor) the mouse cursor hides while a pad plays; moving the mouse a few
   pixels, a mouse button or a key shows it again. From CNF's larp 2026-12-06e by way of larp-frontier.

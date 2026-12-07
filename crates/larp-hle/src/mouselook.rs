@@ -345,7 +345,20 @@ fn raw_input(lparam: isize) {
     if mouse.usFlags & MOUSE_MOVE_ABSOLUTE as u16 == 0 {
         RAW_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
         RAW_DY.fetch_add(mouse.lLastY, Ordering::Relaxed);
+        if mouse.lLastX.unsigned_abs() + mouse.lLastY.unsigned_abs() > 2 {
+            MOVED_US.store(now_us(), Ordering::Relaxed);
+        }
     }
+}
+
+/// When the mouse last moved more than a jitter (raw input), microseconds.
+static MOVED_US: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the mouse moved in the last 100 ms (the input used last, for the
+/// button prompts; larp-frontier).
+pub fn moved_lately() -> bool {
+    let at = MOVED_US.load(Ordering::Relaxed);
+    at != 0 && now_us().saturating_sub(at) < 100_000
 }
 
 /// Whether a HUD component of `hash` shows, in the HUD manager's sorted

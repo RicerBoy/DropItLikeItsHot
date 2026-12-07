@@ -330,3 +330,6 @@ From cuddlyblanket/larp-frontier (github.com/cuddlyblanket/larp-frontier, GPL-3.
   gamingwithhomie's larp 1.1.8 (`gameinput/taps.rs`, GPL-3.0).
 - 9f414d87d, in part: the cursor hidden while a pad plays (`crates/larp-hle/src/modules/gameinput/padcursor.rs`), from
   CNF's larp 2026-12-06e; here off by default, a settings.ini / F10 option.
+- 7cf416bd8: button prompts by the input used last (`crates/larp-game/src/prompts/hook.rs` `Mode::Auto`,
+  `larp-core` `pad::note_input`, `larp-hle` `mouselook::moved_lately`); here the `last` choice of `button_prompts`.
+  With 4b46e2e40's rising-edge stick rule (DelusionFix 1.6.0, DelusionalWizard).

@@ -113,6 +113,9 @@ From cuddlyblanket/larp-frontier (GPL-3.0-or-later), ported by hand, each off by
 - **Hide the cursor on a controller** (`pad_hides_cursor` in settings.ini and on F10's Controller page,
   `LARP_PAD_HIDES_CURSOR=1`; off by default): in fullscreen the mouse cursor hides while a pad plays and comes back
   with the mouse, a mouse button or a key. From CNF's larp, by way of larp-frontier.
+- **Button prompts that follow the input used last** (`button_prompts = last`, F10's Controller page, `LARP_PROMPTS=last`):
+  key caps after the keyboard or mouse, the pad's pictures after a pad, in each menu or HUD part loaded after the
+  switch. A held or drifting stick does not count as using the pad. The default (`auto`) is unchanged.
 
 ## 1.2.3 (2026-12-07)
 **Against 1.2.2 on the same bench** (Jason's house, continuous pans, 1440p DLSS Quality + Ray Reconstruction, RT on,
