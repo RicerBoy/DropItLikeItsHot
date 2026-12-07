@@ -1,4 +1,4 @@
-# larp-dilih changelog
+﻿# larp-dilih changelog
 
 ## 1.2.4 (not released yet)
 - **Launcher: a sidebar of pages** (by uwutaube, #222): Game, Display, Upscaling, Frame generation, Picture,
@@ -64,6 +64,19 @@
   `perf_size`, `perf_layout`, `perf_background`; position and size also on the launcher's Display page): any
   corner or the middle of the top or bottom edge, 75% to 200%, full or compact (frame rate and time alone),
   see-through or solid. Taken at once.
+- **PlayStation controllers work better:** a DualSense's adaptive triggers and light bar now work with the tester
+  package (SDL3.dll beside larp.exe, which before kept them still), and the game's effects reach the right trigger
+  (L2 effects went to R2) at the right strength: weapon resistance, the PlayStation version's R2 notch when driving,
+  trigger rumble, and the light bar colours the game sets (police lights). New: the PlayStation version's rumble
+  between the two motors, haptics on a DualSense connected by USB (off by default: `ds_haptics = on`), and a trigger
+  strength (`ds_trigger_strength`: 100%, 75%, 50%, 25%). Triggers are released and rumble stops when the game loses
+  focus and when it ends (a crash, Ctrl+C or the window closed too), so no trigger stays stiff. Rumble can be turned
+  off (`pad_rumble = off`); an Xbox One or Series pad gets the game's trigger rumble on its trigger motors. The log
+  names each controller at the start (SDL or XInput, and its type). Ported from larp-frontier RC1, which carries
+  larp 1.2.0's PS5 controller work from lobomfz/VIctory-xmem#273 (CREDITS).
+- **Launcher, Controls page:** rows for Rumble, Adaptive triggers, Trigger strength and Haptics, and a line naming
+  the connected controllers (from `larp pads`), with a note when SDL3.dll is missing; the sidebar shows the
+  controller in front ("DualSense", "Xbox" or "Keyboard").
 - **Controller page:** button prompts (`button_prompts`), DualSense adaptive triggers (`ds_triggers`) and lightbar
   (`ds_lightbar`) in settings.ini and F10, taken at the next start; `LARP_PROMPTS`, `LARP_DS_TRIGGERS` and
   `LARP_DS_LIGHTBAR` still win.
