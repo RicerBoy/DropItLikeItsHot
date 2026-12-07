@@ -341,3 +341,7 @@ Quality-of-life ports for 1.2.4 (branch `feat/qol-124`), each GPL-3.0-or-later l
   (`crates/larp-hle/src/modules/gameinput/mouse.rs` `should_hide_pad_cursor`).
 - hawttawtyprincess's larp fork, commits 930b8f00c and e286b5dad (launcher 1.0.6/1.0.7): the idea of checking the game
   folder when it is picked (`launcher/Launcher.cs` `Settings.MissingGameFiles`); written anew for this launcher.
+- Bad3r/larp (branch `linux-support`), commit 57242d189 (from larp-linux 8c32f20): `LARP_OWNED_DURABLES`, falling back
+  to `LARP_OWNED` and `VICTORY_OWNED_DURABLES`, invalid ids logged and skipped (`crates/larp-hle/src/modules/xstore.rs`
+  `owned_source`, `parse_owned`). Adapted: ids must be 12 letters and digits; settings.ini's `owned_addons` last; the
+  asked-ids line and the launcher row and F10 About row are ours.

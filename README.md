@@ -253,6 +253,12 @@ Ported from other larp repositories (GPL-3.0-or-later), each credited in `CREDIT
   while its window is in front (`WM_SETCURSOR`, `HTCLIENT` only); nothing is clipped or captured.
 - Launcher: the game's .exe picked without `shaders.rpf` beside it is questioned (a wrong file or a half-copied
   game) before it is kept (the idea of hawttawtyprincess's launcher 1.0.6/1.0.7 setup checks; our code).
+- Owned add-ons (DLC you own): the launcher's Owned add-ons row (Advanced) gives `LARP_OWNED`; without the
+  launcher, settings.ini's `owned_addons = 9PN4LLBR8RCH, ...` (read once at the start). The first set of
+  `LARP_OWNED_DURABLES`, `LARP_OWNED`, `VICTORY_OWNED_DURABLES`, `owned_addons` wins (an empty one too); `none`
+  turns it off. Store IDs are 12 letters and digits; other words are logged and skipped. Only the listed durables
+  get a licence. Each add-on the game asks about is logged once with the answer, then one line with all asked so
+  far and the granted ones, commas between, ready for the row; the F10 About page's Owned add-ons row shows them.
 
 ## HDR, exposure, button prompts, mod-menu hold
 

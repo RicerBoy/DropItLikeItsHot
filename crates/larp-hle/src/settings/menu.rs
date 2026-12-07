@@ -69,6 +69,9 @@ enum Item {
     /// An option, by index into the state's.
     Opt(usize),
     OpenLog,
+    /// The add-ons the game asked about and those granted (read only; the
+    /// launcher's Owned add-ons row or settings.ini's `owned_addons` sets them).
+    OwnedAddons,
     Version,
 }
 
@@ -79,12 +82,22 @@ fn items(s: &State, page: usize) -> Vec<Item> {
         Some(&topic) => {
             (0..s.opts.len()).filter(|&i| s.opts[i].def.topic() == topic && !s.opts[i].def.at_launch()).map(Item::Opt).collect()
         }
-        None => vec![Item::OpenLog, Item::Version],
+        None => vec![Item::OpenLog, Item::OwnedAddons, Item::Version],
     }
 }
 
 fn page_name(page: usize) -> &'static str {
     TOPICS.get(page).map_or("About", |t| t.name())
+}
+
+/// The Owned add-ons row's text: each add-on the game asked about, granted
+/// or not, and where the owned ones are set.
+fn owned_addons_about(asked: &[(String, bool)]) -> String {
+    let each: Vec<String> = asked.iter().map(|(id, owned)| format!("{id} {}", if *owned { "granted" } else { "not owned" })).collect();
+    format!(
+        "{} Add-ons you own on your Xbox account go in the launcher's Owned add-ons row (store ids, commas between; settings.ini's owned_addons), taken at the next start.",
+        if each.is_empty() { "The game has asked about no add-on yet.".to_owned() } else { format!("Asked: {}.", each.join(", ")) }
+    )
 }
 
 /// larp-dilih's version, as the launcher gives it (`LARP_VERSION`).
@@ -253,7 +266,7 @@ fn act_on(s: &mut State, act: u32) {
                     Err(e) => (format!("{} could not be opened ({e}).", dir.display()), true),
                 });
             }
-            Item::OpenLog | Item::Version => {}
+            Item::OpenLog | Item::OwnedAddons | Item::Version => {}
         }
     } else if act & BACK != 0 {
         close(s);
@@ -344,6 +357,11 @@ fn show(s: &State) {
                 value: if ps { "press \u{2715}" } else { "press A" }.into(),
                 arrows: false,
             },
+            Item::OwnedAddons => {
+                let asked = crate::modules::xstore::asked();
+                let granted = asked.iter().filter(|(_, owned)| *owned).count();
+                MenuRow { label: "Owned add-ons".into(), tags: Vec::new(), value: format!("{granted} of {} asked", asked.len()), arrows: false }
+            }
             Item::Version => MenuRow { label: "Version".into(), tags: Vec::new(), value: version(), arrows: false },
         })
         .collect();
@@ -374,6 +392,12 @@ fn show(s: &State) {
         Some(Item::OpenLog) => (
             "Open the log folder".to_owned(),
             format!("Opens {} in Explorer: one log a run, for bug reports.", log_folder(s).display()),
+            String::new(),
+            false,
+        ),
+        Some(Item::OwnedAddons) => (
+            "Owned add-ons".to_owned(),
+            owned_addons_about(&crate::modules::xstore::asked()),
             String::new(),
             false,
         ),
@@ -434,5 +458,12 @@ mod tests {
         assert_eq!(on_pages, want);
         assert_eq!(PAGES, 8);
         assert_eq!(page_name(PAGES - 1), "About");
+    }
+
+    #[test]
+    fn the_owned_addons_row_names_each_asked() {
+        assert!(owned_addons_about(&[]).starts_with("The game has asked about no add-on yet."));
+        let t = owned_addons_about(&[("9PN4LLBR8RCH".into(), true), ("9ABCDEFGHIJK".into(), false)]);
+        assert!(t.starts_with("Asked: 9PN4LLBR8RCH granted, 9ABCDEFGHIJK not owned."), "{t}");
     }
 }

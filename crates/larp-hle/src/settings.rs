@@ -377,6 +377,10 @@ pub fn load(path: PathBuf) {
         );
     }
     for e in file.entries() {
+        if e.key == OWNED_ADDONS_KEY {
+            let _ = OWNED_ADDONS.set(e.value.to_owned());
+            continue;
+        }
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
             tracing::warn!(
                 "settings: {} line {}: unknown key `{}`, ignored",
@@ -479,6 +483,17 @@ pub fn chosen(key: &str) -> Option<&'static str> {
         return None;
     }
     o.running.map(|i| o.def.choices[i].text)
+}
+
+/// settings.ini's `owned_addons`: the store ids of add-ons the user owns, as
+/// text (no list of choices; `modules::xstore` reads it once, at the start,
+/// after `LARP_OWNED_DURABLES`, `LARP_OWNED` and `VICTORY_OWNED_DURABLES`).
+const OWNED_ADDONS_KEY: &str = "owned_addons";
+static OWNED_ADDONS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The file's `owned_addons`, if it has one (known from [`load`] on).
+pub fn owned_addons() -> Option<&'static str> {
+    OWNED_ADDONS.get().map(String::as_str)
 }
 
 /// The output size this run asks for (the environment's); `None` where the

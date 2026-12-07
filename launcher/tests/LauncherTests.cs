@@ -168,6 +168,16 @@ namespace Larp
             Same("arguments, the intro played", Settings.Arguments(Stored("game_exe", "g.exe", "intro", "play"), opts), "run \"g.exe\" --console series-x --execute");
             Same("arguments, console not in the list", Settings.Arguments(Stored("game_exe", "g.exe", "console", "xbox"), opts), "run \"g.exe\" --console series-x --execute -- -skipToIIS");
 
+            // Owned add-ons: store ids only (12 letters and digits), upper-cased, each once; given as LARP_OWNED.
+            string dropped;
+            Same("owned ids", Settings.OwnedIds(" 9pn4llbr8rch, 9PLVSSH8849X;9PN4LLBR8RCH bad-id 9PN4LLBR8RC\n", out dropped) + " | " + dropped,
+                "9PN4LLBR8RCH,9PLVSSH8849X | bad-id, 9PN4LLBR8RC");
+            Same("owned ids, none", Settings.OwnedIds("", out dropped) + "|" + dropped, "|");
+            Same("env, owned add-ons", Env(Stored("owned_addons", "9pn4llbr8rch, nope"), opts),
+                "LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=0 LARP_NO_VIGNETTE=1 LARP_OWNED=9PN4LLBR8RCH LARP_RESOLUTION=2560x1440 LARP_SHARPEN_MODE=nis LARP_VIBRANCE=0");
+            Same("env, owned add-ons, none valid", Env(Stored("owned_addons", "nope"), opts),
+                "LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=0 LARP_NO_VIGNETTE=1 LARP_RESOLUTION=2560x1440 LARP_SHARPEN_MODE=nis LARP_VIBRANCE=0");
+
             // The game folder check: shaders.rpf beside the game's .exe.
             string game = Path.Combine(Path.GetTempPath(), "larp-launcher-test-game-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(game);

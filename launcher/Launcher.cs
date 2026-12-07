@@ -716,6 +716,9 @@ namespace Larp
                 if (o.Sets != null) v = o.Sets[Array.IndexOf(o.Values, v)];
                 if (v != null) env[o.Env] = v;
             }
+            // Owned add-ons: the store ids the game is told the player owns (larp's xstore.rs).
+            string unused, owned = OwnedIds(s.Get("owned_addons", ""), out unused);
+            if (owned.Length > 0) env["LARP_OWNED"] = owned;
             foreach (string item in ExtraItems(s.Get("extra", "")))
             {
                 int eq = item.IndexOf('=');
@@ -724,6 +727,23 @@ namespace Larp
                 env[name] = item.Substring(eq + 1).Trim();
             }
             return env;
+        }
+
+        // The Owned add-ons row's text as larp takes it: store ids (12 letters and digits) upper-cased, each once,
+        // commas between; `dropped` the words that are not store ids ("" for none).
+        public static string OwnedIds(string text, out string dropped)
+        {
+            List<string> ids = new List<string>(), bad = new List<string>();
+            foreach (string word in (text ?? "").Split(new char[] { ',', ';', ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string id = word.ToUpperInvariant();
+                bool ok = id.Length == 12;
+                foreach (char c in id) ok &= (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+                if (!ok) bad.Add(word);
+                else if (!ids.Contains(id)) ids.Add(id);
+            }
+            dropped = string.Join(", ", bad.ToArray());
+            return string.Join(",", ids.ToArray());
         }
 
         // Further switches: one NAME=value a line, or several on one line separated by spaces
@@ -1202,7 +1222,7 @@ namespace Larp
     class AdvancedForm : ScaledForm
     {
         readonly Store store;
-        readonly TextBox cacheBox, dataBox, streamlineBox, bindingsBox, extraBox;
+        readonly TextBox cacheBox, dataBox, streamlineBox, bindingsBox, extraBox, ownedBox;
 
         public AdvancedForm(MainForm main, Store store, Opt[] opts)
         {
@@ -1228,8 +1248,24 @@ namespace Larp
             extraField.SetBounds(pad + OptionsPanel.LabelWidth, y, w - OptionsPanel.LabelWidth, 50);
             extraBox.Text = store.Get("extra", "").Replace("\n", "\r\n");
             extraBox.Enter += delegate { help.Set("Further switches", "One NAME=value a line, for example REFLEX=boost (LARP_ is put in front). They override the lists. A setting given here is fixed for the run: the F10 menu cannot change it."); };
-            rows.Controls.AddRange(new Control[] { panel, extraLabel, extraField });
-            rows.SetBounds(m, top, leftW, y + 50 + 18);
+            y += 50 + 10;
+            Label ownedLabel = Theme.Label("Owned add-ons", Theme.Body, Theme.Text);
+            ownedLabel.Location = new Point(pad, y + 5);
+            FieldBox ownedField = new FieldBox(false);
+            ownedBox = ownedField.Box;
+            ownedBox.Font = Theme.Mono;
+            ownedField.SetBounds(pad + OptionsPanel.LabelWidth, y, w - OptionsPanel.LabelWidth, 28);
+            ownedBox.Text = store.Get("owned_addons", "");
+            const string ownedHelp = "Store IDs of add-ons you own on your Xbox account, separated by commas (e.g. 9PN4LLBR8RCH = Ultimate Edition Upgrade). larp.log lists every add-on the game asks about (search 'store:').";
+            ownedBox.Enter += delegate { help.Set("Owned add-ons", ownedHelp); };
+            ownedBox.Leave += delegate
+            {
+                string dropped;
+                ownedBox.Text = Settings.OwnedIds(ownedBox.Text, out dropped);
+                help.Set("Owned add-ons", dropped.Length == 0 ? ownedHelp : "Not store IDs (12 letters and digits), dropped: " + dropped + ". " + ownedHelp);
+            };
+            rows.Controls.AddRange(new Control[] { panel, extraLabel, extraField, ownedLabel, ownedField });
+            rows.SetBounds(m, top, leftW, y + 28 + 18);
             Section folders = new Section("Folders");
             cacheBox = MainForm.PathRow(folders, "Cache folder", pad, 38, w, delegate { PickFolder("cache_dir", "A folder for larp's caches (translated shaders and pipelines: several GB). Cancel to go back to the default."); });
             dataBox = MainForm.PathRow(folders, "Data folder", pad, 38 + 34, w, delegate { PickFolder("data_dir", "The folder of the game's saves and settings (the F10 menu's too). Cancel to go back to the default."); });
@@ -1253,7 +1289,13 @@ namespace Larp
             ClientSize = new Size(leftW + gap + helpW + 2 * m, y + 32 + 18);
             CancelButton = close;
             ActiveControl = close;
-            FormClosing += delegate { store.Set("extra", extraBox.Text.Replace("\r", "")); store.Save(); };
+            FormClosing += delegate
+            {
+                string dropped;
+                store.Set("extra", extraBox.Text.Replace("\r", ""));
+                store.Set("owned_addons", Settings.OwnedIds(ownedBox.Text, out dropped));
+                store.Save();
+            };
             ShowPaths();
         }
 
