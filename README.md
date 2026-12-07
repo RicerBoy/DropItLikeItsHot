@@ -246,6 +246,9 @@ Ported from other larp repositories (GPL-3.0-or-later), each credited in `CREDIT
 - Stuck mouse buttons (larpcity/larp #1889 by Anon0ne): with `controls.ini`'s keyboard and mouse, a button held by
   its window message for over 150 ms that the mouse itself has up (`GetAsyncKeyState`, swapped buttons respected) is
   let go: its up message went to another window.
+- The captured cursor's clip put back (larpcity/larp #1890 by Anon0ne): Windows drops a clip when another window
+  takes the front even for a moment, or the window moves or the display changes; on those messages and at most every
+  50 ms of mouse input the clip is checked and, with the game's window in front, set again.
 
 ## HDR, exposure, button prompts, mod-menu hold
 

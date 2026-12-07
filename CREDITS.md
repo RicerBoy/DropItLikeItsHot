@@ -335,3 +335,5 @@ Quality-of-life ports for 1.2.4 (branch `feat/qol-124`), each GPL-3.0-or-later l
   checked, the binding patched only once the slot is ours.
 - larpcity/larp #1889 by Anon0ne (head f42c0ba95): stuck mouse buttons let go
   (`crates/larp-hle/src/modules/gameinput/mouse.rs` `release_buttons_let_go`).
+- larpcity/larp #1890 by Anon0ne (head 8dac5986f): the cursor clip kept
+  (`crates/larp-hle/src/modules/gameinput/mouse.rs` `keep_clipped`). Adapted to this tree's client-area clip.

@@ -120,6 +120,8 @@ it changes speed or behaviour:
 - **Mouse clicks no longer stick** when the button was let go outside the game's window (a notification or another
   window in front for a moment): a button the mouse itself has up is let go after 150 ms (larpcity/larp #1889 by
   Anon0ne). Keyboard and mouse without bindings.ini.
+- **The mouse stays in the game's window** after a notification or another window takes the front, or the window
+  moves: the captured cursor's clip is put back (larpcity/larp #1890 by Anon0ne).
 
 ## 1.2.3 (2026-12-07)
 **Against 1.2.2 on the same bench** (Jason's house, continuous pans, 1440p DLSS Quality + Ray Reconstruction, RT on,

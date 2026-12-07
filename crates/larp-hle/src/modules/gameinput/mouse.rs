@@ -312,39 +312,78 @@ fn register_raw_mouse(hwnd: *mut c_void) {
     }
 }
 
-fn set_capture(hwnd: *mut c_void, capture: bool) {
+/// The window's client area on screen, where a captured cursor is kept;
+/// `None` for an empty one (a minimized window).
+fn client_clip(hwnd: *mut c_void) -> Option<windows_sys::Win32::Foundation::RECT> {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect, ShowCursor};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+    let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    // SAFETY: plain Win32 calls on the title's window, with locals.
+    unsafe {
+        if GetClientRect(hwnd, &mut rc) == 0 || rc.right <= rc.left || rc.bottom <= rc.top {
+            return None;
+        }
+        let mut tl = POINT { x: rc.left, y: rc.top };
+        let mut br = POINT { x: rc.right, y: rc.bottom };
+        ClientToScreen(hwnd, &mut tl);
+        ClientToScreen(hwnd, &mut br);
+        Some(RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y })
+    }
+}
+
+/// When the captured cursor's clip was last checked (µs, `super::now`).
+static CLIP_CHECKED_AT: AtomicU64 = AtomicU64::new(0);
+/// How often [`keep_clipped`] checks the clip at most, unless forced.
+const CLIP_CHECK_US: u64 = 50_000;
+
+/// Whether a check of the clip is due at `now`, the last at `last` (µs).
+fn clip_check_due(now: u64, last: u64, force: bool) -> bool {
+    force || now.saturating_sub(last) >= CLIP_CHECK_US
+}
+
+/// Puts the captured cursor's clip back if it is not the window's any more
+/// (larpcity/larp #1890 by Anon0ne), at most every [`CLIP_CHECK_US`] unless
+/// `force`, and only while the window is in front. [`set_capture`] clips the
+/// cursor once; Windows drops or replaces a clip whenever another window takes
+/// the front even for a moment (a notification, an overlay) or the window
+/// moves, resizes or changes display. The hidden cursor then went where the
+/// mouse took it and clicks landed on the windows behind the game.
+fn keep_clipped(hwnd: *mut c_void, force: bool) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClipCursor, GetForegroundWindow};
+    if !CAPTURED.load(Ordering::Relaxed) {
+        return;
+    }
+    let now = super::now();
+    if !clip_check_due(now, CLIP_CHECKED_AT.load(Ordering::Relaxed), force) {
+        return;
+    }
+    CLIP_CHECKED_AT.store(now, Ordering::Relaxed);
+    // SAFETY: plain calls with local out values.
+    unsafe {
+        if GetForegroundWindow() != hwnd {
+            return;
+        }
+        let Some(want) = client_clip(hwnd) else { return };
+        let mut clip = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let same = GetClipCursor(&mut clip) != 0
+            && (clip.left, clip.top, clip.right, clip.bottom) == (want.left, want.top, want.right, want.bottom);
+        if !same {
+            ClipCursor(&want);
+        }
+    }
+}
+
+fn set_capture(hwnd: *mut c_void, capture: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, ShowCursor};
     if CAPTURED.swap(capture, Ordering::Relaxed) == capture {
         return;
     }
     // SAFETY: plain Win32 calls on the window's thread, with locals.
     unsafe {
         if capture {
-            let mut rc = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            if GetClientRect(hwnd, &mut rc) != 0 {
-                let mut tl = POINT {
-                    x: rc.left,
-                    y: rc.top,
-                };
-                let mut br = POINT {
-                    x: rc.right,
-                    y: rc.bottom,
-                };
-                ClientToScreen(hwnd, &mut tl);
-                ClientToScreen(hwnd, &mut br);
-                let clip = RECT {
-                    left: tl.x,
-                    top: tl.y,
-                    right: br.x,
-                    bottom: br.y,
-                };
+            if let Some(clip) = client_clip(hwnd) {
                 ClipCursor(&clip);
             }
             while ShowCursor(0) >= 0 {}
@@ -426,7 +465,9 @@ pub(super) fn handle_window_message(
         }
         // F10 (larp's settings menu) and F2 give the cursor back; a click takes it again.
         wm::WM_KEYDOWN if wparam == 0x79 || wparam == 0x71 => set_capture(hwnd, false),
+        wm::WM_SIZE | wm::WM_MOVE | wm::WM_WINDOWPOSCHANGED | wm::WM_DISPLAYCHANGE => keep_clipped(hwnd, true),
         wm::WM_INPUT if CAPTURED.load(Ordering::Relaxed) => {
+            keep_clipped(hwnd, false);
             let mut raw = std::mem::MaybeUninit::<RAWINPUT>::zeroed();
             let mut size = size_of::<RAWINPUT>() as u32;
             // SAFETY: a buffer of a whole RAWINPUT, its size given.
@@ -553,6 +594,14 @@ shoot_key = Mouse5
         let down_at = [1_000, 0, 0, 0, 0];
         assert_eq!(buttons_let_go(MB_LEFT, 1_000 + BUTTON_STUCK_US, &down_at, |_| false), 0);
         assert_eq!(buttons_let_go(MB_LEFT, 1_000 + 10_000, &down_at, |_| false), 0);
+    }
+
+    #[test]
+    fn the_clip_is_checked_at_most_every_50_ms_unless_forced() {
+        assert!(clip_check_due(1_000_000, 0, false));
+        assert!(!clip_check_due(1_000_000 + CLIP_CHECK_US - 1, 1_000_000, false));
+        assert!(clip_check_due(1_000_000 + CLIP_CHECK_US, 1_000_000, false));
+        assert!(clip_check_due(1_000_001, 1_000_000, true));
     }
 
     #[test]
