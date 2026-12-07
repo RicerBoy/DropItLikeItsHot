@@ -139,6 +139,7 @@ From cuddlyblanket/larp-frontier (GPL-3.0-or-later), ported by hand, each off by
   `LARP_NO_ADVISOR=1` silences it.
 - `larp zip-logs`: the newest logs, settings.ini, crash notes and the launcher's settings in one .zip for a bug report,
   the Windows user name taken out of every path.
+- Key-cap prompts with Darner's `bindings.ini` name the keys it binds (F for Interact), not the stand-in pad's.
 
 ## 1.2.3 (2026-12-07)
 **Against 1.2.2 on the same bench** (Jason's house, continuous pans, 1440p DLSS Quality + Ray Reconstruction, RT on,

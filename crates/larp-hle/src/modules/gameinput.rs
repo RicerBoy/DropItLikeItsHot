@@ -49,12 +49,16 @@ mod sdl;
 mod stats;
 mod taps;
 
-/// The keys the key-cap prompts show for each pad control: `controls.ini`'s (or
-/// its defaults), unless pads only (`LARP_CONTROLS=pad`) or Darner's
-/// `bindings.ini` (`LARP_MNK_BINDINGS`) has the keyboard; `None` then.
+/// The keys the key-cap prompts show for each pad control: Darner's
+/// `bindings.ini`'s where it has the keyboard (`LARP_MNK_BINDINGS`; the first
+/// key bound to each control, the sprint key for running; larp-frontier),
+/// else `controls.ini`'s (or its defaults); `None` with pads only
+/// (`LARP_CONTROLS=pad`).
 pub fn prompt_keys() -> Option<Vec<(larp_core::pad::PadControl, Vec<u8>)>> {
-    let ours = mouse::controls_mode() != mouse::ControlsMode::Pad && std::env::var_os("LARP_MNK_BINDINGS").is_none();
-    ours.then(mouse::bound_keys)
+    if std::env::var_os("LARP_MNK_BINDINGS").is_some() {
+        return mnk::prompt_keys();
+    }
+    (mouse::controls_mode() != mouse::ControlsMode::Pad).then(mouse::bound_keys)
 }
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.

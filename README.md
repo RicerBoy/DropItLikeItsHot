@@ -262,6 +262,8 @@ launcher now has rows for them).
 - `LARP_PROMPTS=auto|playstation|xbox|keys` (launcher: Button prompts): `auto`
   shows PlayStation symbols with a DualSense/DS4, else Xbox; `keys` shows keyboard
   key caps of what `controls.ini` binds (mouse buttons as LMB, RMB, MMB, M4, M5).
+  With Darner's `bindings.ini` (`LARP_MNK_BINDINGS`) the key caps name its keys instead (the first key bound to
+  each control, the sprint key for running), not the stand-in pad's (larp-frontier b99a4868a).
   `last` (settings.ini `button_prompts = last`, F10's Controller page) follows the input used last: key caps
   after a key, a mouse button or the mouse moving, the pad's pictures (PlayStation with a DualSense/DS4, else
   Xbox) after a pad's button, trigger or a stick pushed (a held or drifting stick does not count). The switch
