@@ -87,6 +87,9 @@ pub enum Target {
     /// (`larp_gpu::tonemap`, hdr-larp's): `field` its dword
     /// (`larp_gpu::tonemap::Field`), the tone mapper's with -1 for off.
     HdrTonemap { field: u8 },
+    /// The video memory limit (`larp_gpu::cardmem::ask_percent`): 0 none, else
+    /// 50 to 90 percent of the card's own memory.
+    VramLimit,
 }
 
 /// A setting of the performance panel.
@@ -149,6 +152,7 @@ impl Target {
             Target::HdrTonemap { field: 0 } => Some("off"),
             Target::HdrTonemap { field: 1 } => Some("the display's peak"),
             Target::HdrTonemap { .. } => Some("neutral (hdr-larp's Reference preset)"),
+            Target::VramLimit => Some("off: the system's budget"),
         }
     }
 
@@ -175,7 +179,8 @@ impl Target {
             | Target::MfgUnlock
             | Target::FrameCap
             | Target::FramePacing
-            | Target::HdrTonemap { .. } => false,
+            | Target::HdrTonemap { .. }
+            | Target::VramLimit => false,
         }
     }
 }
@@ -708,6 +713,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0)],
         when: When::Now,
         env: Some("LARP_HDR_VIGNETTE"),
+    },
+    Setting {
+        key: "vram_limit",
+        page: Page::Picture,
+        label: "Video memory limit",
+        about: "Keeps larp under a share of the card's own memory: its kept textures and pools stay under it, leaving room for OBS, a browser or a second program. Off: the budget Windows gives. Taken at once; Windows' budget still holds where it is lower, and the memory watch may hold it lower for a while. The game's own streaming is not changed (larp-frontier).",
+        target: Target::VramLimit,
+        choices: &[c("off", 0.0), c("90%", 90.0), c("85%", 85.0), c("80%", 80.0), c("75%", 75.0), c("70%", 70.0), c("65%", 65.0), c("60%", 60.0), c("55%", 55.0), c("50%", 50.0)],
+        when: When::Now,
+        env: Some("LARP_CARD_BUDGET_PERCENT"),
     },
     Setting {
         key: "monitor",

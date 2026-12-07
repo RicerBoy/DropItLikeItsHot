@@ -13317,6 +13317,11 @@ impl Host {
             .is_some_and(|d| d.VendorId == 0x10de && d.DedicatedVideoMemory > 0)
     }
 
+    /// The card's own memory, bytes (`crate::cardmem`'s video memory limit).
+    pub(crate) fn dedicated_video_memory(&self) -> Option<u64> {
+        self.adapter.as_ref().and_then(|a| unsafe { a.GetDesc1() }.ok()).map(|d| d.DedicatedVideoMemory as u64)
+    }
+
     /// Both of the system's memory groups for this process, in bytes: for
     /// the card's own memory and then for the PC's memory shared with the
     /// card, the budget, the use, what could still be reserved and what

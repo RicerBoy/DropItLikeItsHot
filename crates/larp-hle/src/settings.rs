@@ -289,6 +289,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         Target::HdrTonemap { field: 2 } => text.trim().parse::<f64>().ok().filter(|v| (80.0..=500.0).contains(v)),
         Target::HdrTonemap { .. } => text.trim().parse::<f64>().ok().filter(|v| v.is_finite() && (0.0..=4.0).contains(v)),
+        Target::VramLimit => match text.trim().trim_end_matches('%') {
+            "0" | "off" => Some(0.0),
+            t => t.parse::<f64>().ok().filter(|v| (50.0..=90.0).contains(v)),
+        },
         // No variable.
         Target::Perf(_) => None,
     };
@@ -349,6 +353,7 @@ fn ours(target: Target, value: Option<f64>) {
         }),
         Target::FramePacing => larp_gpu::framecap::ask_smooth(value == Some(1.0)),
         Target::HdrTonemap { field } => larp_gpu::tonemap::ask(field, value),
+        Target::VramLimit => larp_gpu::cardmem::ask_percent(value.map_or(0, |v| v as u32)),
         // Read at the start ([`chosen`]).
         Target::Pad(_) | Target::Field { .. } | Target::OutputSize { .. } => {}
     }
@@ -377,6 +382,7 @@ fn ours_status(target: Target) -> String {
         | Target::FrameCap
         | Target::FramePacing => String::new(),
         Target::HdrTonemap { .. } => larp_gpu::tonemap::status(),
+        Target::VramLimit => String::new(),
     }
 }
 
@@ -710,7 +716,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::MfgUnlock
             | Target::FrameCap
             | Target::FramePacing
-            | Target::HdrTonemap { .. } => None,
+            | Target::HdrTonemap { .. }
+            | Target::VramLimit => None,
         }
     }
 }
@@ -748,7 +755,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::MfgUnlock
             | Target::FrameCap
             | Target::FramePacing
-            | Target::HdrTonemap { .. } => {}
+            | Target::HdrTonemap { .. }
+            | Target::VramLimit => {}
         }
     }
 }

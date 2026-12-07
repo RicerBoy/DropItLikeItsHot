@@ -356,3 +356,6 @@ From cuddlyblanket/larp-frontier (github.com/cuddlyblanket/larp-frontier, GPL-3.
   read-write lock, the empty structure's and the counts' addresses kept (`crates/larp-gpu/src/rt.rs`, CNF's larp
   2026-12-07).
 - bdbfdeb50, in part: `LARP_RT_NARROW_BARRIERS` (`crates/larp-gpu/src/rt.rs` `uav_barrier_for`), here off by default.
+- 327d704 (the memory write-up's `cardmem.rs`): the video memory limit (`vram_limit`, `ask_percent`), by cuddlyblanket;
+  here one place makes the budget the lowest of the system's, `--card-budget`, the limit and the memory watch's hold
+  (`cardmem::bound`).

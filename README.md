@@ -588,6 +588,16 @@ fastest setup that still looked right in the tests (N12-sb-lo).
 - `LARP_DENORMALS=flush` (off): title threads and the XMA decoder run with denormal floats flushed to zero
   (MXCSR FTZ and DAZ), as on the console.
 
+## Video memory limit (1.2.4)
+
+`vram_limit` (settings.ini, F10, the launcher's Advanced window; `LARP_CARD_BUDGET_PERCENT=50..90`), off by default:
+the budget of the card's memory the layer goes by (`crates/larp-gpu/src/cardmem.rs`) is held to that share of the
+card's own memory, so its kept textures and pools stay under it and leave room for OBS, a browser or a second
+program. Taken at once. The budget is the lowest of Windows' budget, `--card-budget`, the limit and the memory
+watch's trim (below); each is kept apart, so the limit and the watch never overwrite each other, and the log says
+which one bounds when that changes (`card memory: the budget is now bounded by ...`). The game's own streaming is
+not changed. From cuddlyblanket/larp-frontier (327d704).
+
 ## Memory watch (1.2.4)
 
 A failsafe for slow leaks, on by default. A thread wakes once a minute and reads the card's memory against the

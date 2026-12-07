@@ -153,6 +153,9 @@ From cuddlyblanket/larp-frontier (GPL-3.0-or-later), ported by hand, each off by
   Same results; less card and processor time in the structure builds (CNF's larp, by way of larp-frontier).
 - `LARP_RT_NARROW_BARRIERS=1` (off by default, for an A/B): the ray-tracing structure copies and instance arrays wait
   on the buffers they wrote alone, not on every unordered-access write before them.
+- **Video memory limit (F10/launcher): keep larp under a share of your card, for OBS or a browser.** `vram_limit` = off or
+  50% to 90% of the card's own memory (`LARP_CARD_BUDGET_PERCENT`), taken at once; Windows' budget, `--card-budget` and
+  the memory watch still hold where lower, and the log says which one bounds.
 
 
 ## 1.2.3 (2026-12-07)
