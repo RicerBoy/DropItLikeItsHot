@@ -119,6 +119,10 @@ From cuddlyblanket/larp-frontier (GPL-3.0-or-later), ported by hand, each off by
 - **Monitor choice** (`monitor` in settings.ini and on F10's Display page, `LARP_MONITOR`): the game's window opens
   in the middle of the monitor named, by its number in Windows' order (or a device name such as `\\.\DISPLAY2`
   in the variable). Default `primary`: where Windows puts it, as before. Taken at the next start.
+- **RTX 40: DLSS frame generation at 3x and 4x, built in** (`dlss_mfg_unlock`, F10's Frame generation page,
+  `LARP_DLSSG_UNLOCK=1`; off by default): through Streamline or Skodar, NVIDIA's model and Streamline's maximum are
+  changed in memory (never on disk), only where their bytes match; else 2x stays. Not done while the MFG Unlocker mod
+  is loaded. From CNF's larp, after dashdogy/MFG-Unlocker (MIT).
 
 ## 1.2.3 (2026-12-07)
 **Against 1.2.2 on the same bench** (Jason's house, continuous pans, 1440p DLSS Quality + Ray Reconstruction, RT on,

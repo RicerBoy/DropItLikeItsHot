@@ -344,6 +344,14 @@ mapped picture and before the HUD is drawn (`crates/larp-gpu/src/postfx.rs`).
   device and NGX are made, for DLSS frame generation on cards NVIDIA does not offer it on. It is a third party's and
   not shipped with larp: the player supplies it. `LARP_MFG_UNLOCKER=0` leaves a `winmm.dll` beside larp.exe unloaded.
   The log line "DLSS: NGX's frame generation capability" says what NGX reports, and whether the unlocker was loaded.
+- **RTX 40: DLSS 3x and 4x, built in** (`dlss_mfg_unlock = on` in settings.ini, F10's Frame generation page;
+  `LARP_DLSSG_UNLOCK=1`; off by default): for DLSS frame generation through Streamline (`LARP_FG_BACKEND=streamline`)
+  or Skodar, NVIDIA's model (`nvngx_dlssg.dll`) and Streamline's maximum (`sl.dlss_g.dll`) are changed in memory,
+  never on disk, so RTX 40 cards are offered 3x and 4x. Each change is made only where its bytes are found exactly
+  once; another version is left alone and 2x stays (the log and F10 say which). RTX 40 has no hardware frame pacing
+  past 2x. Not done while the MFG Unlocker mod above is loaded. Taken at the next start. From CNF's larp (after
+  dashdogy/MFG-Unlocker, MIT) by way of cuddlyblanket/larp-frontier (`crates/larp-gpu/src/mfg_unlock.rs`). Generated
+  frames do not count toward frame rate goals.
 - **Mods**: every `.dll`/`.asi` in `mods\` (beside larp.exe, the folder above, `%LOCALAPPDATA%\larp\mods`) is loaded at
   the start; `LARP_NO_MODS=1` turns that off. `LARP_HOST_NAME=<file name>` shows larp's main module under that name
   while the mods load, for mods that only start in a host program they know.

@@ -416,8 +416,12 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         let _ = MISSING.set(why);
         None
     };
+    // Streamline's maximum is cached by the plug-in start: lifted first where
+    // the RTX 40 unlock is on (`crate::mfg_unlock`).
+    crate::mfg_unlock::before_streamline_start();
     // SAFETY: the native device.
     let code = unsafe { (sl.set_d3d_device)(device.as_raw()) };
+    crate::mfg_unlock::after_streamline_start();
     if code != abi::RESULT_OK {
         return fail(format!("slSetD3DDevice failed: {} ({code})", abi::result_name(code)));
     }
@@ -837,7 +841,9 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
             let code = unsafe { (functions.dlssg_get_state)(&viewport, &mut state, &options) };
             let most = if code == abi::RESULT_OK { state.num_frames_to_generate_max.max(1) } else { 1 };
             MOST.store(most, Relaxed);
-            options.num_frames_to_generate = count.min(most);
+            // Past the driver's most with the RTX 40 unlock on (`crate::mfg_unlock`).
+            let most = if crate::mfg_unlock::unlocked_now() { most.max(crate::dlssfg::MOST_GENERATED) } else { most };
+            options.num_frames_to_generate = crate::mfg_unlock::allowed(count.min(most));
         }
         // SAFETY: filled options for the viewport, on the presenting thread.
         let code = unsafe { (functions.dlssg_set_options)(&viewport, &options) };

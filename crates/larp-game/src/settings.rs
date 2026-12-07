@@ -77,6 +77,9 @@ pub enum Target {
     /// The monitor the window opens on (`larp_gpu::monitor`): 0 the primary
     /// one, else its number in Windows' order.
     Monitor,
+    /// DLSS multi frame generation past 2x on RTX 40 cards
+    /// (`larp_gpu::mfg_unlock`): 0 off, 1 on.
+    MfgUnlock,
 }
 
 /// A setting of the performance panel.
@@ -134,6 +137,7 @@ impl Target {
             Target::Pad(PadPart::Lightbar) => Some("magenta with a DualSense at the start"),
             Target::Pad(PadPart::HidesCursor) => Some("off"),
             Target::Monitor => Some("primary"),
+            Target::MfgUnlock => Some("off"),
         }
     }
 
@@ -157,7 +161,8 @@ impl Target {
             | Target::WeatherFix
             | Target::Perf(_)
             | Target::Pad(_)
-            | Target::Monitor => false,
+            | Target::Monitor
+            | Target::MfgUnlock => false,
         }
     }
 }
@@ -303,7 +308,7 @@ impl Setting {
             }
             "rt_directional_shadows" | "rt_local_shadows" | "rt_lod_light_shadows" | "rt_dynamic_shadows" | "shadow_soft_shadows"
             | "bvh_quality" => Topic::RayTracing,
-            "frame_generation" | "frame_generator" | "reflex" => Topic::FrameGeneration,
+            "frame_generation" | "frame_generator" | "reflex" | "dlss_mfg_unlock" => Topic::FrameGeneration,
             _ => Topic::Detail,
         }
     }
@@ -517,6 +522,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0), c("skodar", 5.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
+    },
+    Setting {
+        key: "dlss_mfg_unlock",
+        page: Page::Picture,
+        label: "RTX 40: DLSS 3x and 4x",
+        about: "Lets DLSS frame generation make 3x and 4x on RTX 40 cards, through Streamline or Skodar: NVIDIA's model and Streamline are changed in memory, never on disk, and nothing changes where their versions do not match. RTX 40 has no hardware frame pacing past 2x; RTX 50 has 3x and 4x already. Taken at the next start (CNF's larp, after dashdogy's MFG Unlocker).",
+        target: Target::MfgUnlock,
+        choices: SWITCH,
+        when: When::Restart("Streamline's maximum is read at its start"),
+        env: Some("LARP_DLSSG_UNLOCK"),
     },
     Setting {
         key: "reflex",
@@ -880,6 +895,7 @@ mod tests {
         assert_eq!(topic("button_prompts"), Topic::Controller);
         assert_eq!(topic("pad_hides_cursor"), Topic::Controller);
         assert_eq!(topic("monitor"), Topic::Display);
+        assert_eq!(topic("dlss_mfg_unlock"), Topic::FrameGeneration);
         for key in ["perf_position", "perf_size", "perf_layout", "perf_background"] {
             assert_eq!(topic(key), Topic::PerfOverlay);
         }

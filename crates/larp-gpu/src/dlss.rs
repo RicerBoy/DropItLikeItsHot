@@ -905,6 +905,11 @@ pub fn mfg_unlocker(path: &str) {
     let _ = MFG_UNLOCKER.set(path.to_owned());
 }
 
+/// Whether the MFG Unlocker mod was loaded (`crate::mfg_unlock` then leaves the model to it).
+pub(crate) fn mfg_unlocker_loaded() -> bool {
+    MFG_UNLOCKER.get().is_some()
+}
+
 /// What NGX's capability parameters say of its frame generation: the most
 /// frames it generates to one of the title's (1 where it does not say:
 /// a model before multi frame generation), or why it is not there.

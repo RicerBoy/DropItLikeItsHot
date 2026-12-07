@@ -256,7 +256,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
+        Target::NvapiCvv | Target::MfgUnlock => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
@@ -321,6 +321,7 @@ fn ours(target: Target, value: Option<f64>) {
         }
         // Read when the window is made; -1: the variable's device name, read there.
         Target::Monitor => larp_gpu::monitor::ask(value.filter(|v| *v >= 0.0).map_or(0, |v| v as u32)),
+        Target::MfgUnlock => larp_gpu::mfg_unlock::set(value == Some(1.0)),
         // Read at the start ([`chosen`]).
         Target::Pad(_) | Target::Field { .. } | Target::OutputSize { .. } => {}
     }
@@ -339,6 +340,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
+        Target::MfgUnlock => larp_gpu::mfg_unlock::status(),
         Target::FirstPerson
         | Target::WeatherFix
         | Target::Field { .. }
@@ -676,7 +678,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::WeatherFix
             | Target::Perf(_)
             | Target::Pad(_)
-            | Target::Monitor => None,
+            | Target::Monitor
+            | Target::MfgUnlock => None,
         }
     }
 }
@@ -711,7 +714,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::WeatherFix
             | Target::Perf(_)
             | Target::Pad(_)
-            | Target::Monitor => {}
+            | Target::Monitor
+            | Target::MfgUnlock => {}
         }
     }
 }

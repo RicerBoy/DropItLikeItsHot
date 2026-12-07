@@ -128,7 +128,7 @@ mod hdr_tests {
 }
 
 /// The most frames generated to one of the title's (a 4x rate).
-const MOST_GENERATED: u32 = 3;
+pub(crate) const MOST_GENERATED: u32 = 3;
 
 /// The state our input copies are in between the lists that use them.
 const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -261,6 +261,10 @@ static DLSS_MOST: AtomicU32 = AtomicU32::new(0);
 /// `offered`, what [`prepare`] found for `generator`, or for DLSS what
 /// Streamline has said since.
 fn most_now(generator: Generator, offered: u32) -> u32 {
+    // Past what the card reports with the RTX 40 unlock on (`crate::mfg_unlock`).
+    if crate::mfg_unlock::lifts(generator) {
+        return MOST_GENERATED;
+    }
     most_of(generator, offered, DLSS_MOST.load(Relaxed))
 }
 

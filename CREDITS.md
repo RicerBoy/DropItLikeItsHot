@@ -335,3 +335,6 @@ From cuddlyblanket/larp-frontier (github.com/cuddlyblanket/larp-frontier, GPL-3.
   With 4b46e2e40's rising-edge stick rule (DelusionFix 1.6.0, DelusionalWizard).
 - c1a7ca039: the monitor choice (`crates/larp-gpu/src/monitor.rs`, the window's place in `host.rs` `make_window`);
   here a settings.ini / F10 option, the frame cap's use of it left out.
+- 2ceb1584b, ba376285f, in part: the RTX 40 multi frame generation unlock (`crates/larp-gpu/src/mfg_unlock.rs`, CNF's
+  larp 2026-12-07, after dashdogy/MFG-Unlocker, MIT: its `ngx_mfg_gate.h` branch and `patcher.cpp` maximum); here off by
+  default, a settings.ini / F10 option, also on the Skodar path, and left to the MFG Unlocker mod where that is loaded.
