@@ -10,7 +10,9 @@
 //! process's and the card's memory (the card's as use / the limit of the
 //! kept textures / budget), what of the card's memory each of the layer's
 //! pools holds (`crate::hostmem`), and the host pipelines made and being
-//! made. Toggled with F9 (`larp_hle`'s
+//! made, and the processor: the game's share of the whole CPU and the
+//! system's (`GetProcessTimes` / `GetSystemTimes` at each refresh). Toggled
+//! with F1 or F9 (`larp_hle`'s
 //! gameinput), shown from the start with `LARP_PERF_OVERLAY=1`. The
 //! settings menu, in the middle, shows beside it.
 //!
@@ -147,6 +149,51 @@ pub(crate) fn second(busy_percent: f64, copied_mb: f64) {
 
 pub(crate) use sampler::frame;
 
+/// Processor time so far, in 100 ns ticks: the process's (kernel and user),
+/// and the system's idle, kernel (which holds idle) and user, all processors
+/// together.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CpuTimes {
+    pub(crate) process: u64,
+    pub(crate) idle: u64,
+    pub(crate) kernel: u64,
+    pub(crate) user: u64,
+}
+
+impl CpuTimes {
+    /// Now (two plain system calls).
+    fn now() -> CpuTimes {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetSystemTimes};
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let ticks = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        let (mut idle, mut all_kernel, mut all_user) = (zero, zero, zero);
+        // SAFETY: our own process and valid out pointers.
+        unsafe {
+            GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user);
+            GetSystemTimes(&mut idle, &mut all_kernel, &mut all_user);
+        }
+        CpuTimes { process: ticks(kernel) + ticks(user), idle: ticks(idle), kernel: ticks(all_kernel), user: ticks(all_user) }
+    }
+}
+
+/// Between two readings: the game's share of the whole processor (all its
+/// cores: one core busy of 16 is 6.25%) and the whole system's busy share, in
+/// percent. `None` when no time passed or a count went back (the counts are
+/// 64-bit ticks that never wrap in practice; a smaller one is a bad reading,
+/// not a wrap, and gives no figure rather than a huge one).
+pub(crate) fn cpu_percent(before: CpuTimes, now: CpuTimes) -> Option<(f32, f32)> {
+    let d = |a: u64, b: u64| b.checked_sub(a);
+    let (process, idle) = (d(before.process, now.process)?, d(before.idle, now.idle)?);
+    let total = d(before.kernel, now.kernel)?.checked_add(d(before.user, now.user)?)?;
+    if total == 0 {
+        return None;
+    }
+    let share = |v: u64| (v as f64 * 100.0 / total as f64).clamp(0.0, 100.0) as f32;
+    Some((share(process), share(total.saturating_sub(idle))))
+}
+
 mod sampler {
     use std::collections::VecDeque;
     use std::sync::{Mutex, MutexGuard};
@@ -154,13 +201,13 @@ mod sampler {
 
     use super::super::{Band, Panel, Row, Span, Tone};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, Ordering, PRESENTS, TOGGLES, toggles};
+    use super::{BUSY, COPIED, CpuTimes, Ordering, PRESENTS, TOGGLES, cpu_percent, toggles};
 
     /// The panel's width in characters. The graph has a bar for each three
     /// pixels of it before scaling ([`GRAPH`] frames).
     const COLUMNS: u16 = 30;
-    /// The compact layout's width: the head row alone.
-    const COMPACT_COLUMNS: u16 = 20;
+    /// The compact layout's width: the head row alone (with the game's CPU share).
+    const COMPACT_COLUMNS: u16 = 28;
     const GRAPH: usize = COLUMNS as usize * 4;
     /// How often the panel is made anew.
     const REFRESH: Duration = Duration::from_millis(250);
@@ -188,6 +235,9 @@ mod sampler {
         refreshed: Option<Instant>,
         /// The presents' count at the last refreshes, oldest first.
         presents: VecDeque<(Instant, u64)>,
+        /// The processor times at the last refresh, and the shares since the one before (game, system).
+        cpu_times: Option<CpuTimes>,
+        cpu: Option<(f32, f32)>,
     }
 
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
@@ -217,6 +267,8 @@ mod sampler {
                 minute_ms: 0.0,
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+                cpu_times: None,
+                cpu: None,
             });
         }
         let s = held.as_mut().expect("made above");
@@ -241,6 +293,12 @@ mod sampler {
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
+        // The processor at the refresh only (four times a second), never per frame.
+        let times = CpuTimes::now();
+        if let Some(before) = s.cpu_times {
+            s.cpu = cpu_percent(before, times).or(s.cpu);
+        }
+        s.cpu_times = Some(times);
         super::super::show_in_corner(s.panel());
     }
 
@@ -395,6 +453,11 @@ mod sampler {
                     after += width + 1;
                 }
                 head.push(span(after, "fps", Tone::Dim));
+                // Compact: the game's CPU share after the rate, as the full layout's CPU row has it.
+                if let (true, Some((game, _))) = (compact, self.cpu) {
+                    head.push(span(after + 4, "CPU", Tone::Dim));
+                    head.push(span(after + 8, format!("{game:.0}%"), Tone::Value));
+                }
                 head.push(right(columns, format!("{:.1} ms", sum / n as f32), Tone::Value));
             } else {
                 head.push(span(0, "-", Tone::Dim));
@@ -452,6 +515,14 @@ mod sampler {
             // (`crate::cardmem`) and the budget, then that memory by the
             // layer's pools ([`memory`]); and the PC's memory shared with
             // the card once it is used.
+            // The processor: the game's share of the whole CPU and the system's, then a bar of both (the
+            // game's in ember, the rest of the system's after it).
+            if let Some((game, all)) = self.cpu {
+                rows.push(line("CPU", format!("game {game:.0}%  all {all:.0}%"), Tone::Value));
+                let share = |p: f32| (p.clamp(0.0, 100.0) / 100.0 * f32::from(u16::MAX)) as u16;
+                let parts = vec![(share(game), super::super::EMBER), (share(all - game), OTHER)];
+                rows.push(Row { band: Band::Meter { parts, mark: None, thick: 4 }, spans: Vec::new() });
+            }
             rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
             if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
                 let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
@@ -478,6 +549,49 @@ mod sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn at(process: u64, idle: u64, kernel: u64, user: u64) -> CpuTimes {
+        CpuTimes { process, idle, kernel, user }
+    }
+
+    #[test]
+    fn cpu_shares_are_of_the_whole_processor() {
+        // 16 logical processors over 250 ms: 16 x 2.5M ticks of processor time.
+        let all = 16 * 2_500_000;
+        let before = at(1_000, 5_000, 7_000, 3_000);
+        // The game keeps one core busy; the system is idle for three quarters of it all.
+        let now = at(1_000 + 2_500_000, 5_000 + all * 3 / 4, 7_000 + all / 2, 3_000 + all / 2);
+        let (game, system) = cpu_percent(before, now).unwrap();
+        assert!((game - 6.25).abs() < 1e-3, "{game}");
+        assert!((system - 25.0).abs() < 1e-3, "{system}");
+        // Every core busy with the game alone: 100 and 100.
+        let full = at(before.process + all, before.idle, before.kernel + all / 4, before.user + all * 3 / 4);
+        assert_eq!(cpu_percent(before, full), Some((100.0, 100.0)));
+        // A reading that over-counts the process is held at 100.
+        let over = at(before.process + 2 * all, before.idle, before.kernel + all, before.user);
+        assert_eq!(cpu_percent(before, over).unwrap().0, 100.0);
+    }
+
+    #[test]
+    fn no_cpu_share_without_time_or_from_a_count_going_back() {
+        let t = at(10, 20, 30, 40);
+        assert_eq!(cpu_percent(t, t), None, "no time passed");
+        assert_eq!(cpu_percent(t, at(9, 20, 130, 40)), None, "the process's count went back");
+        assert_eq!(cpu_percent(t, at(10, 19, 130, 40)), None, "idle went back");
+        assert_eq!(cpu_percent(t, at(10, 20, 29, 140)), None, "kernel went back");
+        // Near the top of the 64-bit range (never reached: 58,000 years of ticks): still exact, no overflow.
+        let high = at(u64::MAX - 100, u64::MAX - 100, u64::MAX - 200, u64::MAX - 200);
+        assert_eq!(cpu_percent(high, at(u64::MAX - 50, u64::MAX - 100, u64::MAX - 100, u64::MAX - 100)), Some((25.0, 100.0)));
+        // A wrap past the top reads as going back: no figure, never a spike.
+        assert_eq!(cpu_percent(high, at(5, u64::MAX - 100, u64::MAX - 100, u64::MAX - 100)), None);
+    }
+
+    #[test]
+    fn the_processor_can_be_read() {
+        let (a, b) = (CpuTimes::now(), CpuTimes::now());
+        assert!(a.kernel > 0 && a.user > 0 && a.process > 0);
+        assert!(b.kernel >= a.kernel && b.process >= a.process);
+    }
 
     #[test]
     fn the_style_word_keeps_each_setting_apart() {

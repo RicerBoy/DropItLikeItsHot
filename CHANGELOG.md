@@ -111,6 +111,10 @@ it changes speed or behaviour:
   video memory in use creeps 6-11 MB a minute over 40-minute runs, levelling in steps, in 1.2 to 1.2.3 alike.
   present still reads one flag and nothing else. `LARP_OVERLAY=0` draws no panel at all (no F10 menu, F9 panel or
   pipelines' progress), should a card refuse the draw.
+- **Performance panel: CPU, and F1 opens it.** A CPU row (the game's share of the whole processor and the whole
+  system's, with a bar) in the full layout and the game's share in the compact one, read four times a second with
+  the panel's refresh (nothing per frame). F1 shows and hides the panel, as F9 still does; neither key reaches the
+  game (`LARP_FIRST_PERSON_KEY=F1` keeps F1 for first person).
 
 - **Memory watch** (on by default, `LARP_MEM_WATCH=0` off): a thread looks at the card's memory, RAM, commit and the
   layer's pools once a minute; every 10 minutes an info line with the 30-minute slope and the three categories that
