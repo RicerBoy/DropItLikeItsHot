@@ -957,6 +957,81 @@ struct Feature {
     /// map points at (world to view, view to clip), kept while it lives.
     rr: bool,
     camera: Mutex<[[[f32; 4]; 4]; 2]>,
+    /// The flags of the context it was made for: a spare ([`SPARE`]) serves
+    /// a new context only with the same.
+    ctx_flags: u32,
+}
+
+/// `LARP_DLSS_REUSE=1` (off by default): the features of contexts the title
+/// destroyed are kept ([`SPARE`]) for the next context that asks for the
+/// same. The title makes its upscaler context again at its frame resets
+/// (scene changes, cut-scenes, a settings change), and making a DLSS
+/// feature holds the render thread 1.5 to 2 s each time. From
+/// cuddlyblanket/larp-frontier (e3236731d).
+fn reuse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_DLSS_REUSE").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("DLSS: features of destroyed contexts kept for the next context (LARP_DLSS_REUSE=1)");
+        }
+        on
+    })
+}
+
+/// [`reuse`]'s kept features, two at most (Super Resolution's and Ray
+/// Reconstruction's); a feature made anew lets them go.
+static SPARE: Mutex<Vec<Arc<Feature>>> = Mutex::new(Vec::new());
+static REUSED: AtomicU64 = AtomicU64::new(0);
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        if !reuse() {
+            return;
+        }
+        let Some(feature) = self.feature.get_mut().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        let gone = {
+            let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+            spare.push(feature);
+            let over = spare.len().saturating_sub(2);
+            spare.drain(..over).collect::<Vec<_>>()
+        };
+        // Released outside the lock (each takes NGX's).
+        drop(gone);
+    }
+}
+
+/// Whether kept feature `f` serves a context of `ctx_flags` asking for
+/// `render` (at most) to `output`, of kind `rr`, with `auto_exposure`.
+fn spare_fits(f: &Feature, ctx_flags: u32, render: [u32; 2], output: [u32; 2], auto_exposure: bool, rr: bool) -> bool {
+    f.output == output
+        && render[0] <= f.render[0]
+        && render[1] <= f.render[1]
+        && (f.auto_exposure || !auto_exposure)
+        && f.rr == rr
+        && f.ctx_flags == ctx_flags
+}
+
+#[cfg(test)]
+#[test]
+fn a_spare_serves_only_the_same_ask() {
+    let f = Feature {
+        handle: 0,
+        params: 0,
+        render: [1712, 960],
+        output: [2560, 1440],
+        auto_exposure: false,
+        rr: true,
+        camera: Mutex::new([[[0.0; 4]; 4]; 2]),
+        ctx_flags: 0x10,
+    };
+    assert!(spare_fits(&f, 0x10, [1712, 960], [2560, 1440], false, true));
+    assert!(spare_fits(&f, 0x10, [1280, 720], [2560, 1440], false, true), "a smaller render fits");
+    assert!(!spare_fits(&f, 0x10, [1920, 1080], [2560, 1440], false, true), "a larger render does not");
+    assert!(!spare_fits(&f, 0x10, [1712, 960], [3840, 2160], false, true), "another output");
+    assert!(!spare_fits(&f, 0x10, [1712, 960], [2560, 1440], true, true), "auto exposure asked, not made with it");
+    assert!(!spare_fits(&f, 0x10, [1712, 960], [2560, 1440], false, false), "Super Resolution, not RR");
+    assert!(!spare_fits(&f, 0x11, [1712, 960], [2560, 1440], false, true), "another context's flags");
 }
 
 impl Drop for Feature {
@@ -1400,6 +1475,7 @@ fn make_feature(
         auto_exposure,
         rr,
         camera: Mutex::new([[[0.0; 4]; 4]; 2]),
+        ctx_flags: ctx.flags,
     })
 }
 
@@ -1585,6 +1661,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // NGX's creation records into the list (`make_feature`), failed or
         // not: the list's state is NGX's from then on.
         let mut made_here = false;
+        // Taken from [`SPARE`]: its history is the last context's, so this frame resets it.
+        let mut reused = false;
         let (feature, old) = {
             let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
             // With no exposure texture the feature finds the exposure.
@@ -1598,12 +1676,33 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             });
             let asked = (wanted_render, upscale, auto_exposure, rr);
             let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
+            let spare = if fits || !reuse() {
+                None
+            } else {
+                let mut spares = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+                let at = spares.iter().position(|f| spare_fits(f, ctx.flags, wanted_render, upscale, auto_exposure, rr));
+                at.map(|i| spares.remove(i))
+            };
             if fits {
                 (slot.clone(), None)
+            } else if let Some(feature) = spare {
+                reused = true;
+                tracing::info!(
+                    render = format_args!("{}x{}", feature.render[0], feature.render[1]),
+                    output = format_args!("{}x{}", feature.output[0], feature.output[1]),
+                    ray_reconstruction = rr,
+                    reused = REUSED.fetch_add(1, Relaxed) + 1,
+                    "DLSS: the feature of the title's last context taken again (no new feature made)"
+                );
+                let old = slot.replace(feature.clone());
+                (Some(feature), old)
             } else if *refused == Some(asked) {
                 (None, slot.take())
             } else {
                 made_here = true;
+                // Nothing kept fitted: the spares go before a new feature takes the card's memory.
+                let spares = std::mem::take(&mut *SPARE.lock().unwrap_or_else(|e| e.into_inner()));
+                drop(spares);
                 let made = {
                     let _held = lock();
                     make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, rr)
@@ -1671,7 +1770,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_f32(c"Jitter.Offset.Y", safe_jitter[1]);
             map.set_f32(c"MV.Scale.X", safe_scale[0]);
             map.set_f32(c"MV.Scale.Y", safe_scale[1]);
-            map.set_i32(c"Reset", i32::from(reset));
+            map.set_i32(c"Reset", i32::from(reset || reused));
             map.set_f32(c"Sharpness", 0.0);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);

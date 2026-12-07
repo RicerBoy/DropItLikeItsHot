@@ -338,6 +338,11 @@ mapped picture and before the HUD is drawn (`crates/larp-gpu/src/postfx.rs`).
   output's size, preset K unless `LARP_DLSS_PRESET` names one.
   `LARP_UPSCALER_SCALE` also takes a mode's name: `dlaa`, `quality`, `balanced`, `performance`,
   `ultra_performance` (larp-frontier).
+- **DLSS features kept across the game's context changes** (`LARP_DLSS_REUSE=1`, off by default): the game makes its
+  upscaler context again at frame resets (scene changes, cut-scenes, settings), and making a DLSS feature holds the
+  render thread 1.5 to 2 s. With the switch the last two features are kept and the next context asking for the same
+  output, render size (or less), kind (DLSS or RR), exposure and flags takes one again, its history reset; a feature
+  made anew lets them go. Costs the kept features' video memory meanwhile (cuddlyblanket/larp-frontier e3236731d).
 - **MFG Unlocker** (`LARP_MFG_UNLOCKER=1`, or `LARP_MFG_UNLOCKER_DLL=<path>`; the launcher's MFG Unlocker row):
   loads the MFG Unlocker mod's `winmm.dll` (beside larp.exe, in `mfg\`, `%LOCALAPPDATA%\larp\mfg\`; or
   `bin\mfg\MFGUnlocker.dll`, GIMZZY's layout) before the D3D12
