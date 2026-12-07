@@ -4,10 +4,11 @@
 - **Crash fix: lower resolutions no longer end the game at start** (a breakpoint, 0x80000003, at title+0x247af2d,
   seen in a player's crash log): the title's back-buffer pool breaks when smaller back buffers leave more than 2 MiB
   of it unused; that check is removed and the pool raised to 192 MiB (Bad3r, from larp-linux 9a1a24e).
-- **Dynamic weather fix, on by default:** seasons, rain, storms and hurricanes follow story progress again instead of
-  staying sunny, and expired weather holds and stale free-roam weather pins are cleared (F10 Display page,
-  `LARP_WEATHER_FIX=0` turns it off; hawttawtyprincess's port of ZiZc3's VI-Patch weather fix with TaPiOn- and
-  idarius's story flags, and lowbit's ps5-gta6-weather, GPL-3.0). Build 1.0.2.1 only.
+- **Dynamic weather fix, on by default** (sov87, PR #209): weather progresses and seasons follow story progress
+  again: timed weather transitions no longer leave a permanent forced-weather lock, seasonal weather is looked up
+  in the active season's day patterns, the day-0 pattern wraparound and the title's empty weather-reset stub are
+  fixed, saves whose season fell behind the story catch up, and weather frozen by a finished script is released in
+  free roam (never during missions). `LARP_WEATHER_FIX=0` turns it off. Retail build 1.0.2.1 only.
 - **The F10 menu and the F9 panel in larp-dilih's own look** ("DILIH Heat"): see-through graphite panels with cut
   corners, the ember accent and the drop mark, text in Chakra Petch, Inter and JetBrains Mono (SIL OFL 1.1, in
   `bin\fonts`), drawn at the output's size so it is sharp at 1080p, 1440p and 4K. The menu has pages by topic
@@ -105,6 +106,13 @@ it changes speed or behaviour:
   present still reads one flag and nothing else. `LARP_OVERLAY=0` draws no panel at all (no F10 menu, F9 panel or
   pipelines' progress), should a card refuse the draw.
 
+- **Memory watch** (on by default, `LARP_MEM_WATCH=0` off): a thread looks at the card's memory, RAM, commit and the
+  layer's pools once a minute; every 10 minutes an info line with the 30-minute slope and the three categories that
+  grew most; a warning past `LARP_MEM_WATCH_WARN_MB_MIN` (20) MB/min over 30 minutes or a category +1 GB; at
+  `LARP_MEM_TRIM_PCT` (90) of the card's budget the layer's budget is held at the use, so kept mip textures and empty
+  texture heaps go; still over 95% after a trim, or the commit over 92%, a 15 s "Memory running low - save and restart
+  soon" notice. A summary line at exit and in every crash report. Nothing is added to the frame.
+
 From cuddlyblanket/larp-frontier (GPL-3.0-or-later), ported by hand, each off by default where it changes behaviour:
 - `LARP_UPSCALER_SCALE` takes a mode's name too: `quality`, `balanced`, `performance`, `ultra_performance`, `dlaa`.
 - **Short key taps no longer missed** (with `bindings.ini`): a key or mouse button pressed and let go between two of
@@ -145,6 +153,7 @@ From cuddlyblanket/larp-frontier (GPL-3.0-or-later), ported by hand, each off by
   Same results; less card and processor time in the structure builds (CNF's larp, by way of larp-frontier).
 - `LARP_RT_NARROW_BARRIERS=1` (off by default, for an A/B): the ray-tracing structure copies and instance arrays wait
   on the buffers they wrote alone, not on every unordered-access write before them.
+
 
 ## 1.2.3 (2026-12-07)
 **Against 1.2.2 on the same bench** (Jason's house, continuous pans, 1440p DLSS Quality + Ray Reconstruction, RT on,

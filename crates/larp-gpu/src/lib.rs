@@ -38,6 +38,7 @@ pub mod cardmem;
 mod hostmem;
 mod drivercache;
 mod memline;
+mod memwatch;
 #[cfg(not(feature = "diagnostics"))]
 mod heapcount;
 mod poolheap;
