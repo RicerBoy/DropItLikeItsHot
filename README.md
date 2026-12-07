@@ -505,6 +505,9 @@ fastest setup that still looked right in the tests (N12-sb-lo).
   modulo n), instead of one lock every title thread waits for (about 10 ms of CPU a frame waiting in a 60 s sample at
   Jason's porch). The copies of any one byte keep their order, so the card buffer ends the same; a large announcement
   is cut at stripe edges into more copies. Not with `LARP_HEAP_CHECK=1`.
+- `LARP_INFLATE=fast` (off; 1.2.4): DirectStorage's zlib streams inflated by libdeflate in one call into the
+  destination, instead of zlib-rs (about 7 ms of CPU a frame on the dstorage threads at Jason's porch). Same bytes, and
+  the same failure for a damaged, short or too large stream.
 
 ## Memory watch (1.2.4)
 

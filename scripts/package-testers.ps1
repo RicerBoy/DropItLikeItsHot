@@ -158,7 +158,7 @@ Copy-Item (Join-Path $Runtime 'SDL3.dll') $bin
 
 # Licences: the runtime's come with package\licenses; ours (compiled into larp.exe) from the checkout.
 $lic = Join-Path $dir 'licenses'
-foreach ($part in 'D3D12', 'dlss', 'fsr', 'vcruntime', 'sdl', 'streamline', 'fonts', 'fontdue') {
+foreach ($part in 'D3D12', 'dlss', 'fsr', 'vcruntime', 'sdl', 'streamline', 'fonts', 'fontdue', 'libdeflate') {
     if (-not (Get-ChildItem -File (Join-Path $lic $part) -ErrorAction SilentlyContinue)) { throw "no licence text in package\licenses\$part" }
 }
 New-Item -ItemType Directory -Force (Join-Path $lic 'd3d12ma'), (Join-Path $lic 'nis') | Out-Null

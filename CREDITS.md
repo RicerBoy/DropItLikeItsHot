@@ -18,6 +18,8 @@ Third-party code shipped by larp:
 - fontdue 0.9.5 (MIT OR Apache-2.0 OR Zlib) with ttf-parser, core_maths and libm (MIT), compiled into larp.exe for
   the overlay's text; the fonts the package ships in `bin\fonts` (Chakra Petch, Inter, JetBrains Mono: SIL OFL 1.1).
   Their licence texts and sources: `package/licenses/fontdue`, `package/licenses/fonts`, `SOURCES.txt`.
+- libdeflate (Eric Biggers, MIT) through the crates libdeflate-sys and libdeflater 1.27.0 (Apache-2.0), compiled
+  into larp.exe for `LARP_INFLATE=fast`. Licence texts: `package/licenses/libdeflate`, `SOURCES.txt`.
 - `package/configure.cmd`, `series-x.cmd`, `series-s.cmd`, `bin/configure.ps1`, `bin/launch.ps1` are CNF's, verbatim
   from larp's release package (the tester package, `scripts/package-testers.ps1`, ships them as larp's does).
 - `launcher/` and `scripts/build-launcher.ps1` (the larp launcher) are ours, from DropItLikeItsHot's DILIH launcher
