@@ -20,6 +20,7 @@ pub mod gameinput;
 mod heapkeep;
 pub mod kernel;
 pub mod lifecycle;
+mod theme;
 pub mod media;
 pub mod net;
 pub mod placement;

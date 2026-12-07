@@ -216,6 +216,7 @@ fn hook(hwnd: HWND) {
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
     detach_ime(hwnd);
+    super::theme::apply(hwnd);
 }
 
 /// Detaches the Windows IME from `hwnd` so CJK input methods (MS Pinyin,
@@ -271,6 +272,10 @@ extern "system" fn window_proc(
     // monitor, or goes back.
     if message == wm::WM_SETFOCUS {
         detach_ime(hwnd);
+    }
+    // The system's dark or light theme changed: the title bar follows (`theme`).
+    if message == wm::WM_SETTINGCHANGE {
+        super::theme::apply_for_setting(hwnd, lparam);
     }
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;

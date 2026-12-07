@@ -210,6 +210,8 @@ here changes a 16:9 output on a 16:9 monitor.
   as Alt+Enter does (for scripts; the launcher's Window row does the same).
   `fullscreen` is taken as borderless (exclusive full screen shows nothing with
   this swap chain).
+- The window's title bar follows Windows' dark or light app theme (`LARP_DARK_TITLE`: unset or `auto`; `1` always
+  dark; `0` leaves it as Windows draws it). Darner's `theme.rs` by way of cuddlyblanket/larp-frontier.
 - `monitor` (settings.ini, F10's Display page; `LARP_MONITOR`): the monitor the window opens on, in its middle:
   `primary` (the default, where Windows puts it) or its number in Windows' order (1 to 4); the variable also takes
   a device name such as `\\.\DISPLAY2`. Borderless (Alt+Enter, `LARP_DISPLAY_MODE`) then covers that monitor. Taken

@@ -133,6 +133,8 @@ From cuddlyblanket/larp-frontier (GPL-3.0-or-later), ported by hand, each off by
   default): hdr-larp's RenoDRT, ACES, DICE or Reinhard (or the game's curve with the grading) to the display's peak, in
   place of the game's final composite, under larp-dilih's HDR10 output; peak, scene white, black floor, contrast,
   saturation and more change live. Needs the `replace-hdr` shaders in the build.
+- The game window's title bar follows Windows' dark or light theme (`LARP_DARK_TITLE=0` leaves it as before, `1` always
+  dark). Darner's, by way of larp-frontier.
 
 ## 1.2.3 (2026-12-07)
 **Against 1.2.2 on the same bench** (Jason's house, continuous pans, 1440p DLSS Quality + Ray Reconstruction, RT on,
