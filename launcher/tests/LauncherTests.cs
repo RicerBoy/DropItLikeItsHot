@@ -310,7 +310,7 @@ namespace Larp
                 Store live = Store.Load();
                 live.Set("synced", "1");
                 Settings.Pull(live, opts, shared);
-                foreach (Group g in new Group[] { Group.Advanced, Group.Main, Group.Picture })
+                foreach (Group g in (Group[])Enum.GetValues(typeof(Group)))   // every page of the sidebar
                 {
                     Opt[] rows = Settings.In(opts, g);
                     OptionsPanel window = new OptionsPanel(live, new HelpPane(), 500, rows, delegate { Settings.Push(live, opts, shared); });
