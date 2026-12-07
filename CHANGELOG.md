@@ -140,6 +140,9 @@ From cuddlyblanket/larp-frontier (GPL-3.0-or-later), ported by hand, each off by
 - `larp zip-logs`: the newest logs, settings.ini, crash notes and the launcher's settings in one .zip for a bug report,
   the Windows user name taken out of every path.
 - Key-cap prompts with Darner's `bindings.ini` name the keys it binds (F for Interact), not the stand-in pad's.
+- Ray tracing: the positions pass reads an instance's transform once a thread instead of three times a triangle; the
+  structures' map is read under a shared lock, and two buffer addresses are kept instead of asked for each frame.
+  Same results; less card and processor time in the structure builds (CNF's larp, by way of larp-frontier).
 
 ## 1.2.3 (2026-12-07)
 **Against 1.2.2 on the same bench** (Jason's house, continuous pans, 1440p DLSS Quality + Ray Reconstruction, RT on,

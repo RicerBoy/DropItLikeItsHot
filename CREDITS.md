@@ -353,3 +353,6 @@ From cuddlyblanket/larp-frontier (github.com/cuddlyblanket/larp-frontier, GPL-3.
 - `larp zip-logs` (`apps/larp/src/ziplogs.rs`: its zip writer, text decoding and tests; the folders and a redaction in
   any case ours).
 - b99a4868a, in part: key-cap prompts from `bindings.ini` (`crates/larp-hle/src/modules/gameinput/mnk.rs` `prompt_keys`).
+- bdbfdeb50, in part: the ray-tracing positions pass's transform read once a thread, the structures' map behind a
+  read-write lock, the empty structure's and the counts' addresses kept (`crates/larp-gpu/src/rt.rs`, CNF's larp
+  2026-12-07).
