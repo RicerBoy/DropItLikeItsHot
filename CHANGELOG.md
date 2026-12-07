@@ -117,6 +117,9 @@ it changes speed or behaviour:
   the next start): Pause, Game shows the game's own Exit item; after its Quit Game warning the game closes to the
   desktop like the window's close button (saved pipeline cache and all) instead of loading the last save. Game build
   1.0.2.1 only (larpcity/larp #613 by muhammed-aksoy).
+- **Mouse clicks no longer stick** when the button was let go outside the game's window (a notification or another
+  window in front for a moment): a button the mouse itself has up is let go after 150 ms (larpcity/larp #1889 by
+  Anon0ne). Keyboard and mouse without bindings.ini.
 
 ## 1.2.3 (2026-12-07)
 **Against 1.2.2 on the same bench** (Jason's house, continuous pans, 1440p DLSS Quality + Ray Reconstruction, RT on,

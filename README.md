@@ -243,6 +243,9 @@ Ported from other larp repositories (GPL-3.0-or-later), each credited in `CREDIT
   the title. The item shows because DirectStorage reads of up to 64 KiB that hold its binding exactly
   (`pause_menu.DataProvider.ExitGameVisible`) get `SavingAvailable` in its place (15 bytes in memory; nothing on
   disk). With the option off neither is touched.
+- Stuck mouse buttons (larpcity/larp #1889 by Anon0ne): with `controls.ini`'s keyboard and mouse, a button held by
+  its window message for over 150 ms that the mouse itself has up (`GetAsyncKeyState`, swapped buttons respected) is
+  let go: its up message went to another window.
 
 ## HDR, exposure, button prompts, mod-menu hold
 

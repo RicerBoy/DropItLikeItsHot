@@ -333,3 +333,5 @@ Quality-of-life ports for 1.2.4 (branch `feat/qol-124`), each GPL-3.0-or-later l
 - larpcity/larp #613 by muhammed-aksoy (head 2f72d3bad): Exit Game (`crates/larp-hle/src/exitgame.rs`, the call in
   `crates/larp-hle/src/modules/dstorage.rs` `unpack`). Adapted: off by default behind `exit_game`, the build hash
   checked, the binding patched only once the slot is ours.
+- larpcity/larp #1889 by Anon0ne (head f42c0ba95): stuck mouse buttons let go
+  (`crates/larp-hle/src/modules/gameinput/mouse.rs` `release_buttons_let_go`).
