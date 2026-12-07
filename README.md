@@ -426,6 +426,16 @@ byte (tests on every layout, valid and damaged streams). The log's
 `LARP_BCPACK_SCALAR=1` (read once) forces the scalar lanes, for an A/B. The
 "unpack" ms on the "dstorage time per request" line is what it speeds up.
 
+## DirectStorage order (DILIH port)
+
+The title retires its DirectStorage batches in order, so within a priority
+the workers start the oldest submitted batch first, and in a batch its
+costliest reads first (`LARP_DSTORAGE_ORDER`, `oldest` by default; `fair`
+shares the workers between the queues as before). A submit wakes one idle
+worker per read it adds (`LARP_DSTORAGE_WAKE`, `one` by default; `all` as
+before). Both are read once; any other value warns once and takes the
+default. The log's "dstorage: workers" line says which run.
+
 ## Ray-tracing build flags
 
 Off by default (dev, for measuring). `LARP_RT_FAST_TRACE` builds the host's
