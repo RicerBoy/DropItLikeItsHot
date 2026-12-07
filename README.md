@@ -706,6 +706,17 @@ the title's own Low: the fastest setup that still looked right in the tests (N12
 - `LARP_BARRIER_DEDUP=1` (off): repeated global barriers of one title barrier call recorded once.
 - `LARP_DENORMALS=flush` (off): title threads and the XMA decoder run with denormal floats flushed to zero
   (MXCSR FTZ and DAZ), as on the console.
+- `LARP_HEAPFEED_SHARDS=<n>` (off; 2-16; 1.2.4): the fed graphics heap's announcements (the title's cache
+  write-backs and draw records) queue their copies under n locks, one per 64 KiB stripe of the heap (stripe number
+  modulo n), instead of one lock every title thread waits for (about 10 ms of CPU a frame waiting in a 60 s sample at
+  Jason's porch). The copies of any one byte keep their order, so the card buffer ends the same; a large announcement
+  is cut at stripe edges into more copies. Not with `LARP_HEAP_CHECK=1`.
+- `LARP_INFLATE=fast` (off; 1.2.4): DirectStorage's zlib streams inflated by libdeflate in one call into the
+  destination, instead of zlib-rs (about 7 ms of CPU a frame on the dstorage threads at Jason's porch). Same bytes, and
+  the same failure for a damaged, short or too large stream.
+- `LARP_BIND_FAST=1` (off; 1.2.4): a bind that goes back to a pipeline its list already had skips telling the list the
+  pipeline's name and keeping it and its root signature again (each was a lock and a search, at every change of
+  pipeline). What the list ends up with is the same.
 
 ## Video memory limit (1.2.4)
 

@@ -20,6 +20,16 @@
   render size stays within 4K's pixels. The back-buffer pool has one owner, sized per output (no more "back-buffer
   pool size not patched" warning). Shorthands (`1440p`, `4k`) after TrinityForever15; every custom size native after
   Tom Stefanou; the indirect split's tests from Testarossa. See README, Resolutions.
+- **Fed heap: announcements under several locks** (`LARP_HEAPFEED_SHARDS=<n>`, 2-16, off by default): the title's
+  cache write-backs and draw records queue their copies to the card under n locks by 64 KiB stripe of the heap
+  instead of one lock every title thread waited for (about 10 ms of CPU a frame spent waiting in a 60 s sample at
+  Jason's porch). The copies of each byte keep their order; the card buffer ends the same.
+- **Faster inflate for streamed data** (`LARP_INFLATE=fast`, off by default): DirectStorage's zlib streams inflated
+  by libdeflate (libdeflater, Apache-2.0; libdeflate, MIT; built from C) in one call into the destination instead of
+  zlib-rs (about 7 ms of CPU a frame on the dstorage threads at Jason's porch). Same bytes and the same failures.
+- **Binds: fewer list notes** (`LARP_BIND_FAST=1`, off by default): a bind back to a pipeline its list already had
+  skips telling the list its name and keeping it and its root signature again. Unconditional: a host list remembers
+  the 32 copies it held last instead of 8, so binds find them without the list's lock more often.
 - **Crash fix: lower resolutions no longer end the game at start** (a breakpoint, 0x80000003, at title+0x247af2d,
   seen in a player's crash log): the title's back-buffer pool breaks when smaller back buffers leave more than 2 MiB
   of it unused; that check is removed and the pool raised to 192 MiB (Bad3r, from larp-linux 9a1a24e).

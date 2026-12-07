@@ -58,3 +58,8 @@ fontdue\ - compiled into bin\larp.exe (the overlay's font rasteriser)
   (fontdue-libm-port-LICENSE.txt, MIT) and xi-unicode (xi-unicode-LICENSE.txt, Apache-2.0); ttf-parser 0.25.1
   (MIT OR Apache-2.0; used under MIT), core_maths 0.1.1 (MIT) and libm 0.2.16 (MIT): the licence files of those
   crates as published on crates.io.
+
+libdeflate\ - compiled into bin\larp.exe (DirectStorage's zlib streams with LARP_INFLATE=fast)
+  libdeflate 1.27 by Eric Biggers (MIT, libdeflate-COPYING.txt), as the crate libdeflate-sys 1.27.0 carries it,
+  with the bindings libdeflate-sys and libdeflater 1.27.0 (Apache-2.0, libdeflater-LICENSE.txt; both crates
+  publish the same file): the licence files as published on crates.io.
