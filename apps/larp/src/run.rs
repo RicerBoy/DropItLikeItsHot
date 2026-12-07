@@ -130,6 +130,8 @@ pub fn run(
     }
     // The settings file before the hooks that read it (the prompts and the DualSense read theirs at the start).
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
+    // Memory below its rated speed (XMP/EXPO off): a line (`advisor`, larp-frontier).
+    crate::advisor::check();
     // Button prompts (after gamingwithhomie/larp dfb445b01): PlayStation symbols (Cross / Circle /
     // Square / Triangle / L1-R2 / Touchpad) or PC keyboard key caps.
     //   LARP_PROMPTS=auto (default): PlayStation symbols if a DualSense/DS4 pad is connected

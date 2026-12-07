@@ -273,6 +273,12 @@ launcher now has rows for them).
 - `LARP_TRAINER=1`: shares a page with a Z-ROX mod menu so the pad's D-pad, A, B,
   LB and RB move the menu, not the game, while it is open (needs a mod loader).
 
+## Memory speed line
+
+At the start larp reads the memory modules' rated and configured speeds (SMBIOS, read-only, no administrator
+rights) and, where they run more than 200 MT/s below their rating, prints a line that XMP or EXPO may be off in the
+firmware. `LARP_NO_ADVISOR=1` silences it. From cuddlyblanket/larp-frontier's `advisor.rs` (`apps/larp/src/advisor.rs`).
+
 ## NVIDIA CPU-visible VRAM
 
 `LARP_CVV=1` (launcher: NVIDIA CVV; by feng): where Windows offers no GPU upload

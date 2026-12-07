@@ -135,6 +135,8 @@ From cuddlyblanket/larp-frontier (GPL-3.0-or-later), ported by hand, each off by
   saturation and more change live. Needs the `replace-hdr` shaders in the build.
 - The game window's title bar follows Windows' dark or light theme (`LARP_DARK_TITLE=0` leaves it as before, `1` always
   dark). Darner's, by way of larp-frontier.
+- A line at the start when the PC's memory runs below its rated speed (XMP or EXPO off in the firmware);
+  `LARP_NO_ADVISOR=1` silences it.
 
 ## 1.2.3 (2026-12-07)
 **Against 1.2.2 on the same bench** (Jason's house, continuous pans, 1440p DLSS Quality + Ray Reconstruction, RT on,

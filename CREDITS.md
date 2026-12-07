@@ -349,3 +349,4 @@ From cuddlyblanket/larp-frontier (github.com/cuddlyblanket/larp-frontier, GPL-3.
   locally, not here) and RenoDX by clshortfuse (MIT: RenoDRT and the grading's conventions); here off by default, read
   from a folder of its own (`replace-hdr`).
 - The dark title bar (`crates/larp-hle/src/modules/theme.rs`, as frontier carries it from Darner's `theme.rs`, GPL-3.0-or-later).
+- The memory speed check of `advisor.rs` (`apps/larp/src/advisor.rs`, its SMBIOS parser and tests).
