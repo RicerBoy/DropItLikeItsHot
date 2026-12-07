@@ -470,7 +470,7 @@ namespace Larp
             list.Add(new Opt(Group.Advanced, "perf_position", "Performance panel", "top left",
                 new string[] { "top left", "top centre", "top right", "bottom left", "bottom centre", "bottom right" },
                 new string[] { "Top left", "Top centre", "Top right", "Bottom left", "Bottom centre", "Bottom right" },
-                "Where the performance panel (F9 in the game) sits on the picture. Its layout and background are in the F10 menu's Performance overlay page." + f10) { Ini = "perf_position" });
+                "Where the performance panel (F1 or F9 in the game) sits on the picture. Its layout and background are in the F10 menu's Performance overlay page." + f10) { Ini = "perf_position" });
             list.Add(new Opt(Group.Advanced, "perf_size", "Panel size", "100%",
                 new string[] { "75%", "100%", "125%", "150%", "175%", "200%" },
                 new string[] { "75%", "100%", "125%", "150%", "175%", "200%" },

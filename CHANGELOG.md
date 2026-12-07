@@ -19,6 +19,10 @@
 - The panels are laid over the picture by a small blend draw, recorded only while one shows; with none shown a
   present still reads one flag and nothing else. `LARP_OVERLAY=0` draws no panel at all (no F10 menu, F9 panel or
   pipelines' progress), should a card refuse the draw.
+- **Performance panel: CPU, and F1 opens it.** A CPU row (the game's share of the whole processor and the whole
+  system's, with a bar) in the full layout and the game's share in the compact one, read four times a second with
+  the panel's refresh (nothing per frame). F1 shows and hides the panel, as F9 still does; neither key reaches the
+  game (`LARP_FIRST_PERSON_KEY=F1` keeps F1 for first person).
 
 ## 1.2.3 (2026-12-07)
 **Against 1.2.2 on the same bench** (Jason's house, continuous pans, 1440p DLSS Quality + Ray Reconstruction, RT on,

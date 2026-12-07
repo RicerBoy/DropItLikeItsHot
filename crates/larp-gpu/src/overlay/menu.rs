@@ -478,10 +478,22 @@ mod preview {
                 Row { band: Band::Head, spans: vec![s(0, "34", Tone::Heading), s(5, "fps", Tone::Dim), s(23, "29.5 ms", Tone::Value)] },
                 Row { band: Band::Bars((0..120).map(|i| ((60 + (i * 37) % 50) as u8, if i % 29 == 0 { Tone::Fixed } else { Tone::Rgb(super::super::EMBER) })).collect()), spans: vec![] },
                 Row { band: Band::Plain, spans: vec![s(0, "1% low", Tone::Dim), s(14, " 23 fps  43.5 ms", Tone::Value)] },
-                Row { band: Band::Plain, spans: vec![s(0, "VRAM", Tone::Dim), s(13, "9.3 / 12.0 / 15.1 GB", Tone::Value)] },
+                Row { band: Band::Plain, spans: vec![s(0, "GPU", Tone::Dim), s(14, "85%  41 MB/frame", Tone::Value)] },
+                Row { band: Band::Plain, spans: vec![s(0, "CPU", Tone::Dim), s(13, "game 31%  all 47%", Tone::Value)] },
+                Row { band: Band::Meter { parts: vec![(20316, super::super::EMBER), (10486, [136, 140, 150])], mark: None, thick: 4 }, spans: vec![] },
+                Row { band: Band::Plain, spans: vec![s(0, "RAM", Tone::Dim), s(23, "21.7 GB", Tone::Value)] },
+                Row { band: Band::Plain, spans: vec![s(0, "VRAM", Tone::Dim), s(10, "9.3 / 12.0 / 15.1 GB", Tone::Value)] },
                 Row { band: Band::Meter { parts: vec![(30000, [86, 156, 255]), (12000, [255, 146, 72])], mark: Some(52000), thick: 4 }, spans: vec![] },
             ],
         };
         bmp(&dir.join("perf-1440.bmp"), &small(&panel, Look::small(1.0, 0.72)).unwrap(), [0x6A, 0x80, 0x58]);
+        let compact = Panel {
+            columns: 28,
+            rows: vec![Row {
+                band: Band::Head,
+                spans: vec![s(0, "34", Tone::Heading), s(5, "fps", Tone::Dim), s(9, "CPU", Tone::Dim), s(13, "31%", Tone::Value), s(21, "29.5 ms", Tone::Value)],
+            }],
+        };
+        bmp(&dir.join("perf-compact-1440.bmp"), &small(&compact, Look::small(1.0, 0.72)).unwrap(), [0x6A, 0x80, 0x58]);
     }
 }

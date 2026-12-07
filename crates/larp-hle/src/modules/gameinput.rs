@@ -313,16 +313,21 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
-/// The performance panel's key, F9 (`larp_gpu::overlay::perf`): each
-/// press shows or hides the panel. The title is not given the key.
+/// The performance panel's keys, F1 and F9 (`larp_gpu::overlay::perf`):
+/// each press shows or hides the panel. The title is not given them (nor
+/// are controls.ini's bindings). F1 stays the first-person key's if
+/// `LARP_FIRST_PERSON_KEY=F1` asks for it.
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    const F1: u8 = 0x70;
     const F9: u8 = 0x78;
     static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let held = keys.iter().any(|k| k.virtual_key == F9);
+    let f1 = first_person_key() != Some(F1);
+    let ours = |vk: u8| vk == F9 || (f1 && vk == F1);
+    let held = keys.iter().any(|k| ours(k.virtual_key));
     if HELD.swap(held, Ordering::Relaxed) != held && held {
         larp_gpu::overlay::perf::toggle();
     }
-    keys.retain(|k| k.virtual_key != F9);
+    keys.retain(|k| !ours(k.virtual_key));
     keys
 }
 

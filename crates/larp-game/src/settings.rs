@@ -232,7 +232,7 @@ impl Topic {
             Topic::Detail => "The game's own detail settings, most untested here",
             Topic::FrameGeneration => "Extra frames in between (not counted as game fps)",
             Topic::Controller => "Pads, prompts, DualSense",
-            Topic::PerfOverlay => "Move and size the panel (F9 shows it)",
+            Topic::PerfOverlay => "Move and size the panel (F1 or F9 shows it)",
         }
     }
 }
@@ -519,7 +519,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "texture_detail",
         page: Page::Picture,
         label: "Texture detail",
-        about: "Streamed textures one or two levels coarser than the title asks for, at every distance: each level down takes about three quarters off the nearest textures' memory on the card. For a card whose memory fills (the VRAM row of the panel, F9).",
+        about: "Streamed textures one or two levels coarser than the title asks for, at every distance: each level down takes about three quarters off the nearest textures' memory on the card. For a card whose memory fills (the VRAM row of the performance panel, F1 or F9).",
         target: Target::TextureDetail,
         choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
         when: When::Now,
@@ -579,7 +579,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "perf_position",
         page: Page::Picture,
         label: "Position",
-        about: "Where the performance panel (F9) sits on the picture. It moves at once.",
+        about: "Where the performance panel (F1 or F9) sits on the picture. It moves at once.",
         target: Target::Perf(Perf::Position),
         choices: &[
             c("top left", 0.0),
@@ -606,7 +606,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "perf_layout",
         page: Page::Picture,
         label: "Layout",
-        about: "Full: frame rate, the frames' graph, lows, the card, memory and pipelines. Compact: the frame rate and frame time alone.",
+        about: "Full: frame rate, the frames' graph, lows, the card, the processor (the game's share and the system's), memory and pipelines. Compact: the frame rate, the game's processor share and the frame time.",
         target: Target::Perf(Perf::Layout),
         choices: &[c("full", 0.0), c("compact", 1.0)],
         when: When::Now,

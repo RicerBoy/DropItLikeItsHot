@@ -76,13 +76,18 @@ nothing; `scripts\test-launcher.ps1` tests the rows against larp's source.
 Settings: `%LOCALAPPDATA%\larp-launcher\launcher.ini`;
 logs (larp's output): `%LOCALAPPDATA%\larp-launcher\logs`.
 
-## The F10 menu and the F9 panel
+## The F10 menu and the performance panel (F1)
 
-F10 opens the settings menu over the game; F9 shows the performance panel. Both are drawn in larp-dilih's own
+F10 opens the settings menu over the game; F1 (or F9, as before) shows the performance panel. Both are drawn in larp-dilih's own
 look (graphite, cut corners, ember accent) with Chakra Petch, Inter and JetBrains Mono, which `bin\fonts` holds
 (`scripts\get-runtime.ps1` puts them beside a checkout's `larp.exe`; `LARP_FONTS_DIR` names another folder;
 without them Windows' Segoe UI and Consolas stand in). Text is rasterised at the output's size.
-`LARP_OVERLAY=0` draws no panel at all: no menu (F10 does nothing), no F9 panel, no pipelines' progress.
+`LARP_OVERLAY=0` draws no panel at all: no menu (F10 does nothing), no performance panel, no pipelines' progress.
+
+- Performance panel: frame rate and time, the frames' graph, lows, the card, **CPU** (the game's share of the whole
+  processor, all its cores, and the whole system's, with a bar of both; read four times a second with
+  `GetProcessTimes` / `GetSystemTimes`), memory and pipelines. Compact: frame rate, the game's CPU share and frame
+  time. F1 and F9 are not passed to the game; with `LARP_FIRST_PERSON_KEY=F1`, F1 stays first person's.
 
 - Pages: Display, Upscaling, Ray tracing, Detail (the game's own detail settings), Frame generation, Controller,
   Performance overlay, About. A row's RESTART mark: taken at the next start; UNTESTED: the game reads it, its
@@ -90,7 +95,7 @@ without them Windows' Segoe UI and Consolas stand in). Text is rasterised at the
 - Pad: up / down move, left / right step the value (A sets it, B cancels), Y back to default, LB / RB pages, B
   closes. Keyboard: arrows, Enter, Escape, Delete or Backspace, Page Up / Page Down or Tab. The game gets no input
   while the menu is open.
-- Performance overlay: `perf_position` (top left, top centre, top right, bottom left, bottom centre, bottom right),
+- Performance overlay (F1 or F9 shows the panel): `perf_position` (top left, top centre, top right, bottom left, bottom centre, bottom right),
   `perf_size` (75% to 200%), `perf_layout` (full, compact: frame rate and time alone), `perf_background`
   (see-through, solid); taken at once.
 - Controller: `button_prompts` (auto, xbox, playstation, keys), `ds_triggers` (on, off), `ds_lightbar` (magenta,
