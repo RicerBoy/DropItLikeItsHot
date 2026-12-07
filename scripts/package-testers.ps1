@@ -122,6 +122,9 @@ Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
 $bin = Join-Path $dir 'bin'
 New-Item -ItemType Directory $dir | Out-Null
 Copy-Item (Join-Path $here 'package\*') $dir -Recurse
+# The default keyboard and mouse layout (the owner's keymap; larp.exe has the same built in) as controls.ini,
+# which larp reads from the package's folder; the repository keeps it as keymap.txt (.ini is not an allowed type).
+Copy-Item (Join-Path $BuildDir 'crates\larp-hle\src\modules\gameinput\keymap.txt') (Join-Path $dir 'controls.ini')
 foreach ($d in 'D3D12', 'dlss', 'fsr', 'streamline', 'shader-replace', 'fonts') { New-Item -ItemType Directory -Force (Join-Path $bin $d) | Out-Null }
 # The overlay's fonts (SIL OFL 1.1; licenses\fonts): the official files get-runtime.ps1 pins, by the same SHA-256.
 $fontSha = [ordered]@{

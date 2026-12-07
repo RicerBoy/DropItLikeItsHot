@@ -71,6 +71,8 @@ pub enum Target {
     /// The pads (`larp_hle` gameinput, `apps/larp` prompts): read once at
     /// the start, by the text of the choice.
     Pad(PadPart),
+    /// Game options of the layer's own (`larp_hle`): [`Extra`].
+    Extra(Extra),
 }
 
 /// A setting of the performance panel.
@@ -95,6 +97,17 @@ pub enum PadPart {
     Triggers,
     /// A DualSense's lightbar (`LARP_DS_LIGHTBAR`).
     Lightbar,
+}
+
+/// A game option of the layer's own (QoL ports for 1.2.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Extra {
+    /// The first-person camera's horizontal field of view at 16:9, in
+    /// degrees (`larp_hle::firstperson`): 0 the game's own, 70 to 120.
+    FirstPersonFov,
+    /// The pause menu's Exit Game (`larp_hle::exitgame`): read once at the
+    /// start, 0 off, 1 on.
+    ExitGame,
 }
 
 impl Target {
@@ -124,6 +137,8 @@ impl Target {
             Target::Pad(PadPart::Prompts) => Some("PlayStation with a DualSense or DS4, else Xbox"),
             Target::Pad(PadPart::Triggers) => Some("on with a DualSense at the start"),
             Target::Pad(PadPart::Lightbar) => Some("magenta with a DualSense at the start"),
+            Target::Extra(Extra::FirstPersonFov) => Some("the game's"),
+            Target::Extra(Extra::ExitGame) => Some("off"),
         }
     }
 
@@ -145,7 +160,8 @@ impl Target {
             | Target::FirstPerson
             | Target::NvapiCvv
             | Target::Perf(_)
-            | Target::Pad(_) => false,
+            | Target::Pad(_)
+            | Target::Extra(_) => false,
         }
     }
 }
@@ -281,6 +297,7 @@ impl Setting {
         match self.target {
             Target::Perf(_) => return Topic::PerfOverlay,
             Target::Pad(_) => return Topic::Controller,
+            Target::Extra(_) => return Topic::Display,
             _ => {}
         }
         match self.key {
@@ -549,6 +566,29 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_FIRST_PERSON"),
     },
     Setting {
+        key: "first_person_fov",
+        page: Page::Picture,
+        label: "First-person field of view",
+        about: "The first-person camera's horizontal field of view, in degrees at 16:9 (wider screens see more at the sides); aiming and sprinting zoom keep their share of it. game leaves the game's own. Game build 1.0.2.1 only (larpcity/larp #1871 by reqlay).",
+        target: Target::Extra(Extra::FirstPersonFov),
+        choices: &[
+            c("game", 0.0),
+            c("70", 70.0),
+            c("75", 75.0),
+            c("80", 80.0),
+            c("85", 85.0),
+            c("90", 90.0),
+            c("95", 95.0),
+            c("100", 100.0),
+            c("105", 105.0),
+            c("110", 110.0),
+            c("115", 115.0),
+            c("120", 120.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_FIRST_PERSON_FOV"),
+    },
+    Setting {
         key: "nvapi_cvv",
         page: Page::Picture,
         label: "NVAPI CPU-Visible VRAM (CVV)",
@@ -557,6 +597,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Start("host GPU upload buffers are chosen once at device startup"),
         env: Some("LARP_CVV"),
+    },
+    Setting {
+        key: "exit_game",
+        page: Page::Picture,
+        label: "Exit Game in the pause menu",
+        about: "Pause, Game shows the game's own Exit item (hidden on consoles); after its Quit Game warning the game closes to the desktop as the window's close button closes it, instead of loading the last save. Game build 1.0.2.1 only (larpcity/larp #613 by muhammed-aksoy).",
+        target: Target::Extra(Extra::ExitGame),
+        choices: SWITCH,
+        when: When::Restart("the pause menu's hook is placed once, at the start"),
+        env: Some("LARP_EXIT_GAME"),
     },
     Setting {
         key: "button_prompts",
@@ -848,6 +898,8 @@ mod tests {
         assert_eq!(topic("reflex"), Topic::FrameGeneration);
         assert_eq!(topic("ds_triggers"), Topic::Controller);
         assert_eq!(topic("button_prompts"), Topic::Controller);
+        assert_eq!(topic("first_person_fov"), Topic::Display);
+        assert_eq!(topic("exit_game"), Topic::Display);
         for key in ["perf_position", "perf_size", "perf_layout", "perf_background"] {
             assert_eq!(topic(key), Topic::PerfOverlay);
         }

@@ -28,6 +28,7 @@ macro_rules! assert_layout {
     }};
 }
 
+pub mod exitgame;
 pub mod firstperson;
 mod host;
 /// Panic catch around our part of a hook (cnf-extras; used by `recguard`).

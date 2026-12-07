@@ -133,64 +133,66 @@ its look, the mouse is the right stick as before.
 | `invert_y` | `LARP_MOUSE_INVERT_Y` | `1`: mouse up looks down |
 | `vehicle_auto_center` | `LARP_VEHICLE_AUTO_CENTER` | `auto` (default): the vehicle camera stays where the mouse turned it until the mouse is still 1.5 s, then centres behind the vehicle; `off`: it stays; `on`: the title's own (as with a pad) |
 
-`controls.ini` wins over the variables (the launcher's Mouse rows are
-variables). With `bindings.ini` the 1:1 look is `NativeAim` there, as before.
+The launcher's Mouse rows (the variables) win over `controls.ini` for `sensitivity` and `invert_y`; for
+the other settings `controls.ini` wins. With `bindings.ini` the 1:1 look is `NativeAim` there, as before.
 
-The default keys are the owner's keymap (another larp build's F11 key mapper,
-preset 6; its on-foot, general and menu keys):
+The default layout is the owner's keymap (another larp build's key mapper, preset 6), whole: every
+situation has its own keys, in a section of its own, and [general] works in all of them. The package
+ships it as `controls.ini` (in the repository: `crates/larp-hle/src/modules/gameinput/keymap.txt`);
+without a `controls.ini` larp uses the same layout. A `controls.ini` of yours wins line by line (an
+update's zip carries the default `controls.ini`: keep your own aside when you unpack one over it).
 
-| Keys | Action | Pad |
+| Section | Used when | How larp knows |
 |---|---|---|
-| W A S D | move_up/down/left/right | left stick |
-| mouse | | camera 1:1 (right stick on menus, the map, the weapon wheel, Alt held) |
-| Mouse1 / Mouse2 | shoot / aim | RT / LT |
-| Shift | sprint | A |
-| Space | jump | X |
-| X | pad_x | X |
-| Ctrl, C | crouch | L3 |
-| Z (long) | rest | L3 held (assumed) |
-| F | enter_vehicle (and interact) | Y |
-| R / V | reload / melee | B |
-| Backspace | cancel | B |
-| Enter | confirm | A |
-| Q | cover | RB |
-| E, Mouse5 | pad_rb | RB |
-| Tab, Mouse4 | weapon_wheel | LB held |
-| Mouse3 | look_behind | R3 |
-| T | focus | L3 + R3 |
-| Esc | menu (pause) | Menu |
-| M | map | View |
-| Y | phone (hold: waink) | D-pad Up |
-| B | partner_menu | D-pad Down (assumed) |
-| J (tap), . / (tap) | detonate, radio | D-pad Left (assumed) |
-| L (tap) | headlights | D-pad Right (assumed) |
-| H | horn | L3 (assumed) |
-| arrows, WheelUp/WheelDown | dpad_* | D-pad (wheel Up/Down) |
+| [general] | everywhere, under the situation's own keys | |
+| [foot] | on foot | not in a vehicle, no menu |
+| [aim] (over [foot]) | aiming on foot | [foot]'s `aim` key (Mouse2) held |
+| [vehicle] | driving or a passenger; also on a bicycle | the player's vehicle (entity components, as the vehicle camera's auto-centre reads them) |
+| [aircraft] | in a plane, helicopter or blimp | the vehicle's model type (larp-frontier's `is_aircraft`) |
+| [tab_menu] | the weapon wheel | its HUD component visible |
+| [menu] | pause, front end, shop, map and other menus | the title's pause flags and HUD |
+| [minigame] | after `mini_game` (U), until U again | the key, a toggle |
+| [phone], [bicycle], [swim], [parachute] | not told apart yet: [foot] (a bicycle: [vehicle]) | |
 
-"Assumed": the usual Rockstar pad layout, not yet seen in this game. There is
-one layout: larp cannot tell on foot from driving (no vehicle hook here), so in
-a car W/S stay the left stick and Mouse1 / Mouse2 are gas / brake.
+The situations are read with the look hook (game build 1.0.2.1, `mouse_mode = direct`); without it larp
+uses [foot], [general] and [menu] together. The log says which keys a situation uses the first time it
+comes (`controls.ini: vehicle keys from [vehicle], [general]`).
 
-`controls.ini` (`LARP_CONTROLS_INI`, else the folder above `larp.exe`'s, else
-`larp.exe`'s own) changes them, `action = keys | how` a line: keys with commas
-(`crouch = Ctrl, C`): a letter, a digit, `F1`-`F24`, `Num0`-`Num9`, `Space Shift
-Ctrl Alt Tab Enter Esc Backspace CapsLock Up Down Left Right Insert Delete Home
-End PgUp PgDn`, punctuation (`,` `-` `.` `/` `=` `[` `\` `]` `'`; by name `Semicolon`,
-`Grave`), `Mouse1`-`Mouse5`,
-`WheelUp`, `WheelDown`; nothing unbinds. How: `held` (default), `tap` (a short
-press), `long` (held at least `long_press_ms`, 600) or `toggle`. Actions: the
-table's, `radio_menu` (LB held, assumed), `interact` (D-pad Right), `rs_up`
-`rs_down` `rs_left` `rs_right` (right stick), and `pad_a pad_b pad_x pad_y pad_lb
-pad_rb pad_ls pad_rs pad_view pad_menu pad_lt pad_rt` for any pad input; the
-keymap's names work too (`pause`, `run`, `enter_exit`, `move_forward`, `select`,
-`back`, `aim_key`, `shoot_key`, `look_up`...). A key bound in the file leaves
-the defaults it had (`melee = Mouse4`: Mouse4 no longer opens the weapon wheel);
-a trigger bound to keys only keeps its mouse button. Changed from before: no
-1-4 D-pad keys, no I/J/K/L right stick, `view` and `map` press View, `melee`
-presses B (it was another name for jump), `focus` is T (was CapsLock), the wheel
-is D-pad Up/Down (was Left/Right). `sensitivity`, `invert_y`, `mouse_mode`,
-`vehicle_auto_center` (above), `wheel_invert` (also `LARP_WHEEL_SCROLL_INVERT`).
-Not expressible: combinations (`Shift+E`), per-context layouts.
+Some defaults (the keymap's, in short; `keymap.txt` has them all):
+
+| Keys | On foot | Driving | Flying | Menus |
+|---|---|---|---|---|
+| W A S D | move (left stick) | gas, brake (RT, LT), steer | throttle (RT, LT), yaw (X, B) | left stick |
+| Mouse1 / Mouse2 | shoot (RT) / aim (LT) | fire (RB) | fire (RB) | select (A) / back (B) |
+| Shift / Space | run (A) / jump (X) | / handbrake (A) | | L3 / select |
+| Ctrl, C | crouch (tap) / rest (Ctrl, Z long) (L3) | duck | | |
+| F | interact (Y) | enter/exit (Y) | exit (Y) | Y |
+| R | reload (B) | radio menu (LB, [general]) | radio menu | |
+| I K J L | | headlights (L) | pitch, roll (left stick) | |
+| Tab | weapon wheel (LB held) | weapon wheel | | View |
+| Esc / M / Y | pause / map / phone (held: waink) | | | back (B) / View / Y |
+
+Pad inputs not seen in this game yet are the usual Rockstar layout's, marked "assumed" in
+`binds.rs` (radio, detonate, partner menu, horn, headlights, the aim section's scope and target keys,
+the weapon wheel's page keys); `holster`, `objective`, `quick_nav`, `duck` and `wear_other` press
+nothing yet (no pad input known).
+
+`controls.ini` (`LARP_CONTROLS_INI`, else the folder above `larp.exe`'s, else `larp.exe`'s own):
+`action = keys | how` a line, under its `[section]`: keys with commas (`crouch = Ctrl, C`): a letter, a
+digit, `F1`-`F24`, `Num0`-`Num9`, `Space Shift Ctrl Alt Tab Enter Esc Backspace CapsLock Up Down Left
+Right Insert Delete Home End PgUp PgDn`, punctuation (`,` `-` `.` `/` `=` `[` `\` `]` `'`; by name
+`Semicolon`, `Grave`), `Mouse1`-`Mouse5`, `WheelUp`, `WheelDown`, or a combination with Shift, Ctrl
+or Alt (`Shift+WheelUp`: then the plain `WheelUp` binding waits); nothing unbinds. How: `held`
+(default), `tap` (a short press; where the key also has a `long` action, at its release), `long` (once
+held `long_press_ms`, 600) or `toggle`. [general] also takes `pad_a pad_b pad_x pad_y pad_lb pad_rb
+pad_ls pad_rs pad_view pad_menu pad_lt pad_rt` for any pad input. Lines before any section (a
+`controls.ini` from before 1.2.4) bind [general], [foot] and [menu]. A key bound in a section leaves the
+defaults it had there; a trigger bound to keys only keeps its mouse button. [mouse]: `sensitivity`,
+`invert_y`, `stick_speed` (the mouse as the right stick, times this), `long_press_ms`, and per section
+`camera` (the mouse turns the camera) or `point` / `hold` (the mouse is the right stick: the weapon
+wheel, minigames); `step_distance` and `turn_limit` are read by the other build's mapper, not here.
+`mouse_mode`, `vehicle_auto_center` (above) and `wheel_invert` (also `LARP_WHEEL_SCROLL_INVERT`) as
+before. Lines that do not read are said in the log.
 
 ## Ultrawide and other monitor shapes
 
@@ -259,6 +261,46 @@ run's output: 192 MiB up to 4K, 270 MiB at 5120x2880, 480 MiB at 8K.
   launcher, `LARP_SKIP_INTRO=1` skips only the intro movie (by niiniiniintje,
   from VIctory-xmem), and `LARP_SKIP_BINK=1` the movies that play once (logos,
   intros), `=all` every movie (menu backgrounds then stay dark).
+
+## Quality of life (1.2.4)
+
+Ported from other larp repositories (GPL-3.0-or-later), each credited in `CREDITS.md`.
+
+- Photo mode's photos are saved (larpcity/larp #1010 by Geckomacabre): the game's screenshot call
+  (`XAppCaptureTakeScreenshot`) saves the next picture shown, larp's panels left out, whole, as
+  `photo_<date>_<time>_<ms>.png` in `larp photos` in the Pictures folder, or in `LARP_PHOTO_DIR`. 8-bit and 10-bit
+  pictures; with HDR10 on, the photo holds the screen's PQ values (not tone mapped). The game's gallery does not
+  list them.
+- First-person field of view (larpcity/larp #1871 by reqlay): `first_person_fov` (F10 Display, live;
+  `LARP_FIRST_PERSON_FOV`) `game` (default) or 70 to 120 in steps of 5, the horizontal field of view at 16:9 (Hor+).
+  A hook on the first-person camera's finalize routine (title+0x420C260, its prologue checked) rewrites the vertical
+  field of view the camera wrote, keeping the share aiming (down to 1/16) and sprinting (up to +35%) take of it. One
+  value on foot and at the wheel (the PR's separate vehicle row is not ported). The hook is placed on build 1.0.2.1
+  and does nothing at `game`.
+- Exit Game in the pause menu (larpcity/larp #613 by muhammed-aksoy): `exit_game` (F10 Display, RESTART;
+  `LARP_EXIT_GAME=1`), off by default. Slot 8 of `StateDispatchScriptEvent`'s vtable (its function and prologue
+  checked) ends the title for `EXIT_GAME` as the close button does (`lifecycle::end_title`); every other event goes to
+  the title. The item shows because DirectStorage reads of up to 64 KiB that hold its binding exactly
+  (`pause_menu.DataProvider.ExitGameVisible`) get `SavingAvailable` in its place (15 bytes in memory; nothing on
+  disk). With the option off neither is touched.
+- Stuck mouse buttons (larpcity/larp #1889 by Anon0ne): with `controls.ini`'s keyboard and mouse, a button held by
+  its window message for over 150 ms that the mouse itself has up (`GetAsyncKeyState`, swapped buttons respected) is
+  let go: its up message went to another window.
+- The captured cursor's clip put back (larpcity/larp #1890 by Anon0ne): Windows drops a clip when another window
+  takes the front even for a moment, or the window moves or the display changes; on those messages and at most every
+  50 ms of mouse input the clip is checked and, with the game's window in front, set again.
+- Pad only (`LARP_CONTROLS=pad`; larpcity/larp #1538 by vanya890): the cursor is hidden over the game's client area
+  while its window is in front (`WM_SETCURSOR`, `HTCLIENT` only); nothing is clipped or captured.
+- Launcher: the game's .exe picked without `shaders.rpf` beside it is questioned (a wrong file or a half-copied
+  game) before it is kept (the idea of hawttawtyprincess's launcher 1.0.6/1.0.7 setup checks; our code).
+- Owned add-ons (DLC you own): the launcher's Owned add-ons row (Advanced) gives `LARP_OWNED`; without the
+  launcher, settings.ini's `owned_addons = 9PN4LLBR8RCH, ...` (read once at the start). The first set of
+  `LARP_OWNED_DURABLES`, `LARP_OWNED`, `VICTORY_OWNED_DURABLES`, `owned_addons` wins (an empty one too); `none`
+  turns it off. Store IDs are 12 letters and digits; other words are logged and skipped. Only the listed durables
+  get a licence. Each add-on the game asks about is logged once with the answer, then one line with all asked so
+  far and the granted ones, commas between, ready for the row; the F10 About page's Owned add-ons row shows them.
+- The full default key layout: see Keyboard and mouse without bindings.ini (situations, how each is told,
+  the keymap in `keymap.txt`).
 
 ## HDR, exposure, button prompts, mod-menu hold
 

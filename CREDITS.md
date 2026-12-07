@@ -327,3 +327,30 @@ For 1.2.4 (branch `next/1.2.4`):
   (`apps/larp/src/weather.rs`, `crates/larp-game/src/hooks.rs`).
 - Bad3r/larp (branch `linux-support`), commit 631cbf0f1 (from larp-linux 9a1a24e): the back-buffer pool size and the
   removed unused-space break (`apps/larp/src/hooks.rs`, `crates/larp-game/src/hooks.rs` `backbuffer_pool`).
+
+Quality-of-life ports for 1.2.4 (branch `feat/qol-124`), each GPL-3.0-or-later like larp:
+- larpcity/larp #1010 by Geckomacabre (head c7b36fd18): photo mode's photos saved (`crates/larp-hle/src/modules/display.rs`
+  `take_screenshot`, `crates/larp-gpu/src/capture.rs` `photo`). Adapted: the folder lookup lives in `capture.rs`; a
+  photo reads the read-back buffer only to the last row's texels, as saved frames do here.
+- larpcity/larp #1871 by reqlay (head 35c5dee85): first-person field of view (`crates/larp-hle/src/firstperson.rs`
+  `install_fov`, `crates/larp-game/src/hooks.rs` `FirstPerson::finalize`). Adapted: one value, no vehicle row; the
+  option is `Target::Extra(Extra::FirstPersonFov)`.
+- larpcity/larp #613 by muhammed-aksoy (head 2f72d3bad): Exit Game (`crates/larp-hle/src/exitgame.rs`, the call in
+  `crates/larp-hle/src/modules/dstorage.rs` `unpack`). Adapted: off by default behind `exit_game`, the build hash
+  checked, the binding patched only once the slot is ours.
+- larpcity/larp #1889 by Anon0ne (head f42c0ba95): stuck mouse buttons let go
+  (`crates/larp-hle/src/modules/gameinput/mouse.rs` `release_buttons_let_go`).
+- larpcity/larp #1890 by Anon0ne (head 8dac5986f): the cursor clip kept
+  (`crates/larp-hle/src/modules/gameinput/mouse.rs` `keep_clipped`). Adapted to this tree's client-area clip.
+- larpcity/larp #1538 by vanya890: the cursor hidden in pad-only mode
+  (`crates/larp-hle/src/modules/gameinput/mouse.rs` `should_hide_pad_cursor`).
+- hawttawtyprincess's larp fork, commits 930b8f00c and e286b5dad (launcher 1.0.6/1.0.7): the idea of checking the game
+  folder when it is picked (`launcher/Launcher.cs` `Settings.MissingGameFiles`); written anew for this launcher.
+- Bad3r/larp (branch `linux-support`), commit 57242d189 (from larp-linux 8c32f20): `LARP_OWNED_DURABLES`, falling back
+  to `LARP_OWNED` and `VICTORY_OWNED_DURABLES`, invalid ids logged and skipped (`crates/larp-hle/src/modules/xstore.rs`
+  `owned_source`, `parse_owned`). Adapted: ids must be 12 letters and digits; settings.ini's `owned_addons` last; the
+  asked-ids line and the launcher row and F10 About row are ours.
+- The default keyboard layout is the owner's own keymap (`crates/larp-hle/src/modules/gameinput/keymap.txt`, from
+  another larp build's key mapper, preset 6). The aircraft test (`crates/larp-hle/src/vehicle.rs` `is_aircraft`) and
+  the flying and vehicle keys' pad inputs follow larp-frontier v2026.12.07.RC1 (`vehicle.rs`, `mnk.rs` `seat_pad`;
+  GPL-3.0-or-later, from gamingwithhomie/larp and Darner by TrustNo1).

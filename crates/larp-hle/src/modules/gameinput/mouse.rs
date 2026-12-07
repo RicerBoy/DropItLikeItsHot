@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use super::binds::{self, Binds};
 use super::{
@@ -72,6 +72,71 @@ const MB_MIDDLE: u32 = 1 << 2;
 const MB_X1: u32 = 1 << 3;
 const MB_X2: u32 = 1 << 4;
 
+/// When each mouse button (the `MB_` bits in order) last went down by its
+/// window message (µs, `super::now`).
+static BUTTON_DOWN_AT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// A button held by its window message longer than this is checked against
+/// the mouse itself ([`release_buttons_let_go`]).
+const BUTTON_STUCK_US: u64 = 150_000;
+
+/// Notes `bit` down from its window message.
+fn button_down(bit: u32) {
+    if bit == 0 {
+        return;
+    }
+    BUTTON_DOWN_AT[bit.trailing_zeros() as usize].store(super::now(), Ordering::Relaxed);
+    MOUSE_BUTTONS.fetch_or(bit, Ordering::Relaxed);
+}
+
+/// The buttons of `held` to let go at `now` (µs): those down by their window
+/// message (`down_at`, per `MB_` bit in order) longer than [`BUTTON_STUCK_US`]
+/// that the mouse itself has up (`physically_down`).
+fn buttons_let_go(held: u32, now: u64, down_at: &[u64; 5], physically_down: impl Fn(u32) -> bool) -> u32 {
+    [MB_LEFT, MB_RIGHT, MB_MIDDLE, MB_X1, MB_X2]
+        .into_iter()
+        .filter(|&bit| {
+            held & bit != 0 && now.saturating_sub(down_at[bit.trailing_zeros() as usize]) > BUTTON_STUCK_US && !physically_down(bit)
+        })
+        .fold(0, |out, bit| out | bit)
+}
+
+/// Lets go of the buttons held by their window messages that the mouse itself
+/// has up (larpcity/larp #1889 by Anon0ne). A button's up message goes to the
+/// window under the cursor: when it came while the cursor was outside the
+/// title's window (focus taken for a moment, the clip lost), the title's window
+/// never saw it and a left or right click stuck on until pressed again. Only
+/// after [`BUTTON_STUCK_US`], so a click whose up message has not come yet
+/// still reaches the title.
+fn release_buttons_let_go() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+    let held = MOUSE_BUTTONS.load(Ordering::Relaxed);
+    if held == 0 {
+        return;
+    }
+    let down_at = std::array::from_fn(|i| BUTTON_DOWN_AT[i].load(Ordering::Relaxed));
+    // `GetAsyncKeyState` reads the physical buttons; the window messages are
+    // the logical ones, left and right swapped by that setting.
+    // SAFETY: a plain query.
+    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+    let vk = |bit: u32| -> i32 {
+        match bit {
+            MB_LEFT if swapped => 0x02,
+            MB_LEFT => 0x01,
+            MB_RIGHT if swapped => 0x01,
+            MB_RIGHT => 0x02,
+            MB_MIDDLE => 0x04,
+            MB_X1 => 0x05,
+            _ => 0x06,
+        }
+    };
+    // SAFETY: a plain query of a virtual key's state.
+    let gone = buttons_let_go(held, super::now(), &down_at, |bit| unsafe { GetAsyncKeyState(vk(bit)) } < 0);
+    if gone != 0 {
+        MOUSE_BUTTONS.fetch_and(!gone, Ordering::Relaxed);
+    }
+}
+
 /// `controls.ini`'s `key = value` lines, read once with the bindings.
 static INI: OnceLock<HashMap<String, String>> = OnceLock::new();
 
@@ -110,7 +175,7 @@ pub(crate) fn direct_aim() -> Option<super::mnk::AimSettings> {
 fn load_config() -> &'static Binds {
     static CONFIG: OnceLock<Binds> = OnceLock::new();
     CONFIG.get_or_init(|| {
-        let mut custom: HashMap<String, String> = HashMap::new();
+        let mut text = String::new();
         if let Ok(exe) = std::env::current_exe() {
             // `LARP_CONTROLS_INI` (the path the gamingwithhomie launcher templates set) first.
             let candidates = [
@@ -124,9 +189,9 @@ fn load_config() -> &'static Binds {
             let mut found = false;
             for path in candidates.into_iter().flatten() {
                 tried.push(path.display().to_string());
-                if let Ok(text) = std::fs::read_to_string(&path) {
+                if let Ok(read) = std::fs::read_to_string(&path) {
                     tracing::info!(path = %path.display(), "loaded custom controls.ini");
-                    custom = binds::parse_ini(&text);
+                    text = read;
                     found = true;
                     break;
                 }
@@ -134,24 +199,25 @@ fn load_config() -> &'static Binds {
             if !found {
                 tracing::warn!(
                     searched = %tried.join("; "),
-                    "no controls.ini found (default keybinds in use); put one in larp.exe's folder or the folder above it, or set LARP_CONTROLS_INI to its full path"
+                    "no controls.ini found (the owner's keymap, the default, in use); put one in larp.exe's folder or the folder above it, or set LARP_CONTROLS_INI to its full path"
                 );
             }
         }
         let env = |name: &str| std::env::var(name).or_else(|_| std::env::var(name.replacen("LARP_", "DARNER_", 1)));
         let truthy = |v: &str| v == "1" || v.eq_ignore_ascii_case("true");
 
-        // controls.ini over the environment.
-        let sens = custom
-            .get("sensitivity")
-            .cloned()
-            .or_else(|| env("LARP_MOUSE_SENS").ok())
+        let custom = binds::parse_ini(&text);
+        // The launcher's mouse rows (the environment) over controls.ini: the package
+        // ships the keymap as controls.ini, with its own sensitivity and invert_y.
+        let sens = env("LARP_MOUSE_SENS")
+            .ok()
+            .or_else(|| custom.get("sensitivity").cloned())
             .and_then(|s| s.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v > 0.05)
             .unwrap_or(1.0);
-        let invert_y = custom.get("invert_y").map_or_else(
-            || env("LARP_MOUSE_INVERT_Y").is_ok_and(|v| v.trim() == "1"),
-            |v| truthy(v),
+        let invert_y = env("LARP_MOUSE_INVERT_Y").map_or_else(
+            |_| custom.get("invert_y").is_some_and(|v| truthy(v.trim())),
+            |v| v.trim() == "1",
         );
         let wheel_inv = custom.get("wheel_invert").map_or_else(
             || env("LARP_WHEEL_SCROLL_INVERT").is_ok_and(|v| v.trim() == "1"),
@@ -160,7 +226,7 @@ fn load_config() -> &'static Binds {
         SENS_BITS.store(sens.to_bits(), Ordering::Relaxed);
         INVERT_Y.store(invert_y, Ordering::Relaxed);
         WHEEL_INVERT.store(wheel_inv, Ordering::Relaxed);
-        let binds = Binds::from_ini(&custom);
+        let binds = Binds::from_text(&text);
         let _ = INI.set(custom);
         binds
     })
@@ -206,6 +272,42 @@ fn bound_keys_of(b: &Binds) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     all
 }
 
+/// The mouse is the right stick in the situation of the last poll ([mouse]'s
+/// `point` or `hold`, the weapon wheel's and minigames' by default).
+static MOUSE_IS_STICK: AtomicBool = AtomicBool::new(false);
+
+/// The situation the title is in, as far as it can be read (`binds::Ctx`): its menus,
+/// pause and map; the weapon wheel; driving or flying (`crate::vehicle::seat_kind`);
+/// else on foot. Not told apart: the phone, a bicycle (driving), swimming and a
+/// parachute (on foot). Without the look hook (another build, `mouse_mode = stick`):
+/// unknown, on foot with the menus' keys.
+fn world_context() -> binds::Ctx {
+    use binds::Ctx;
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if !crate::mouselook::installed() {
+        SAID.call_once(|| {
+            tracing::info!("controls.ini: the game's situation is not read here (no look hook): [foot], [general] and [menu] keys everywhere")
+        });
+        return Ctx::Unknown;
+    }
+    SAID.call_once(|| {
+        tracing::info!(
+            "controls.ini: situations read: menus and map, weapon wheel, driving, flying, on foot, aiming (RMB); not told apart: phone ([foot]), bicycle ([vehicle]), swimming and parachute ([foot]); [minigame] by its mini_game key"
+        )
+    });
+    if crate::mouselook::menu_or_paused().is_some() {
+        Ctx::Menu
+    } else if crate::mouselook::radial_wheel_active() {
+        Ctx::TabMenu
+    } else {
+        match crate::vehicle::seat_kind() {
+            Some(true) => Ctx::Aircraft,
+            Some(false) => Ctx::Vehicle,
+            None => Ctx::Foot,
+        }
+    }
+}
+
 /// The mouse button bit of a virtual key, `None` for a keyboard key.
 fn mouse_bit(vk: u8) -> Option<u32> {
     match vk {
@@ -247,39 +349,78 @@ fn register_raw_mouse(hwnd: *mut c_void) {
     }
 }
 
-fn set_capture(hwnd: *mut c_void, capture: bool) {
+/// The window's client area on screen, where a captured cursor is kept;
+/// `None` for an empty one (a minimized window).
+fn client_clip(hwnd: *mut c_void) -> Option<windows_sys::Win32::Foundation::RECT> {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect, ShowCursor};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+    let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    // SAFETY: plain Win32 calls on the title's window, with locals.
+    unsafe {
+        if GetClientRect(hwnd, &mut rc) == 0 || rc.right <= rc.left || rc.bottom <= rc.top {
+            return None;
+        }
+        let mut tl = POINT { x: rc.left, y: rc.top };
+        let mut br = POINT { x: rc.right, y: rc.bottom };
+        ClientToScreen(hwnd, &mut tl);
+        ClientToScreen(hwnd, &mut br);
+        Some(RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y })
+    }
+}
+
+/// When the captured cursor's clip was last checked (µs, `super::now`).
+static CLIP_CHECKED_AT: AtomicU64 = AtomicU64::new(0);
+/// How often [`keep_clipped`] checks the clip at most, unless forced.
+const CLIP_CHECK_US: u64 = 50_000;
+
+/// Whether a check of the clip is due at `now`, the last at `last` (µs).
+fn clip_check_due(now: u64, last: u64, force: bool) -> bool {
+    force || now.saturating_sub(last) >= CLIP_CHECK_US
+}
+
+/// Puts the captured cursor's clip back if it is not the window's any more
+/// (larpcity/larp #1890 by Anon0ne), at most every [`CLIP_CHECK_US`] unless
+/// `force`, and only while the window is in front. [`set_capture`] clips the
+/// cursor once; Windows drops or replaces a clip whenever another window takes
+/// the front even for a moment (a notification, an overlay) or the window
+/// moves, resizes or changes display. The hidden cursor then went where the
+/// mouse took it and clicks landed on the windows behind the game.
+fn keep_clipped(hwnd: *mut c_void, force: bool) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClipCursor, GetForegroundWindow};
+    if !CAPTURED.load(Ordering::Relaxed) {
+        return;
+    }
+    let now = super::now();
+    if !clip_check_due(now, CLIP_CHECKED_AT.load(Ordering::Relaxed), force) {
+        return;
+    }
+    CLIP_CHECKED_AT.store(now, Ordering::Relaxed);
+    // SAFETY: plain calls with local out values.
+    unsafe {
+        if GetForegroundWindow() != hwnd {
+            return;
+        }
+        let Some(want) = client_clip(hwnd) else { return };
+        let mut clip = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let same = GetClipCursor(&mut clip) != 0
+            && (clip.left, clip.top, clip.right, clip.bottom) == (want.left, want.top, want.right, want.bottom);
+        if !same {
+            ClipCursor(&want);
+        }
+    }
+}
+
+fn set_capture(hwnd: *mut c_void, capture: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, ShowCursor};
     if CAPTURED.swap(capture, Ordering::Relaxed) == capture {
         return;
     }
     // SAFETY: plain Win32 calls on the window's thread, with locals.
     unsafe {
         if capture {
-            let mut rc = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            if GetClientRect(hwnd, &mut rc) != 0 {
-                let mut tl = POINT {
-                    x: rc.left,
-                    y: rc.top,
-                };
-                let mut br = POINT {
-                    x: rc.right,
-                    y: rc.bottom,
-                };
-                ClientToScreen(hwnd, &mut tl);
-                ClientToScreen(hwnd, &mut br);
-                let clip = RECT {
-                    left: tl.x,
-                    top: tl.y,
-                    right: br.x,
-                    bottom: br.y,
-                };
+            if let Some(clip) = client_clip(hwnd) {
                 ClipCursor(&clip);
             }
             while ShowCursor(0) >= 0 {}
@@ -296,6 +437,13 @@ fn set_capture(hwnd: *mut c_void, capture: bool) {
     }
 }
 
+/// Whether a pad-only window message hides the cursor: `WM_SETCURSOR` over the
+/// client area of the window in front.
+fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    message == wm::WM_SETCURSOR && foreground && (lparam as u16) == wm::HTCLIENT as u16
+}
+
 /// A window message (through `mnk::window_message`, only while `bindings.ini`
 /// is off): true when it was taken (the click that captures the cursor).
 pub(super) fn handle_window_message(
@@ -309,7 +457,18 @@ pub(super) fn handle_window_message(
     };
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-    if !mnk_enabled() || hwnd.is_null() {
+    if hwnd.is_null() {
+        return false;
+    }
+    if !mnk_enabled() {
+        // Pad only (`LARP_CONTROLS=pad`): no cursor over the game's picture while its window is in front;
+        // the title bar's and borders' stay Windows' (larpcity/larp #1538 by vanya890).
+        // SAFETY: plain queries and a null cursor, on the window's thread.
+        let foreground = unsafe { wm::GetForegroundWindow() } == hwnd;
+        if should_hide_pad_cursor(message, lparam, foreground) {
+            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            return true;
+        }
         return false;
     }
     register_raw_mouse(hwnd);
@@ -341,14 +500,14 @@ pub(super) fn handle_window_message(
                 set_capture(hwnd, true);
                 return true;
             }
-            MOUSE_BUTTONS.fetch_or(MB_LEFT, Ordering::Relaxed);
+            button_down(MB_LEFT);
         }
         wm::WM_LBUTTONUP => _ = MOUSE_BUTTONS.fetch_and(!MB_LEFT, Ordering::Relaxed),
-        wm::WM_RBUTTONDOWN => _ = MOUSE_BUTTONS.fetch_or(MB_RIGHT, Ordering::Relaxed),
+        wm::WM_RBUTTONDOWN => button_down(MB_RIGHT),
         wm::WM_RBUTTONUP => _ = MOUSE_BUTTONS.fetch_and(!MB_RIGHT, Ordering::Relaxed),
-        wm::WM_MBUTTONDOWN => _ = MOUSE_BUTTONS.fetch_or(MB_MIDDLE, Ordering::Relaxed),
+        wm::WM_MBUTTONDOWN => button_down(MB_MIDDLE),
         wm::WM_MBUTTONUP => _ = MOUSE_BUTTONS.fetch_and(!MB_MIDDLE, Ordering::Relaxed),
-        wm::WM_XBUTTONDOWN => _ = MOUSE_BUTTONS.fetch_or(x_bit(), Ordering::Relaxed),
+        wm::WM_XBUTTONDOWN => button_down(x_bit()),
         wm::WM_XBUTTONUP => _ = MOUSE_BUTTONS.fetch_and(!x_bit(), Ordering::Relaxed),
         wm::WM_MOUSEWHEEL if CAPTURED.load(Ordering::Relaxed) => {
             let delta = i32::from((wparam >> 16) as u16 as i16);
@@ -361,7 +520,9 @@ pub(super) fn handle_window_message(
         }
         // F10 (larp's settings menu) and F2 give the cursor back; a click takes it again.
         wm::WM_KEYDOWN if wparam == 0x79 || wparam == 0x71 => set_capture(hwnd, false),
+        wm::WM_SIZE | wm::WM_MOVE | wm::WM_WINDOWPOSCHANGED | wm::WM_DISPLAYCHANGE => keep_clipped(hwnd, true),
         wm::WM_INPUT if CAPTURED.load(Ordering::Relaxed) => {
+            keep_clipped(hwnd, false);
             let mut raw = std::mem::MaybeUninit::<RAWINPUT>::zeroed();
             let mut size = size_of::<RAWINPUT>() as u32;
             // SAFETY: a buffer of a whole RAWINPUT, its size given.
@@ -382,7 +543,9 @@ pub(super) fn handle_window_message(
                     let m = unsafe { &raw.data.mouse };
                     // Relative motion only: the title's look takes it 1:1 where it can
                     // (Alt held keeps it on the stick, for mini-games that read the stick).
-                    if (m.usFlags & 1) == 0 && (alt_held() || !crate::mouselook::feed(m.lLastX, m.lLastY)) {
+                    if (m.usFlags & 1) == 0
+                        && (alt_held() || MOUSE_IS_STICK.load(Ordering::Relaxed) || !crate::mouselook::feed(m.lLastX, m.lLastY))
+                    {
                         RAW_DX.fetch_add(m.lLastX, Ordering::Relaxed);
                         RAW_DY.fetch_add(m.lLastY, Ordering::Relaxed);
                     }
@@ -407,23 +570,36 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     static STATE: std::sync::Mutex<binds::State> = std::sync::Mutex::new(binds::State::new());
     let cfg = load_config();
     let mb = if CAPTURED.load(Ordering::Relaxed) {
+        release_buttons_let_go();
         MOUSE_BUTTONS.load(Ordering::Relaxed)
     } else {
         0
     };
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
+    // Shift, Ctrl and Alt also by side (0xA0..0xA5), as devices report them.
+    let sides = |vk: u8| match vk {
+        0x10 => [0x10, 0xA0, 0xA1],
+        0x11 => [0x11, 0xA2, 0xA3],
+        0x12 => [0x12, 0xA4, 0xA5],
+        _ => [vk; 3],
+    };
     let held = |vk: u8| match mouse_bit(vk) {
         Some(bit) => mb & bit != 0,
-        None => keys.iter().any(|k| k.virtual_key == vk),
+        None => keys.iter().any(|k| sides(vk).contains(&k.virtual_key)),
     };
     let notch = |vk: u8| (vk == binds::WHEEL_UP && wheel > 0) || (vk == binds::WHEEL_DOWN && wheel < 0);
-    let pressed = STATE.lock().unwrap_or_else(|e| e.into_inner()).step(cfg, held, notch, std::time::Instant::now());
+    let pressed = {
+        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = state.ctx(cfg.context(world_context(), held));
+        MOUSE_IS_STICK.store(cfg.mouse_mode(ctx) != binds::MouseMode::Camera, Ordering::Relaxed);
+        state.step(cfg, ctx, held, notch, std::time::Instant::now())
+    };
 
     let dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
     let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
     let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed)).max(0.05);
     // Raw mouse counts per poll to [-1, 1] stick deflection.
-    let scale = 0.045 * sens;
+    let scale = 0.045 * sens * cfg.stick_speed;
     let mut rx = (dx * scale).clamp(-1.0, 1.0);
     let y_sign = if INVERT_Y.load(Ordering::Relaxed) {
         1.0
@@ -459,17 +635,53 @@ mod tests {
     fn prompts_show_the_bound_keys() {
         use larp_core::pad::PadControl as C;
         let of = |b: &Binds, c: C| bound_keys_of(b).into_iter().find(|(k, _)| *k == c).map(|(_, v)| v);
-        let b = Binds::from_ini(&HashMap::new());
-        assert_eq!(of(&b, C::RightTrigger), Some(vec![0x01]));
-        assert_eq!(of(&b, C::LeftShoulder), Some(vec![0x09, 0x05]));
+        // [general] and [foot] first, then [vehicle] and [menu].
+        let b = Binds::from_text("");
+        assert_eq!(of(&b, C::RightTrigger), Some(vec![0x01, b'W', b'C']));
+        assert_eq!(of(&b, C::LeftShoulder), Some(vec![0x09, b'R', b'Q', 0x05]));
         assert_eq!(of(&b, C::X), Some(vec![0x20, b'X']));
         assert_eq!(of(&b, C::LeftStickUp), Some(vec![b'W']));
-        let b = Binds::from_ini(&binds::parse_ini("melee = Mouse4
+        let b = Binds::from_text("melee = Mouse4
 shoot_key = Mouse5
-"));
-        assert_eq!(of(&b, C::B), Some(vec![0x05, b'R', 0x08]));
-        assert_eq!(of(&b, C::LeftShoulder), Some(vec![0x09]));
-        assert_eq!(of(&b, C::RightTrigger), Some(vec![0x06]));
+");
+        assert_eq!(of(&b, C::B), Some(vec![0x05, b'R', b'V', 0x1B, 0x08, 0x02]));
+        assert_eq!(of(&b, C::LeftShoulder), Some(vec![0x09, b'R', b'Q', 0x05]));
+        assert_eq!(of(&b, C::RightTrigger), Some(vec![0x06, b'W', b'C']));
+    }
+
+    #[test]
+    fn a_button_held_past_the_wait_and_up_on_the_mouse_is_let_go() {
+        let down_at = [1_000, 1_000, 1_000, 0, 0];
+        let later = 1_000 + BUTTON_STUCK_US + 1;
+        assert_eq!(buttons_let_go(MB_LEFT | MB_RIGHT, later, &down_at, |_| false), MB_LEFT | MB_RIGHT);
+        // Still down on the mouse (a drag, a held aim): kept.
+        assert_eq!(buttons_let_go(MB_LEFT | MB_RIGHT, later, &down_at, |b| b == MB_RIGHT), MB_LEFT);
+        assert_eq!(buttons_let_go(0, later, &down_at, |_| false), 0);
+    }
+
+    #[test]
+    fn a_click_whose_up_message_has_not_come_yet_is_kept() {
+        let down_at = [1_000, 0, 0, 0, 0];
+        assert_eq!(buttons_let_go(MB_LEFT, 1_000 + BUTTON_STUCK_US, &down_at, |_| false), 0);
+        assert_eq!(buttons_let_go(MB_LEFT, 1_000 + 10_000, &down_at, |_| false), 0);
+    }
+
+    #[test]
+    fn the_clip_is_checked_at_most_every_50_ms_unless_forced() {
+        assert!(clip_check_due(1_000_000, 0, false));
+        assert!(!clip_check_due(1_000_000 + CLIP_CHECK_US - 1, 1_000_000, false));
+        assert!(clip_check_due(1_000_000 + CLIP_CHECK_US, 1_000_000, false));
+        assert!(clip_check_due(1_000_001, 1_000_000, true));
+    }
+
+    #[test]
+    fn pad_only_hides_the_cursor_only_over_the_front_windows_client_area() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        assert!(should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCLIENT as isize, true));
+        assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCAPTION as isize, true));
+        assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTLEFT as isize, true));
+        assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCLIENT as isize, false));
+        assert!(!should_hide_pad_cursor(wm::WM_MOUSEMOVE, wm::HTCLIENT as isize, true));
     }
 
     #[test]

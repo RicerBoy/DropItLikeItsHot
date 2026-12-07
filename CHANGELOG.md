@@ -136,6 +136,41 @@ it changes speed or behaviour:
   texture heaps go; still over 95% after a trim, or the commit over 92%, a 15 s "Memory running low - save and restart
   soon" notice. A summary line at exit and in every crash report. Nothing is added to the frame.
 
+**Quality of life** (ported from other larp repositories, each credited):
+- **Photo mode saves its photos.** Taking a photo used to fail with "couldn't save, please try again later"; the
+  picture on screen is now saved as a full-size PNG (`photo_<date>_<time>.png`) in a `larp photos` folder in your
+  Pictures folder (OneDrive's too); `LARP_PHOTO_DIR` names another folder. The game's own gallery does not list them
+  (larpcity/larp #1010 by Geckomacabre).
+- **First-person field of view** (F10 Display page, `first_person_fov`, `LARP_FIRST_PERSON_FOV`): 70 to 120
+  degrees (at 16:9; wider screens see more at the sides), changed at once; aiming and sprinting still zoom as the game
+  zooms. Default: the game's own. Game build 1.0.2.1 only (larpcity/larp #1871 by reqlay).
+- **Exit Game in the pause menu** (F10 Display page, `exit_game`, `LARP_EXIT_GAME=1`; off by default, taken at
+  the next start): Pause, Game shows the game's own Exit item; after its Quit Game warning the game closes to the
+  desktop like the window's close button (saved pipeline cache and all) instead of loading the last save. Game build
+  1.0.2.1 only (larpcity/larp #613 by muhammed-aksoy).
+- **Mouse clicks no longer stick** when the button was let go outside the game's window (a notification or another
+  window in front for a moment): a button the mouse itself has up is let go after 150 ms (larpcity/larp #1889 by
+  Anon0ne). Keyboard and mouse without bindings.ini.
+- **The mouse stays in the game's window** after a notification or another window takes the front, or the window
+  moves: the captured cursor's clip is put back (larpcity/larp #1890 by Anon0ne).
+- **No mouse cursor over the picture when playing with a controller only** (`LARP_CONTROLS=pad`); the title bar
+  and borders keep theirs (larpcity/larp #1538 by vanya890).
+- **Launcher: picking the game checks its folder.** When `shaders.rpf` is not beside the chosen .exe (a wrong file
+  or a half-copied game) the launcher says so and asks before keeping it, instead of the game failing to start later
+  (after hawttawtyprincess's launcher 1.0.6/1.0.7 setup checks).
+- **Launcher: an Owned add-ons row to turn on DLC you own (store IDs)** (Advanced window; `LARP_OWNED`, or
+  settings.ini's `owned_addons`): store IDs of add-ons you own on your Xbox account, commas between (9PN4LLBR8RCH is
+  the Ultimate Edition Upgrade); words that are not store IDs (12 letters and digits) are dropped with a note. The log
+  lists every add-on the game asks about and which were granted (search `store:`), and the F10 About page shows them.
+  `LARP_OWNED_DURABLES` and `VICTORY_OWNED_DURABLES` are taken too (Bad3r, from larp-linux 8c32f20).
+- **Keyboard and mouse: the full default key layout (every situation: on foot, aiming, driving, flying,
+  phone, menus...).** The owner's keymap is the default, whole, and the package ships it as `controls.ini`: each
+  situation has its own keys ([foot], [aim], [vehicle], [aircraft], [tab_menu], [menu], [minigame] and more) and
+  [general] works in all of them. larp tells on foot, aiming, driving, flying, the weapon wheel and menus apart
+  (the phone, bicycles, swimming and parachutes not yet: those use the on-foot or driving keys); U switches to the
+  minigame keys. Combinations like `Shift+WheelUp` work; `tap` and `long` on one key (Ctrl: crouch / rest) are told
+  apart. An older `controls.ini` still works (its keys bind on foot, in general and in menus). The launcher's mouse
+  rows now win over `controls.ini`'s sensitivity and invert.
 
 ## 1.2.3 (2026-12-07)
 **Against 1.2.2 on the same bench** (Jason's house, continuous pans, 1440p DLSS Quality + Ray Reconstruction, RT on,
