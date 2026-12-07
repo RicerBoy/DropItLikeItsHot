@@ -3282,7 +3282,7 @@ fn lock_written(resource: crate::object::This, mode: u8, flagged: bool, wrote: b
 /// memory is zeroed and goes up whole into its host copy ahead of the next
 /// submission's lists, as at a lock that writes it ([`lock_written`]); a
 /// host copy made later is filled from it. The bytes zeroed, or why none
-/// were. (DelusionFix v1.6.0, GPL-3.0; `LARP_WATER_CLEAR=1`.)
+/// were. (DelusionFix v1.6.0, GPL-3.0; `LARP_WATER_CLEAR`, on by default.)
 pub fn zeroed(resource: usize) -> Result<u64, &'static str> {
     // A lock mode that writes (not `READ_LOCK`).
     const WRITE_LOCK: u8 = 2;

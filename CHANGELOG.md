@@ -34,7 +34,8 @@
   0x001ABC0F is a heap size, not a flag. It is now 2048 MiB on cards with 12 GB or more and 1024 MiB below (as
   larpcity's `nv-profile --mb`); a larger size set on purpose is kept, and the 1536 / 3072 MiB that earlier builds
   made by OR-ing 1024 MiB into an existing value are put right.
-- **Picture A/B switches for player reports on 1.2.3, off by default:** `LARP_WATER_CLEAR=1` zeroes the shallow-water
+- **Blocky shoreline water fixed, on by default** (`LARP_WATER_CLEAR=0` turns it off; picture clean and speed unchanged
+  in four interleaved porch runs). **Picture switches for player reports on 1.2.3:** `LARP_WATER_CLEAR` zeroes the shallow-water
   simulation's targets (water set A) on the card where the title clears them through CPU pointers that here reach
   only readback buffers; they kept whatever their memory held, and the simulation around the player and near the
   shore started from that (DelusionFix v1.6.0, the clear by larp-dan). `LARP_NO_VIGNETTE=tint` leaves out the

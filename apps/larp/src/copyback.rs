@@ -17,7 +17,7 @@
 //!   CPU pointer;
 //! - `tex_water_targets_a_clear_cpu_q`: set A's ten targets zeroed through
 //!   their pointers; replaced by nothing, a buffer is zeros until its first
-//!   copy (with `LARP_WATER_CLEAR=1`, the card's textures zeroed instead);
+//!   copy (with `LARP_WATER_CLEAR`, on by default, the card's textures zeroed instead);
 //! - `tex_water_query_item_create`: a water query item, whose target has
 //!   its buffer from its making (the step below reads it two calls after
 //!   the first dispatch into it);
@@ -277,12 +277,14 @@ const SET_A_TARGETS: usize = 10;
 /// set A was last cleared, oldest first; filled only with [`water_clear`].
 static MADE_TARGETS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
-/// `LARP_WATER_CLEAR=1` (off by default until a picture A/B): set A is
-/// zeroed on the card ([`targets_a_clear`]). DelusionFix v1.6.0 (by
+/// `LARP_WATER_CLEAR` (on by default since 1.2.4, `0` turns it off): set A
+/// is zeroed on the card ([`targets_a_clear`]). DelusionFix v1.6.0 (by
 /// DelusionalWizard, the clear by larp-dan; GPL-3.0), on by default there.
+/// Porch A/B (PERF-WC-*): picture clean, speed unchanged (35.4 against 34.6
+/// fps over three and four runs).
 fn water_clear() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_WATER_CLEAR").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("LARP_WATER_CLEAR").is_none_or(|v| v != "0"))
 }
 
 /// In place of `tex_water_targets_a_clear_cpu_q()` 0x145EBEA10. The title
