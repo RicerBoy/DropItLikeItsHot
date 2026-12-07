@@ -20,6 +20,7 @@ mod shader;
 mod subrender;
 mod tintfix;
 mod translate;
+mod ziplogs;
 
 use std::path::PathBuf;
 
@@ -140,6 +141,10 @@ enum Command {
     /// (`larp-gpu` `nvprofile.rs`). Exit code 0 set, 1 failed, 2 needs
     /// administrator rights, 3 nothing to do here.
     Nvprofile,
+    /// Put the newest logs, the game's settings.ini and crash notes and the
+    /// launcher's settings into one .zip for a bug report, the Windows user
+    /// name taken out of every path (`ziplogs.rs`).
+    ZipLogs,
     /// Make the game's pipelines before play, outside the game: translate
     /// the shaders in the given files (the game's shaders.rpf, its exe and
     /// DLLs) and create every pipeline earlier runs listed, on every
@@ -230,6 +235,7 @@ fn main() -> Result<()> {
         }
         Command::Config => show_config(),
         Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
+        Command::ZipLogs => ziplogs::run(),
         Command::Precompile { paths, used_only, if_needed, jobs } => precompile::run(paths, used_only, if_needed, jobs),
     }
 }

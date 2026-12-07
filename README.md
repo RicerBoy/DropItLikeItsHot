@@ -273,6 +273,14 @@ launcher now has rows for them).
 - `LARP_TRAINER=1`: shares a page with a Z-ROX mod menu so the pad's D-pad, A, B,
   LB and RB move the menu, not the game, while it is open (needs a mod loader).
 
+## Logs for a bug report
+
+`larp zip-logs` puts the newest logs (`LARP_LOG_DIR`, the launcher's `%LOCALAPPDATA%\larp-launcher\logs`, the
+program's own `logs`; eight from each), the game's `settings.ini` and `crashes.log` (under `LARP_DATA_DIR`), the
+launcher's `launcher.ini` and the `.ini` files beside larp.exe into one `larp-logs-<time>.zip` in the first logs
+folder, with the Windows user name taken out of every `C:\Users\<name>` path (any case, either slash). UTF-16 logs
+are read too. From cuddlyblanket/larp-frontier (`apps/larp/src/ziplogs.rs`).
+
 ## Memory speed line
 
 At the start larp reads the memory modules' rated and configured speeds (SMBIOS, read-only, no administrator
