@@ -13,6 +13,13 @@
   and `LARP_AMD_GLASS_PREPASS=1` (AMD crash) now need `LARP_DEV=1`; out-of-range variables are held to their range;
   frame generation is off while the upscaler is off; DLSS, DLSS/Skodar frame generation and Reflex choices are not
   offered on cards without them; memory budgets under 1536 MB or above the card's memory are corrected.
+- **Any resolution:** `resolution` is now in settings.ini, the F10 Display page and the launcher (Auto, larp's
+  sizes, the display's modes, Custom). `auto` (larp.exe's default) is the display's desktop size; any WxH from
+  1280x720 to 8K works, with 16:10, 21:9, 32:9, 5K and 8K listed; odd sides are rounded to a multiple of 8, 4:3 and
+  5:4 shown as 16:9 with bars, and every size but the game's own five becomes a native display mode. Above 4K the
+  render size stays within 4K's pixels. The back-buffer pool has one owner, sized per output (no more "back-buffer
+  pool size not patched" warning). Shorthands (`1440p`, `4k`) after TrinityForever15; every custom size native after
+  Tom Stefanou; the indirect split's tests from Testarossa. See README, Resolutions.
 - **Crash fix: lower resolutions no longer end the game at start** (a breakpoint, 0x80000003, at title+0x247af2d,
   seen in a player's crash log): the title's back-buffer pool breaks when smaller back buffers leave more than 2 MiB
   of it unused; that check is removed and the pool raised to 192 MiB (Bad3r, from larp-linux 9a1a24e).

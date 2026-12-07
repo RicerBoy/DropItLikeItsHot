@@ -200,13 +200,12 @@ here changes a 16:9 output on a 16:9 monitor.
 - A 16:9 output on a monitor of another shape (a borderless window over a 21:9,
   32:9 or 16:10 monitor) is drawn with black bars instead of stretched, and the
   F10 menu and corner panels keep their shape. `LARP_STRETCH=1` stretches as before.
-- `LARP_RESOLUTION` (launcher: Resolution) also takes `2560x1080`, `3440x1440`,
-  `5120x1440` or any `WxH` wider than 16:9 (720 to 4320 lines, at most 16384
-  wide; `LARP_NATIVE_OUTPUT` / `LARP_NATIVE_SIZE` win over it). On the retail
-  build (1.0.2.1) such a size becomes the game's own display mode: the world
-  is rendered at that shape, the HUD and menus stay a centered 16:9. Use it with
-  the window borderless on a monitor of that size (launcher: Window). Another
-  build stops at start with "unsupported build for native ultrawide output".
+- The output size is the `resolution` option: see "Resolutions" below. Any size
+  but the game's own five 16:9 modes becomes the game's own display mode on the
+  retail build (1.0.2.1): the world is rendered at that shape, the HUD and menus
+  stay a centered 16:9. Use it with the window borderless on a monitor of that
+  size (launcher: Window). On another build such a size is not made native (a
+  warning in the log) and the game takes its nearest own mode.
 - `hud_placement` (`centered` | `screen edges`, `LARP_HUD_PLACEMENT`) and
   `hud_scale` (`50%` to `150%`, `LARP_HUD_SCALE`), live in the F10 menu and in
   the launcher: with such an output, the radar goes to the screen's left edge
@@ -216,6 +215,35 @@ here changes a 16:9 output on a 16:9 monitor.
   as Alt+Enter does (for scripts; the launcher's Window row does the same).
   `fullscreen` is taken as borderless (exclusive full screen shows nothing with
   this swap chain).
+
+## Resolutions
+
+`resolution` (settings.ini, the F10 menu's Display page, the launcher's
+Resolution; `LARP_RESOLUTION` wins over the file) takes:
+
+- `auto`, the default for larp.exe on its own: the main display's desktop size.
+  The launcher's default stays 2560x1440; it offers Auto, larp's sizes, the
+  display's own modes and Custom (a WxH typed in).
+- Any `WxH` from 1280x720 to 8K's pixels (7680x4320) and up to 16384 wide, or a
+  shorthand: `720p`, `936p`, `1080p`, `1200p`, `1440p`, `1600p`, `4k`/`2160p`,
+  `5k`, `8k`. Listed: 16:9 (1280x720 to 7680x4320), 16:10 (1920x1200,
+  2560x1600, 3840x2400), 21:9 (2560x1080, 3440x1440, 3840x1600, 5120x2160) and
+  32:9 (3840x1080, 5120x1440, 7680x2160), plus the display's modes.
+- Each side is rounded down to a multiple of 8 (as all the game's own modes are):
+  1366x768 runs as 1360x768, 1600x900 as 1600x896. The log says so.
+- Narrower than 16:10 (4:3, 5:4): the 16:9 size of that width with black bars
+  above and below (1600x1200 runs as 1600x896); the game is drawn for 16:9 and
+  wider. 16:10 runs natively, its HUD a 16:9 fitted to the width.
+- Above 4K's pixels (5K, 8K, 7680x2160, 3840x2400) the game renders at most 4K's
+  pixels and DLSS or FSR upscales to the output: 5120x2880 at DLAA renders at 75%
+  a side, 8K at 50%. The limit is the 32,767 16x16 tiles of render size that the
+  game's indirect dispatches hold (`indirect::SPLIT`). Untested in game.
+- A size the layer cannot use (`banana`, `800x600`) is reported in the log and
+  auto is used: the resolution never stops the game from starting.
+- It is read at the start: an F10 change takes effect at the next start.
+
+The back-buffer pool (`apps/larp` hooks `backbuffer_pool`) is sized for the
+run's output: 192 MiB up to 4K, 270 MiB at 5120x2880, 480 MiB at 8K.
 
 ## First person, intro and movies
 

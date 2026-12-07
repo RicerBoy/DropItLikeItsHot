@@ -39,6 +39,33 @@ namespace Larp
         [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint message, IntPtr wparam, IntPtr lparam);
     }
 
+    // The main display's modes (EnumDisplaySettings), for the Resolution list.
+    static class Display
+    {
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct DevMode
+        {
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DeviceName;
+            public short SpecVersion, DriverVersion, Size, DriverExtra;
+            public int Fields, PositionX, PositionY, Orientation, FixedOutput;
+            public short Color, Duplex, YResolution, TTOption, Collate;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string FormName;
+            public short LogPixels;
+            public int BitsPerPel, PelsWidth, PelsHeight, Flags, Frequency, IcmMethod, IcmIntent, MediaType, DitherType, Reserved1, Reserved2, PanningWidth, PanningHeight;
+        }
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettings(string device, int mode, ref DevMode m);
+
+        // Every mode's size, "WxH", as Windows lists them (repeats included).
+        public static List<string> Modes()
+        {
+            List<string> sizes = new List<string>();
+            DevMode m = new DevMode();
+            m.Size = (short)Marshal.SizeOf(typeof(DevMode));
+            for (int n = 0; n < 1000 && EnumDisplaySettings(null, n, ref m); n++) sizes.Add(m.PelsWidth + "x" + m.PelsHeight);
+            return sizes;
+        }
+    }
+
     // What the PC has, for the low-RAM / small-card warning and the Low-end preset.
     static class Machine
     {
@@ -299,6 +326,7 @@ namespace Larp
         // (crates\larp-gpu\src\dlss.rs render_size: each side to the nearest 16 pixels, not above the output).
         public static string[] QualityNames(string resolution)
         {
+            resolution = Resolved(resolution);
             string[] names = { "DLAA", "Ultra quality", "Quality", "Balanced", "Performance", "Ultra performance" };
             double[] scales = { 1, 0.77, 2.0 / 3, 0.58, 0.5, 1.0 / 3 };
             for (int n = 0; n < names.Length; n++)
@@ -311,12 +339,82 @@ namespace Larp
             return names;
         }
 
-        // "21:9" or "32:9" for a size wider than 16:9 (ultrawide), null for the others.
+        // "16:10", "21:9", "32:9" or "48:9" for a size not 16:9, null for 16:9.
         public static string Shape(string size)
         {
             string[] side = size.Split('x');
             double wide = double.Parse(side[0]) / double.Parse(side[1]);
-            return wide <= 16.0 / 9 + 0.01 ? null : wide > 3 ? "32:9" : "21:9";
+            return Math.Abs(wide - 1.6) < 0.05 ? "16:10" : wide <= 16.0 / 9 + 0.01 ? null : wide > 4 ? "48:9" : wide > 3 ? "32:9" : "21:9";
+        }
+
+        // `text` ("WxH") as larp takes it (crates\larp-hle\src\settings\resolution.rs fit): narrower than 16:10
+        // made 16:9 of its width, each side down to a multiple of 8, 1280x720 up to 8K's pixels and 16384 wide;
+        // null if it is not such a size.
+        public static string FitSize(string text)
+        {
+            string[] side = (text ?? "").ToLowerInvariant().Replace('*', 'x').Split('x');
+            int w, h;
+            if (side.Length != 2 || !int.TryParse(side[0].Trim(), out w) || !int.TryParse(side[1].Trim(), out h) || w <= 0 || h <= 0) return null;
+            if ((long)w * 10 < (long)h * 16) h = w * 9 / 16;
+            w -= w % 8; h -= h % 8;
+            return w < 1280 || h < 720 || w > 16384 || (long)w * h > 7680L * 4320 ? null : w + "x" + h;
+        }
+
+        // The main display's size as larp's auto takes it (2560x1440 where it is not one).
+        public static string Own()
+        {
+            return FitSize(Screen.PrimaryScreen.Bounds.Width + "x" + Screen.PrimaryScreen.Bounds.Height) ?? "2560x1440";
+        }
+
+        // A Resolution row's value as a size: auto is the main display's.
+        public static string Resolved(string value)
+        {
+            return value == "auto" ? Own() : FitSize(value) ?? "2560x1440";
+        }
+
+        // `sizes` as larp takes them, each once, largest first.
+        public static List<string> Listed(IEnumerable<string> sizes)
+        {
+            List<string> out_ = new List<string>();
+            foreach (string v in sizes) { string f = FitSize(v); if (f != null && !out_.Contains(f)) out_.Add(f); }
+            Func<string, long> pixels = v => long.Parse(v.Split('x')[0]) * long.Parse(v.Split('x')[1]);
+            out_.Sort((a, b) => pixels(a) != pixels(b) ? pixels(b).CompareTo(pixels(a)) : int.Parse(b.Split('x')[0]).CompareTo(int.Parse(a.Split('x')[0])));
+            return out_;
+        }
+
+        // A size typed in, for the Resolution row's Custom (null: cancelled).
+        static string AskSize(string current)
+        {
+            using (Form f = new ScaledForm())
+            {
+                f.Text = "Custom resolution";
+                f.FormBorderStyle = FormBorderStyle.FixedDialog;
+                f.MaximizeBox = false; f.MinimizeBox = false; f.ShowInTaskbar = false;
+                f.StartPosition = FormStartPosition.CenterParent;
+                f.BackColor = Theme.Back;
+                f.AutoScaleMode = AutoScaleMode.None;
+                f.ClientSize = new Size(360, 132);
+                Label said = Theme.Label("Width x height, for example 3440x1440. Odd sides are rounded down to a multiple of 8.", Theme.Small, Theme.Dim);
+                said.SetBounds(16, 12, 328, 34);
+                said.AutoSize = false;
+                FieldBox field = new FieldBox(false);
+                field.SetBounds(16, 50, 328, 28);
+                field.Box.Text = current;
+                Button ok = Theme.Button("OK", true), cancel = Theme.Button("Cancel", false);
+                ok.SetBounds(172, 90, 84, 32);
+                cancel.SetBounds(260, 90, 84, 32);
+                string got = null;
+                ok.Click += delegate
+                {
+                    got = FitSize(field.Box.Text);
+                    if (got != null) { f.DialogResult = DialogResult.OK; f.Close(); }
+                    else said.Text = "Not a size larp takes: 1280x720 up to 7680x4320 (8K's pixels).";
+                };
+                cancel.Click += delegate { f.Close(); };
+                f.AcceptButton = ok; f.CancelButton = cancel;
+                f.Controls.AddRange(new Control[] { said, field, ok, cancel });
+                return f.ShowDialog() == DialogResult.OK ? got : null;
+            }
         }
 
         // Every row. A new one is one entry here: its group says where it is shown, Ini or Env where larp
@@ -332,23 +430,26 @@ namespace Larp
                 screens.Add(all[n].DeviceName);
                 screenNames.Add(string.Format("{0}: {1}x{2} at {3},{4}{5}", n + 1, b.Width, b.Height, b.X, b.Y, all[n].Primary ? " (main)" : ""));
             }
-            // larp's 16:9 sizes, then the 21:9 and 32:9 ones and the size of a monitor here that is wider than
-            // 16:9 (up to 1600 lines: never 4K); the main display's own size first.
-            string own = Screen.PrimaryScreen.Bounds.Width + "x" + Screen.PrimaryScreen.Bounds.Height;
-            List<string> sizes = new List<string>(new string[] { "2560x1440", "3840x2160", "1920x1080", "1664x936", "1280x720", "2560x1080", "3440x1440", "5120x1440" });
-            foreach (Screen screen in all)
-            {
-                Rectangle b = screen.Bounds;
-                if (Shape(b.Width + "x" + b.Height) != null && b.Height >= 720 && b.Height <= 1600 && !sizes.Contains(b.Width + "x" + b.Height)) sizes.Add(b.Width + "x" + b.Height);
-            }
-            if (sizes.Remove(own)) sizes.Insert(0, own);
+            // Auto (the main display's size), larp's sizes (16:9, 16:10, 21:9, 32:9, 5K and 8K), the main display's
+            // own modes and every monitor's size, largest first, then Custom (a size typed in).
+            string own = Own();
+            List<string> known = new List<string>(new string[] { "7680x4320", "7680x2160", "5120x2880", "5120x2160", "3840x2400", "3840x2160", "5120x1440", "3840x1600", "3440x1440",
+                "2560x1600", "3840x1080", "2560x1440", "2560x1080", "1920x1200", "1920x1080", "1664x936", "1280x720" });
+            known.AddRange(Display.Modes());
+            foreach (Screen screen in all) known.Add(screen.Bounds.Width + "x" + screen.Bounds.Height);
+            List<string> sizes = Listed(known);
+            sizes.Insert(0, "auto");
+            sizes.Add("custom");
+            List<string> sizeNames = sizes.ConvertAll(v => v == "auto" ? "Auto (this display, " + own + ")" : v == "custom" ? "Custom size..." : v);
             const string f10 = " Also in the game's F10 menu: a change made there shows here.";
             List<Opt> list = new List<Opt>();
 
             // ---- the main window: Game ----
-            Opt resolution = new Opt(Group.Main, "resolution", "Resolution", "2560x1440", sizes.ToArray(), sizes.ToArray(),
-                "The game's output size: its window and everything sized from it. The game takes it once, at its start, so it is set here and not in the F10 menu. A 21:9 or 32:9 size is for an ultrawide monitor of that size with Borderless fullscreen; the HUD stays a centered 16:9 (the HUD rows in Advanced move the radar). A 16:9 size on a wider monitor is shown with black bars at the sides.")
-                { Env = "LARP_RESOLUTION", Tags = sizes.ConvertAll(v => v != own ? Shape(v) : Shape(v) == null ? "this display" : Shape(v) + ", this display").ToArray() };
+            Opt resolution = new Opt(Group.Main, "resolution", "Resolution", "2560x1440", sizes.ToArray(), sizeNames.ToArray(),
+                "The game's output size: its window and everything sized from it. Auto is the main display's size. Any size from 1280x720 to 8K works (Custom: type one); odd sides are rounded down to a multiple of 8, and a 4:3 or 5:4 size is shown as 16:9 with bars. The game takes it at its start: a change (here or in F10) is used at the next Play. A 21:9 or 32:9 size is for an ultrawide monitor with Borderless fullscreen; the HUD stays a centered 16:9 (the HUD rows in Advanced move the radar). Above 4K the game renders at most 4K's pixels and the upscaler fills the rest." + f10)
+                { Ini = "resolution", Takes = v => v != null && FitSize(v) == v, Custom = AskSize,
+                  Tags = sizes.ConvertAll(v => v == "auto" || v == "custom" ? null : v != own ? Shape(v) : Shape(v) == null ? "this display" : Shape(v) + ", this display").ToArray() };
+            resolution.NamesFor = s => { string[] n = (string[])sizeNames.ToArray(); if (Array.IndexOf(sizes.ToArray(), resolution.Of(s)) < 0) n[n.Length - 1] = "Custom: " + resolution.Of(s); return n; };
             list.Add(resolution);
             list.Add(new Opt(Group.Main, "window", "Display mode", "borderless",
                 new string[] { "borderless", "window" },
@@ -639,8 +740,8 @@ namespace Larp
             foreach (Opt o in opts)
             {
                 string v;
-                if (o.Ini == null || !file.TryGetValue(o.Ini, out v) || Array.IndexOf(o.Values, v) < 0) continue;
-                if (first && Array.IndexOf(o.Values, s.Get(o.Key, "")) >= 0) continue;
+                if (o.Ini == null || !file.TryGetValue(o.Ini, out v) || !o.Has(v)) continue;
+                if (first && o.Has(s.Get(o.Key, ""))) continue;
                 s.Set(o.Key, v);
             }
             // A row over several keys: the value whose texts the file holds (a key it lacks is default), else custom.

@@ -1,4 +1,4 @@
-// The launcher's look and its settings file, taken over from DILIH's launcher (DropItLikeItsHot,
+﻿// The launcher's look and its settings file, taken over from DILIH's launcher (DropItLikeItsHot,
 // launcher\Launcher.cs: the theme, the custom-drawn controls, the options rows and launcher.ini) with
 // only the names of DILIH and its switches taken out. Launcher.cs is what is larp's.
 using System;
@@ -137,6 +137,8 @@ namespace Larp
         public string[] Notes;  // a line about each value, shown in the open list (null, or a null entry: none)
         public string[] Tags;   // a word beside each value ("RTX 50"); a list also tags the default (null: none)
         public Func<Store, string[]> NamesFor;   // names that depend on another row's value (null: Names stay)
+        public Func<string, bool> Takes;   // a value outside Values the row also keeps (resolution's own WxH; null: none)
+        public Func<string, string> Custom;   // asks for such a value when "custom" is picked: the new one, or null (kept)
         public Opt(Group group, string key, string label, string otherwise, string[] values, string[] names, string hint)
         {
             Group = group; Key = key; Label = label; Otherwise = otherwise; Values = values; Names = names; Hint = hint;
@@ -147,7 +149,13 @@ namespace Larp
         // a run gets both come from here.
         public string Of(Store s)
         {
-            return Array.IndexOf(Values, s.Get(Key, Otherwise)) < 0 ? Otherwise : s.Get(Key, Otherwise);
+            return Has(s.Get(Key, Otherwise)) ? s.Get(Key, Otherwise) : Otherwise;
+        }
+
+        // Whether the row keeps `v`: one of its values, or one it Takes.
+        public bool Has(string v)
+        {
+            return Array.IndexOf(Values, v) >= 0 || (Takes != null && Takes(v));
         }
     }
 
@@ -973,7 +981,8 @@ namespace Larp
             {
                 IPick pick = picks[o.Key];
                 if (o.NamesFor != null) o.Names = o.NamesFor(store);
-                pick.Picked = Array.IndexOf(o.Values, o.Of(store));
+                int at = Array.IndexOf(o.Values, o.Of(store));
+                pick.Picked = at < 0 && o.Custom != null ? Array.IndexOf(o.Values, "custom") : at;
                 ((Control)pick).Invalidate();
             }
             filling = false;
@@ -982,7 +991,13 @@ namespace Larp
         void OnPick(Opt o, int at)
         {
             if (filling || at < 0) return;
-            store.Set(o.Key, o.Values[at]);
+            string v = o.Values[at];
+            if (v == "custom" && o.Custom != null)
+            {
+                v = o.Custom(o.Of(store));
+                if (v == null) { Fill(); return; }
+            }
+            store.Set(o.Key, v);
             store.Save();
             help.Set(o.Label, o.Hint);
             changed();
