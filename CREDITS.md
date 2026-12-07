@@ -326,3 +326,5 @@ For 1.2.4 (branch `next/1.2.4`):
 From cuddlyblanket/larp-frontier (github.com/cuddlyblanket/larp-frontier, GPL-3.0-or-later), for 1.2.4 (branch
 `port/frontier`), each ported by hand:
 - dddba1532: `LARP_UPSCALER_SCALE` by a mode's name (`crates/larp-hle/src/settings.rs` `choice_named`).
+- 9f414d87d, in part: short key taps kept until read (`crates/larp-hle/src/modules/gameinput/taps.rs`), itself from
+  gamingwithhomie's larp 1.1.8 (`gameinput/taps.rs`, GPL-3.0).

@@ -126,6 +126,10 @@ its look, the mouse is the right stick as before.
 `controls.ini` wins over the variables (the launcher's Mouse rows are
 variables). With `bindings.ini` the 1:1 look is `NativeAim` there, as before.
 
+**Short taps** (with `bindings.ini`): a key or mouse button pressed and let go between two of the title's
+frames stays pressed until the title reads the pad once (at most 100 ms), so a quick tap is no longer missed
+(gamingwithhomie's larp 1.1.8 `taps.rs`, by way of cuddlyblanket/larp-frontier). `LARP_KEY_TAPS=0` turns it off.
+
 The default keys are the owner's keymap (another larp build's F11 key mapper,
 preset 6; its on-foot, general and menu keys):
 

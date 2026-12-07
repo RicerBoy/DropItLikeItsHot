@@ -46,6 +46,7 @@ mod playstation;
 mod script;
 mod sdl;
 mod stats;
+mod taps;
 
 /// The keys the key-cap prompts show for each pad control: `controls.ini`'s (or
 /// its defaults), unless pads only (`LARP_CONTROLS=pad`) or Darner's
@@ -633,6 +634,8 @@ struct State {
     pending: Vec<Event>,
     /// Device callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
+    /// Key and mouse-button taps kept until the title reads the pad ([`taps`]).
+    taps: taps::Taps,
 }
 
 pub struct Hub {
@@ -684,6 +687,7 @@ impl Hub {
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
+                taps: Default::default(),
             }),
             returned: Condvar::new(),
         }));
@@ -816,6 +820,8 @@ impl State {
             None if HOST_PAD_USED.load(Ordering::Relaxed) => PadState::default(),
             None => fallback(&keys),
         };
+        // A tap shorter than a title frame stays pressed until the title reads it (`taps`).
+        let typed = self.taps.poll(typed, taps::on() && mnk::enabled(), now);
         self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -948,7 +954,7 @@ extern "system" fn current_reading(
 ) -> HRESULT {
     let hub = hub(this);
     stats::call(stats::Call::Current, hub.index(device));
-    let state = hub.state();
+    let mut state = hub.state();
     let newest = |i: usize| {
         state.slots[i]
             .history
@@ -974,7 +980,18 @@ extern "system" fn current_reading(
         "input: current reading"
     );
     counted(&state, hub.index(device), found, true);
-    hand(out, found)
+    let seen = found.and_then(|r| match r.value {
+        Value::Pad(p) => Some(p),
+        _ => None,
+    });
+    let result = hand(out, found);
+    // The taps this reading showed are done (`taps`).
+    if result == S_OK
+        && let Some(pad) = seen
+    {
+        state.taps.read(pad);
+    }
+    result
 }
 
 /// Counts what a reading call on `device` answers (`stats`).

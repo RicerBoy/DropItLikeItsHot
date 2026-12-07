@@ -107,6 +107,9 @@ it changes speed or behaviour:
 
 From cuddlyblanket/larp-frontier (GPL-3.0-or-later), ported by hand, each off by default where it changes behaviour:
 - `LARP_UPSCALER_SCALE` takes a mode's name too: `quality`, `balanced`, `performance`, `ultra_performance`, `dlaa`.
+- **Short key taps no longer missed** (with `bindings.ini`): a key or mouse button pressed and let go between two of
+  the title's frames stays pressed until the title reads the pad (at most 100 ms). On; `LARP_KEY_TAPS=0` turns it off.
+  From gamingwithhomie's larp 1.1.8, by way of larp-frontier.
 
 ## 1.2.3 (2026-12-07)
 **Against 1.2.2 on the same bench** (Jason's house, continuous pans, 1440p DLSS Quality + Ray Reconstruction, RT on,
