@@ -330,3 +330,6 @@ Quality-of-life ports for 1.2.4 (branch `feat/qol-124`), each GPL-3.0-or-later l
 - larpcity/larp #1871 by reqlay (head 35c5dee85): first-person field of view (`crates/larp-hle/src/firstperson.rs`
   `install_fov`, `crates/larp-game/src/hooks.rs` `FirstPerson::finalize`). Adapted: one value, no vehicle row; the
   option is `Target::Extra(Extra::FirstPersonFov)`.
+- larpcity/larp #613 by muhammed-aksoy (head 2f72d3bad): Exit Game (`crates/larp-hle/src/exitgame.rs`, the call in
+  `crates/larp-hle/src/modules/dstorage.rs` `unpack`). Adapted: off by default behind `exit_game`, the build hash
+  checked, the binding patched only once the slot is ours.

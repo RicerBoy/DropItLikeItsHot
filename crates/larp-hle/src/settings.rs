@@ -241,7 +241,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if ["game", "title", "default", "off", "0"].iter().any(|w| t.eq_ignore_ascii_case(w)) => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (70.0..=120.0).contains(v)),
         },
-        Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
+        Target::NvapiCvv | Target::Extra(Extra::ExitGame) => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
@@ -301,7 +301,7 @@ fn ours(target: Target, value: Option<f64>) {
             }
         }
         // Read at the start ([`chosen`]).
-        Target::Pad(_) | Target::Field { .. } | Target::OutputSize { .. } => {}
+        Target::Pad(_) | Target::Extra(Extra::ExitGame) | Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
 

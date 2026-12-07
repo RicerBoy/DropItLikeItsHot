@@ -113,6 +113,10 @@ it changes speed or behaviour:
 - **First-person field of view** (F10 Display page, `first_person_fov`, `LARP_FIRST_PERSON_FOV`): 70 to 120
   degrees (at 16:9; wider screens see more at the sides), changed at once; aiming and sprinting still zoom as the game
   zooms. Default: the game's own. Game build 1.0.2.1 only (larpcity/larp #1871 by reqlay).
+- **Exit Game in the pause menu** (F10 Display page, `exit_game`, `LARP_EXIT_GAME=1`; off by default, taken at
+  the next start): Pause, Game shows the game's own Exit item; after its Quit Game warning the game closes to the
+  desktop like the window's close button (saved pipeline cache and all) instead of loading the last save. Game build
+  1.0.2.1 only (larpcity/larp #613 by muhammed-aksoy).
 
 ## 1.2.3 (2026-12-07)
 **Against 1.2.2 on the same bench** (Jason's house, continuous pans, 1440p DLSS Quality + Ray Reconstruction, RT on,

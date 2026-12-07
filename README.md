@@ -237,6 +237,12 @@ Ported from other larp repositories (GPL-3.0-or-later), each credited in `CREDIT
   field of view the camera wrote, keeping the share aiming (down to 1/16) and sprinting (up to +35%) take of it. One
   value on foot and at the wheel (the PR's separate vehicle row is not ported). The hook is placed on build 1.0.2.1
   and does nothing at `game`.
+- Exit Game in the pause menu (larpcity/larp #613 by muhammed-aksoy): `exit_game` (F10 Display, RESTART;
+  `LARP_EXIT_GAME=1`), off by default. Slot 8 of `StateDispatchScriptEvent`'s vtable (its function and prologue
+  checked) ends the title for `EXIT_GAME` as the close button does (`lifecycle::end_title`); every other event goes to
+  the title. The item shows because DirectStorage reads of up to 64 KiB that hold its binding exactly
+  (`pause_menu.DataProvider.ExitGameVisible`) get `SavingAvailable` in its place (15 bytes in memory; nothing on
+  disk). With the option off neither is touched.
 
 ## HDR, exposure, button prompts, mod-menu hold
 
