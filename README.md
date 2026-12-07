@@ -105,11 +105,13 @@ pipeline folder) and does the work only when it is stale:
 - new pipelines the last session created or drew with (only the list is
   gone through then; the game's files are not read again).
 
-With nothing stale it answers within a second and no window shows. A first
-install makes the game's compute pipelines from its files (a compute pipeline
-is its shader alone); the graphics pipelines need the state a run records, so
-the first session makes those while it plays, and every Play after it makes
-them before the game starts.
+With nothing stale it answers in about 3 seconds (most of it making the
+D3D12 device the translation key depends on) and no window shows. A first
+install has no pipeline list yet, so only the translations are made; a
+pipeline needs the state a run records, so the first session makes its
+pipelines while it plays, and every Play after it makes them before the game
+starts. (The game's own files hold 52 compute programs, none of them one of
+the 2,682 the game creates, so none are made from the files.)
 
 The setting is Advanced > Prepare shaders and the F10 menu's Display page
 (`prepare_shaders` in settings.ini): auto (when needed, the default), on (a

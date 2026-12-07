@@ -107,7 +107,7 @@ namespace Larp
             p.BeginOutputReadLine(); p.BeginErrorReadLine();
             // Normal priority while the game is closed: every core is the precompile's.
             try { p.PriorityClass = ProcessPriorityClass.Normal; } catch (Exception) { }
-            form.ShowLater(owner, 900);
+            form.ShowLater(owner, 4000);
             return p;
         }
     }
@@ -166,7 +166,8 @@ namespace Larp
             };
         }
 
-        // Shown after `ms` if larp has not ended by then (an up-to-date cache never shows it).
+        // Shown after `ms` if larp has not ended by then: an up-to-date check (about 3 s, most of it making the D3D12
+        // device the translation key depends on) never shows it.
         public void ShowLater(Form owner, int ms)
         {
             later.Interval = ms;

@@ -17,10 +17,12 @@
 //! once when nothing changed, and goes through the list alone, without the
 //! game's files, when only the list grew ([`need`]).
 //!
-//! The game's compute programs are made into pipelines from its files too,
-//! without a list: a compute pipeline is its shader alone (the host's root
-//! signature is made from the translation), so a first install has them
-//! before its first run. Graphics pipelines need the state a run lists.
+//! A first install has no list, so only translations are made then: a
+//! graphics pipeline needs the state a run lists. Compute pipelines from the
+//! game's files were tried (a compute pipeline is its shader alone): of the
+//! 52 compute programs `larp precompile` finds in shaders.rpf, the exe and
+//! the DLLs, none is one of the 2,682 the title creates, so they were
+//! compiled for nothing (up to 9 s each) and are not made.
 
 use std::collections::HashSet;
 use std::io::Write;
@@ -82,18 +84,6 @@ fn larp_build() -> String {
     )
 }
 
-/// The compute programs among `containers`, as shaders.
-fn computes(containers: &[Vec<u8>]) -> Vec<Arc<super::Shader>> {
-    use larp_shader::{Container, DxilProgram, FourCC, ShaderKind};
-    let compute = |c: &[u8]| {
-        Container::parse(c)
-            .ok()
-            .and_then(|c| c.part(FourCC::DXIL).and_then(|p| DxilProgram::parse(p.data).ok()))
-            .is_some_and(|p| p.kind == ShaderKind::Compute)
-    };
-    containers.iter().filter(|c| compute(c.as_slice())).map(|c| super::shader("compute", c)).collect()
-}
-
 /// How a precompile ended.
 pub struct Done {
     /// Pipelines it went through; those compiled, and those passed over or
@@ -146,8 +136,7 @@ pub fn translate(containers: &[Vec<u8>], jobs: usize) -> usize {
 /// translator, larp, game files (`files`, their stamp), host folder and list
 /// were done already. `containers` gives the game's shader containers, read
 /// only when the translator, larp, the files or the host folder changed (or
-/// without `if_needed`): they are translated, and their compute programs
-/// made into pipelines.
+/// without `if_needed`), are translated.
 pub fn pipelines(
     used_only: bool,
     if_needed: bool,
@@ -167,20 +156,18 @@ pub fn pipelines(
     if need == Need::Nothing {
         return Ok(Done { pipelines: 0, compiled: 0, cached: 0, seconds: 0.0, up_to_date: true });
     }
-    let mut from_files = Vec::new();
     if need == Need::All {
         let containers = containers();
         if !containers.is_empty() {
             eprintln!("precompile: {} shader containers in the game's files", containers.len());
             let ok = translate(&containers, jobs);
-            from_files = computes(&containers);
-            eprintln!("precompile: {ok} of them translate; {} compute programs", from_files.len());
+            eprintln!("precompile: {ok} of them translate");
         }
     } else {
         eprintln!("precompile: only the list grew; the game's files are as at the last precompile");
     }
     if list.is_empty() {
-        eprintln!("precompile: no pipeline list yet (written by the first run of the game); compute pipelines only");
+        eprintln!("precompile: no pipeline list yet (written by the first run of the game); only translations were made");
     }
     let order = ordered(&list, &used, used_only);
     let bytes = super::created::container_bytes();
@@ -197,14 +184,6 @@ pub fn pipelines(
             todo.push(Arc::new(Pending::quad_of(&p)));
         }
         todo.push(p);
-    }
-    // The game's compute programs no run listed yet.
-    let listed: HashSet<String> = todo.iter().map(|p| p.key().to_owned()).collect();
-    for shader in from_files {
-        let p = Pending::new(vec![shader], None);
-        if !listed.contains(p.key()) {
-            todo.push(Arc::new(p));
-        }
     }
     drop(stored);
     drop(bytes);
