@@ -152,6 +152,10 @@ enum Command {
     /// launcher's settings into one .zip for a bug report, the Windows user
     /// name taken out of every path (`ziplogs.rs`).
     ZipLogs,
+    /// List the connected controllers and exit: a line for SDL3.dll (`sdl ...`
+    /// or `sdl missing ...`), then `pad <type> <source> <name>` for each pad.
+    /// The launcher's Controls page runs it; no game, no GPU.
+    Pads,
     /// Make the game's pipelines before play, outside the game: translate
     /// the shaders in the given files (the game's shaders.rpf, its exe and
     /// DLLs) and create every pipeline earlier runs listed, on every
@@ -247,6 +251,10 @@ fn main() -> Result<()> {
         Command::Config => show_config(),
         Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
         Command::ZipLogs => ziplogs::run(),
+        Command::Pads => {
+            larp_hle::modules::gameinput::list_pads().iter().for_each(|line| println!("{line}"));
+            Ok(())
+        }
         Command::Precompile { paths, used_only, if_needed, jobs } => precompile::run(paths, used_only, if_needed, jobs),
     }
 }

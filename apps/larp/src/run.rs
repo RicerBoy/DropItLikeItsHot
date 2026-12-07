@@ -163,14 +163,7 @@ pub fn run(
                 Err(refused) => println!("prompts        {label}: {refused}"),
             }
         }
-        let style = match asked.as_deref() {
-            Some("last" | "follow") => None,
-            Some("xbox") => None,
-            Some("playstation" | "ps" | "dualsense") => Some(Style::PlayStation),
-            Some("keys" | "keycaps" | "keyboard" | "kb") => Some(Style::KeyCaps),
-            _ if larp_hle::modules::gameinput::playstation_pad_present() => Some(Style::PlayStation),
-            _ => None,
-        };
+        let style = prompt_style(asked.as_deref(), larp_hle::modules::gameinput::playstation_pad_present);
         if let Some(style) = style
             && let Some(b) = build
         {
@@ -569,5 +562,37 @@ fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) {
     });
     if let Err(error) = started {
         eprintln!("LARP_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}");
+    }
+}
+
+/// The prompts' pictures for `button_prompts` / `LARP_PROMPTS` (lower case): `None` for the game's
+/// Xbox ones (and `last`, placed apart); auto (unset, `auto`, anything else) asks whether a
+/// PlayStation pad is connected.
+fn prompt_style(asked: Option<&str>, playstation: impl FnOnce() -> bool) -> Option<larp_game::prompts::Style> {
+    use larp_game::prompts::Style;
+    match asked {
+        Some("last" | "follow" | "xbox") => None,
+        Some("playstation" | "ps" | "dualsense") => Some(Style::PlayStation),
+        Some("keys" | "keycaps" | "keyboard" | "kb") => Some(Style::KeyCaps),
+        _ if playstation() => Some(Style::PlayStation),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::prompt_style;
+    use larp_game::prompts::Style;
+
+    #[test]
+    fn auto_follows_a_playstation_pad() {
+        assert_eq!(prompt_style(None, || true), Some(Style::PlayStation));
+        assert_eq!(prompt_style(Some("auto"), || true), Some(Style::PlayStation));
+        assert_eq!(prompt_style(None, || false), None);
+        assert_eq!(prompt_style(Some("xbox"), || true), None);
+        assert_eq!(prompt_style(Some("keys"), || true), Some(Style::KeyCaps));
+        assert_eq!(prompt_style(Some("playstation"), || false), Some(Style::PlayStation));
+        // `last` places its own hook.
+        assert_eq!(prompt_style(Some("last"), || true), None);
     }
 }
