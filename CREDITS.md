@@ -327,3 +327,6 @@ Quality-of-life ports for 1.2.4 (branch `feat/qol-124`), each GPL-3.0-or-later l
 - larpcity/larp #1010 by Geckomacabre (head c7b36fd18): photo mode's photos saved (`crates/larp-hle/src/modules/display.rs`
   `take_screenshot`, `crates/larp-gpu/src/capture.rs` `photo`). Adapted: the folder lookup lives in `capture.rs`; a
   photo reads the read-back buffer only to the last row's texels, as saved frames do here.
+- larpcity/larp #1871 by reqlay (head 35c5dee85): first-person field of view (`crates/larp-hle/src/firstperson.rs`
+  `install_fov`, `crates/larp-game/src/hooks.rs` `FirstPerson::finalize`). Adapted: one value, no vehicle row; the
+  option is `Target::Extra(Extra::FirstPersonFov)`.

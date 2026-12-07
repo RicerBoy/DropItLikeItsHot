@@ -231,6 +231,12 @@ Ported from other larp repositories (GPL-3.0-or-later), each credited in `CREDIT
   `photo_<date>_<time>_<ms>.png` in `larp photos` in the Pictures folder, or in `LARP_PHOTO_DIR`. 8-bit and 10-bit
   pictures; with HDR10 on, the photo holds the screen's PQ values (not tone mapped). The game's gallery does not
   list them.
+- First-person field of view (larpcity/larp #1871 by reqlay): `first_person_fov` (F10 Display, live;
+  `LARP_FIRST_PERSON_FOV`) `game` (default) or 70 to 120 in steps of 5, the horizontal field of view at 16:9 (Hor+).
+  A hook on the first-person camera's finalize routine (title+0x420C260, its prologue checked) rewrites the vertical
+  field of view the camera wrote, keeping the share aiming (down to 1/16) and sprinting (up to +35%) take of it. One
+  value on foot and at the wheel (the PR's separate vehicle row is not ported). The hook is placed on build 1.0.2.1
+  and does nothing at `game`.
 
 ## HDR, exposure, button prompts, mod-menu hold
 

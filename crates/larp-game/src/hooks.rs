@@ -2045,6 +2045,11 @@ const HOOKS: &[Hooks] = &[Hooks {
         select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
+        // push rsi; push rbx; sub rsp, 0x98 (larpcity/larp #1871 by reqlay).
+        finalize: Function { rva: 0x420_C260, entry: &[0x56, 0x53, 0x48, 0x81, 0xEC, 0x98, 0x00, 0x00, 0x00], rip_relative: &[] },
+        vfov_at: 0x70,
+        fov_mult_at: 0x4464,
+        zoom_x_at: 0x1B20,
     }),
     weather_fix: Some(WeatherFix {
         // CWeather::Update: push rsi; sub rsp, 50h.
@@ -2087,6 +2092,15 @@ pub struct FirstPerson {
     /// that holds the view mode, a u32 at `view_mode_at` in it.
     pub view_state: usize,
     pub view_mode_at: usize,
+    /// The first-person camera's finalize routine (`rcx` the camera), which
+    /// writes its vertical field of view, an f32 in degrees at `vfov_at`
+    /// (`first_person_fov`, larpcity/larp #1871 by reqlay).
+    pub finalize: Function,
+    pub vfov_at: usize,
+    /// The camera's field-of-view multiplier, an f32 (about 1 at hip fire).
+    pub fov_mult_at: usize,
+    /// Its horizontal zoom look scale, an f32 (about 1 unzoomed).
+    pub zoom_x_at: usize,
 }
 
 /// Story-driven season cycle and stale weather lock/hold fix (`larp_hle::weatherfix`,

@@ -110,6 +110,9 @@ it changes speed or behaviour:
   picture on screen is now saved as a full-size PNG (`photo_<date>_<time>.png`) in a `larp photos` folder in your
   Pictures folder (OneDrive's too); `LARP_PHOTO_DIR` names another folder. The game's own gallery does not list them
   (larpcity/larp #1010 by Geckomacabre).
+- **First-person field of view** (F10 Display page, `first_person_fov`, `LARP_FIRST_PERSON_FOV`): 70 to 120
+  degrees (at 16:9; wider screens see more at the sides), changed at once; aiming and sprinting still zoom as the game
+  zooms. Default: the game's own. Game build 1.0.2.1 only (larpcity/larp #1871 by reqlay).
 
 ## 1.2.3 (2026-12-07)
 **Against 1.2.2 on the same bench** (Jason's house, continuous pans, 1440p DLSS Quality + Ray Reconstruction, RT on,

@@ -74,6 +74,8 @@ pub enum Target {
     /// The pads (`larp_hle` gameinput, `apps/larp` prompts): read once at
     /// the start, by the text of the choice.
     Pad(PadPart),
+    /// Game options of the layer's own (`larp_hle`): [`Extra`].
+    Extra(Extra),
 }
 
 /// A setting of the performance panel.
@@ -98,6 +100,14 @@ pub enum PadPart {
     Triggers,
     /// A DualSense's lightbar (`LARP_DS_LIGHTBAR`).
     Lightbar,
+}
+
+/// A game option of the layer's own (QoL ports for 1.2.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Extra {
+    /// The first-person camera's horizontal field of view at 16:9, in
+    /// degrees (`larp_hle::firstperson`): 0 the game's own, 70 to 120.
+    FirstPersonFov,
 }
 
 impl Target {
@@ -127,6 +137,7 @@ impl Target {
             Target::Pad(PadPart::Prompts) => Some("PlayStation with a DualSense or DS4, else Xbox"),
             Target::Pad(PadPart::Triggers) => Some("on with a DualSense at the start"),
             Target::Pad(PadPart::Lightbar) => Some("magenta with a DualSense at the start"),
+            Target::Extra(Extra::FirstPersonFov) => Some("the game's"),
         }
     }
 
@@ -149,7 +160,8 @@ impl Target {
             | Target::NvapiCvv
             | Target::WeatherFix
             | Target::Perf(_)
-            | Target::Pad(_) => false,
+            | Target::Pad(_)
+            | Target::Extra(_) => false,
         }
     }
 }
@@ -285,6 +297,7 @@ impl Setting {
         match self.target {
             Target::Perf(_) => return Topic::PerfOverlay,
             Target::Pad(_) => return Topic::Controller,
+            Target::Extra(_) => return Topic::Display,
             _ => {}
         }
         match self.key {
@@ -539,6 +552,29 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_FIRST_PERSON"),
+    },
+    Setting {
+        key: "first_person_fov",
+        page: Page::Picture,
+        label: "First-person field of view",
+        about: "The first-person camera's horizontal field of view, in degrees at 16:9 (wider screens see more at the sides); aiming and sprinting zoom keep their share of it. game leaves the game's own. Game build 1.0.2.1 only (larpcity/larp #1871 by reqlay).",
+        target: Target::Extra(Extra::FirstPersonFov),
+        choices: &[
+            c("game", 0.0),
+            c("70", 70.0),
+            c("75", 75.0),
+            c("80", 80.0),
+            c("85", 85.0),
+            c("90", 90.0),
+            c("95", 95.0),
+            c("100", 100.0),
+            c("105", 105.0),
+            c("110", 110.0),
+            c("115", 115.0),
+            c("120", 120.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_FIRST_PERSON_FOV"),
     },
     Setting {
         key: "nvapi_cvv",
@@ -850,6 +886,7 @@ mod tests {
         assert_eq!(topic("reflex"), Topic::FrameGeneration);
         assert_eq!(topic("ds_triggers"), Topic::Controller);
         assert_eq!(topic("button_prompts"), Topic::Controller);
+        assert_eq!(topic("first_person_fov"), Topic::Display);
         for key in ["perf_position", "perf_size", "perf_layout", "perf_background"] {
             assert_eq!(topic(key), Topic::PerfOverlay);
         }

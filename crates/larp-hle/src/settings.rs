@@ -30,7 +30,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, Perf, SETTINGS, Setting, Target, When, size, size_of};
+use larp_game::settings::{BLOCK_SIZE, Extra, Kind, Perf, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use menu::{BACK, CONFIRM, DEFAULT, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input};
 
@@ -237,6 +237,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        Target::Extra(Extra::FirstPersonFov) => match text.trim() {
+            t if ["game", "title", "default", "off", "0"].iter().any(|w| t.eq_ignore_ascii_case(w)) => Some(0.0),
+            t => t.parse::<f64>().ok().filter(|v| (70.0..=120.0).contains(v)),
+        },
         Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
@@ -286,6 +290,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::WeatherFix => crate::weatherfix::set(value.is_none_or(|v| v >= 0.5)),
+        Target::Extra(Extra::FirstPersonFov) => crate::firstperson::set_fov(value.map(|v| v as f32)),
         Target::Perf(part) => {
             use larp_gpu::overlay::perf;
             match part {
@@ -314,6 +319,7 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::FirstPerson | Target::WeatherFix | Target::Field { .. } | Target::OutputSize { .. } | Target::Perf(_) | Target::Pad(_) => String::new(),
+        Target::Extra(_) => String::new(),
     }
 }
 
@@ -643,7 +649,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::NvapiCvv
             | Target::WeatherFix
             | Target::Perf(_)
-            | Target::Pad(_) => None,
+            | Target::Pad(_)
+            | Target::Extra(_) => None,
         }
     }
 }
@@ -677,7 +684,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::NvapiCvv
             | Target::WeatherFix
             | Target::Perf(_)
-            | Target::Pad(_) => {}
+            | Target::Pad(_)
+            | Target::Extra(_) => {}
         }
     }
 }
