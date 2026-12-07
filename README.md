@@ -508,6 +508,9 @@ fastest setup that still looked right in the tests (N12-sb-lo).
 - `LARP_INFLATE=fast` (off; 1.2.4): DirectStorage's zlib streams inflated by libdeflate in one call into the
   destination, instead of zlib-rs (about 7 ms of CPU a frame on the dstorage threads at Jason's porch). Same bytes, and
   the same failure for a damaged, short or too large stream.
+- `LARP_BIND_FAST=1` (off; 1.2.4): a bind that goes back to a pipeline its list already had skips telling the list the
+  pipeline's name and keeping it and its root signature again (each was a lock and a search, at every change of
+  pipeline). What the list ends up with is the same.
 
 ## Memory watch (1.2.4)
 

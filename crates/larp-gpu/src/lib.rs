@@ -75,6 +75,7 @@ mod copystat;
 mod cpusample;
 pub mod descriptor;
 pub mod device;
+mod bindfast;
 mod draw;
 mod perf_flags;
 pub mod dxgi;
