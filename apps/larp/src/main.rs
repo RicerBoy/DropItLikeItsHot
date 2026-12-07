@@ -9,7 +9,13 @@ mod copyback;
 mod heap_events;
 mod hooks;
 mod host_name;
+// The icon is made by build.rs; here only for its tests.
+#[cfg(test)]
+mod icon;
 mod inspect;
+#[cfg(test)]
+#[path = "../../../crates/larp-gpu/src/overlay/logo.rs"]
+mod logo;
 mod mips;
 mod mods;
 mod pieces;

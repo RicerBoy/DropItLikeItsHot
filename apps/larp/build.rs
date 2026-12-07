@@ -32,6 +32,15 @@
 //! go with a replacement) is put back by the next build. A build that
 //! wrote into that folder is therefore followed by one more run of the
 //! script, which writes nothing.
+//!
+//! It also makes the program's icon from the DILIH logo (`src/icon.rs`): `OUT_DIR\larp.ico`
+//! (copied to `target\icon\larp.ico`, which `scripts/build-launcher.ps1` gives the launcher) and,
+//! for an MSVC target, the `.res` that the linker embeds as larp.exe's icon.
+
+#[path = "../../crates/larp-gpu/src/overlay/logo.rs"]
+mod logo;
+#[path = "src/icon.rs"]
+mod icon;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -48,6 +57,7 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    app_icon(&repo);
     // The replacement shaders are translations of the title's own programs, so they are
     // not in the repository (docs/asset-policy.md): LARP_SHADERS_DIR names the local copy.
     println!("cargo:rerun-if-env-changed=LARP_SHADERS_DIR");
@@ -58,6 +68,30 @@ fn main() {
     println!("cargo:rerun-if-env-changed=DXC_610");
     if let Some(variants) = std::env::var_os("LARP_SHADERS_610_DIR").filter(|d| !d.is_empty()) {
         replacements(Path::new(&variants), &repo.join("target").join("shader-replace-610"), "6_10", dxc_610);
+    }
+}
+
+/// The icon (`src/icon.rs`) as `OUT_DIR\larp.ico` and `target\icon\larp.ico`, and for an MSVC
+/// target as `OUT_DIR\larp.res`, linked into the program. Elsewhere (a GNU target) the program
+/// is built without it.
+fn app_icon(repo: &Path) {
+    println!("cargo:rerun-if-changed=src/icon.rs");
+    println!("cargo:rerun-if-changed=../../crates/larp-gpu/src/overlay/logo.rs");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR is not set"));
+    let images: Vec<_> = icon::SIZES.iter().map(|&s| (s, icon::render(s))).collect();
+    let ico = icon::ico(&images);
+    let write = |path: &Path, bytes: &[u8]| std::fs::write(path, bytes).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    write(&out.join("larp.ico"), &ico);
+    let shared = repo.join("target").join("icon");
+    if let Err(e) = std::fs::create_dir_all(&shared).and_then(|()| std::fs::write(shared.join("larp.ico"), &ico)) {
+        println!("cargo:warning=the icon for the launcher, {}: {e}", shared.display());
+    }
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        let res = out.join("larp.res");
+        write(&res, &icon::res(&images));
+        println!("cargo:rustc-link-arg-bins={}", res.display());
+    } else {
+        println!("cargo:warning=no icon in larp.exe: the .res is linked for MSVC targets only");
     }
 }
 

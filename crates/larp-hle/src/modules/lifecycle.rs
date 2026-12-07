@@ -215,7 +215,29 @@ fn hook(hwnd: HWND) {
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
+    set_icon(hwnd);
     detach_ime(hwnd);
+}
+
+/// Gives a top-level title window the program's icon (`apps/larp/build.rs`: icon group 1) in
+/// its title bar and on the taskbar; the title's own class has none. Nothing without it.
+fn set_icon(hwnd: HWND) {
+    // SAFETY: a window this thread just created; the icons are shared, owned by the system.
+    unsafe {
+        if !wm::GetParent(hwnd).is_null() {
+            return;
+        }
+        let exe = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
+        let icon = |cx, cy, flags| wm::LoadImageW(exe, 1 as PCWSTR, wm::IMAGE_ICON, cx, cy, flags | wm::LR_SHARED);
+        for (kind, image) in [
+            (wm::ICON_BIG, icon(0, 0, wm::LR_DEFAULTSIZE)),
+            (wm::ICON_SMALL, icon(wm::GetSystemMetrics(wm::SM_CXSMICON), wm::GetSystemMetrics(wm::SM_CYSMICON), 0)),
+        ] {
+            if !image.is_null() {
+                wm::SendMessageW(hwnd, wm::WM_SETICON, kind as WPARAM, image as LPARAM);
+            }
+        }
+    }
 }
 
 /// Detaches the Windows IME from `hwnd` so CJK input methods (MS Pinyin,

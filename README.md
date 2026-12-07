@@ -47,10 +47,15 @@ $env:LARP_SHADERS_DIR = '<folder holding replace\>'
 cargo build --release -p larp
 ```
 
+The build also draws the program's icon, the DILIH drop mark (`apps/larp/src/icon.rs`, the shape and colours in
+`crates/larp-gpu/src/overlay/logo.rs`), into `target\icon\larp.ico` and links it into `larp.exe` (MSVC targets;
+no resource compiler needed). There is no image file in the repository (docs/asset-policy.md).
+
 ## Launcher
 
 `scripts\build-launcher.ps1` builds `target\launcher\larp-launcher.exe` (the
-.NET Framework compiler every Windows 10/11 has). Put it beside `larp.exe`, or
+.NET Framework compiler every Windows 10/11 has), with `target\icon\larp.ico` as its icon: build larp first
+(without it the launcher builds with no icon, and a warning). Put it beside `larp.exe`, or
 in the folder above a `bin` folder holding it. It asks for the game's exe once,
 and starts `larp.exe run "<exe>" --console <console> --execute -- -skipToIIS`
 The main window has Play and what players change (resolution, display mode,

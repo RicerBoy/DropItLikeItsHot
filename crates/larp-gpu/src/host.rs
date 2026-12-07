@@ -14005,12 +14005,18 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
     // SAFETY: registers our class once and creates a window of it.
     unsafe {
         let instance = GetModuleHandleW(None)?;
+        // The program's icon (`apps/larp/build.rs`: icon group 1), large and small; none without it.
+        let icon = |cx, cy, flags| {
+            LoadImageW(Some(instance.into()), PCWSTR(1 as _), IMAGE_ICON, cx, cy, flags).map(|h| HICON(h.0)).unwrap_or_default()
+        };
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(window_proc),
             hInstance: instance.into(),
             lpszClassName: CLASS,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hIcon: icon(0, 0, LR_DEFAULTSIZE | LR_SHARED),
+            hIconSm: icon(GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED),
             ..Default::default()
         };
         RegisterClassExW(&class);

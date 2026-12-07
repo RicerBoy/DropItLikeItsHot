@@ -1,6 +1,9 @@
 # larp-dilih changelog
 
 ## 1.2.4 (not released yet)
+- larp.exe and the launcher now have the DILIH logo as their icon (the F10 menu's ember drop mark on graphite), in
+  Explorer, on the taskbar and in the title bar of the game's and the launcher's windows. It is drawn from code at
+  build time (`apps/larp/src/icon.rs`); no image file is kept in the repository.
 - **Crash fix: lower resolutions no longer end the game at start** (a breakpoint, 0x80000003, at title+0x247af2d,
   seen in a player's crash log): the title's back-buffer pool breaks when smaller back buffers leave more than 2 MiB
   of it unused; that check is removed and the pool raised to 192 MiB (Bad3r, from larp-linux 9a1a24e).

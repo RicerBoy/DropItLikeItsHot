@@ -351,13 +351,18 @@ namespace Larp
         }
 
         static Icon appIcon;
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)] static extern uint ExtractIconEx(string file, int index, IntPtr[] large, IntPtr[] small, uint count);
 
-        // The mark as the windows' icon (null if it cannot be made).
+        // The windows' icon: the exe's own (the DILIH logo, build-launcher.ps1 -win32icon), else the mark drawn
+        // here (null if neither can be had).
         public static Icon AppIcon()
         {
             if (appIcon != null) return appIcon;
             try
             {
+                IntPtr[] large = new IntPtr[1];
+                if (ExtractIconEx(Application.ExecutablePath, 0, large, null, 1) > 0 && large[0] != IntPtr.Zero)
+                    return appIcon = Icon.FromHandle(large[0]);
                 using (Bitmap b = new Bitmap(32, 32))
                 {
                     using (Graphics g = Graphics.FromImage(b)) Logo(g, new Rectangle(0, 0, 32, 32));
