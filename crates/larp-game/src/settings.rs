@@ -74,6 +74,9 @@ pub enum Target {
     /// The pads (`larp_hle` gameinput, `apps/larp` prompts): read once at
     /// the start, by the text of the choice.
     Pad(PadPart),
+    /// The monitor the window opens on (`larp_gpu::monitor`): 0 the primary
+    /// one, else its number in Windows' order.
+    Monitor,
 }
 
 /// A setting of the performance panel.
@@ -130,6 +133,7 @@ impl Target {
             Target::Pad(PadPart::Triggers) => Some("on with a DualSense at the start"),
             Target::Pad(PadPart::Lightbar) => Some("magenta with a DualSense at the start"),
             Target::Pad(PadPart::HidesCursor) => Some("off"),
+            Target::Monitor => Some("primary"),
         }
     }
 
@@ -152,7 +156,8 @@ impl Target {
             | Target::NvapiCvv
             | Target::WeatherFix
             | Target::Perf(_)
-            | Target::Pad(_) => false,
+            | Target::Pad(_)
+            | Target::Monitor => false,
         }
     }
 }
@@ -292,7 +297,7 @@ impl Setting {
         }
         match self.key {
             "resolution" | "frame_rate" | "sync_interval" | "desired_fps" | "exposure" | "gamma" | "hud_placement" | "hud_scale"
-            | "first_person" | "weather_fix" | "motion_blur" | "motion_blur_limit" | "motion_blur_scale" => Topic::Display,
+            | "first_person" | "weather_fix" | "motion_blur" | "motion_blur_limit" | "motion_blur_scale" | "monitor" => Topic::Display,
             "upscaler" | "upscaler_mode" | "upscaler_sharpening" | "scaling_mode" | "taa" | "sharpen_intensity" | "texture_detail" => {
                 Topic::Upscaling
             }
@@ -562,6 +567,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_WEATHER_FIX"),
+    },
+    Setting {
+        key: "monitor",
+        page: Page::Picture,
+        label: "Monitor",
+        about: "The monitor the game's window opens on, in its middle: primary (where Windows puts it), or its number in Windows' order (Settings > System > Display). LARP_MONITOR also takes a device name such as \\\\.\\DISPLAY2.",
+        target: Target::Monitor,
+        choices: &[c("primary", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
+        when: When::Restart("the window is made once, at the start"),
+        env: Some("LARP_MONITOR"),
     },
     Setting {
         key: "button_prompts",
@@ -864,6 +879,7 @@ mod tests {
         assert_eq!(topic("ds_triggers"), Topic::Controller);
         assert_eq!(topic("button_prompts"), Topic::Controller);
         assert_eq!(topic("pad_hides_cursor"), Topic::Controller);
+        assert_eq!(topic("monitor"), Topic::Display);
         for key in ["perf_position", "perf_size", "perf_layout", "perf_background"] {
             assert_eq!(topic(key), Topic::PerfOverlay);
         }

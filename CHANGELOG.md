@@ -116,6 +116,9 @@ From cuddlyblanket/larp-frontier (GPL-3.0-or-later), ported by hand, each off by
 - **Button prompts that follow the input used last** (`button_prompts = last`, F10's Controller page, `LARP_PROMPTS=last`):
   key caps after the keyboard or mouse, the pad's pictures after a pad, in each menu or HUD part loaded after the
   switch. A held or drifting stick does not count as using the pad. The default (`auto`) is unchanged.
+- **Monitor choice** (`monitor` in settings.ini and on F10's Display page, `LARP_MONITOR`): the game's window opens
+  in the middle of the monitor named, by its number in Windows' order (or a device name such as `\\.\DISPLAY2`
+  in the variable). Default `primary`: where Windows puts it, as before. Taken at the next start.
 
 ## 1.2.3 (2026-12-07)
 **Against 1.2.2 on the same bench** (Jason's house, continuous pans, 1440p DLSS Quality + Ray Reconstruction, RT on,

@@ -210,6 +210,10 @@ here changes a 16:9 output on a 16:9 monitor.
   as Alt+Enter does (for scripts; the launcher's Window row does the same).
   `fullscreen` is taken as borderless (exclusive full screen shows nothing with
   this swap chain).
+- `monitor` (settings.ini, F10's Display page; `LARP_MONITOR`): the monitor the window opens on, in its middle:
+  `primary` (the default, where Windows puts it) or its number in Windows' order (1 to 4); the variable also takes
+  a device name such as `\\.\DISPLAY2`. Borderless (Alt+Enter, `LARP_DISPLAY_MODE`) then covers that monitor. Taken
+  at the next start (cuddlyblanket/larp-frontier c1a7ca039).
 
 ## First person, intro and movies
 

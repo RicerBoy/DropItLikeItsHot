@@ -264,6 +264,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // What reads the pads' variables at the start takes their own spellings (`ps`, `#RRGGBB`, `2`):
         // any text goes, as one of the choices where it is one.
         Target::Pad(_) => Some(s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map_or(-1.0, |c| c.value)),
+        // `primary`, a number, or (the variable's own) a device name, which `larp_gpu::monitor` reads itself.
+        Target::Monitor => match text.trim() {
+            t if t.eq_ignore_ascii_case("primary") => Some(0.0),
+            t => Some(t.parse::<u32>().map_or(-1.0, f64::from)),
+        },
         // No variable.
         Target::Perf(_) => None,
     };
@@ -314,6 +319,8 @@ fn ours(target: Target, value: Option<f64>) {
                 Perf::Background => perf::ask_background(value == Some(1.0)),
             }
         }
+        // Read when the window is made; -1: the variable's device name, read there.
+        Target::Monitor => larp_gpu::monitor::ask(value.filter(|v| *v >= 0.0).map_or(0, |v| v as u32)),
         // Read at the start ([`chosen`]).
         Target::Pad(_) | Target::Field { .. } | Target::OutputSize { .. } => {}
     }
@@ -332,7 +339,13 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
-        Target::FirstPerson | Target::WeatherFix | Target::Field { .. } | Target::OutputSize { .. } | Target::Perf(_) | Target::Pad(_) => String::new(),
+        Target::FirstPerson
+        | Target::WeatherFix
+        | Target::Field { .. }
+        | Target::OutputSize { .. }
+        | Target::Perf(_)
+        | Target::Pad(_)
+        | Target::Monitor => String::new(),
     }
 }
 
@@ -662,7 +675,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::NvapiCvv
             | Target::WeatherFix
             | Target::Perf(_)
-            | Target::Pad(_) => None,
+            | Target::Pad(_)
+            | Target::Monitor => None,
         }
     }
 }
@@ -696,7 +710,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::NvapiCvv
             | Target::WeatherFix
             | Target::Perf(_)
-            | Target::Pad(_) => {}
+            | Target::Pad(_)
+            | Target::Monitor => {}
         }
     }
 }
