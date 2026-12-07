@@ -53,11 +53,15 @@ fn main() {
     println!("cargo:rerun-if-env-changed=LARP_SHADERS_DIR");
     let shaders = std::env::var_os("LARP_SHADERS_DIR").filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(|| repo.join("shaders"));
     println!("cargo:rerun-if-env-changed=DXC");
-    replacements(&shaders, &repo.join("target").join("shader-replace"), "6_6", dxc);
+    replacements(&shaders, "replace", &repo.join("target").join("shader-replace"), "6_6", dxc);
+    // The HDR tone mapping's replacements (`<hash>.pixel.hdr.hlsl`, `larp_gpu::tonemap`), read only
+    // when it is on for a run. In a folder of their own: a build of a branch without the `.hdr`
+    // names refuses any file it cannot name, and the shaders folder is shared.
+    replacements(&shaders, "replace-hdr", &repo.join("target").join("shader-replace"), "6_6", dxc);
     println!("cargo:rerun-if-env-changed=LARP_SHADERS_610_DIR");
     println!("cargo:rerun-if-env-changed=DXC_610");
     if let Some(variants) = std::env::var_os("LARP_SHADERS_610_DIR").filter(|d| !d.is_empty()) {
-        replacements(Path::new(&variants), &repo.join("target").join("shader-replace-610"), "6_10", dxc_610);
+        replacements(Path::new(&variants), "replace", &repo.join("target").join("shader-replace-610"), "6_10", dxc_610);
     }
 }
 
@@ -78,6 +82,8 @@ const STAGES: [(&str, &str); 4] = [("compute", "cs"), ("pixel", "ps"), ("vertex"
 /// `<16 hex>.<stage>` (without its extension); `None` for any other name.
 fn profile(name: &str, model: &str) -> Option<String> {
     let (hash, stage) = name.split_once('.')?;
+    // `<hash>.<stage>.hdr`: the HDR tone mapping's replacement (`larp_gpu::tonemap`).
+    let stage = stage.strip_suffix(".hdr").unwrap_or(stage);
     if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
         return None;
     }
@@ -184,9 +190,9 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, heap_size: Option<
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
-/// The sources under `shaders/replace` compiled at shader model `model` by `dxc` into `out`.
-fn replacements(shaders: &Path, out: &Path, model: &str, dxc: fn() -> PathBuf) {
-    let sources = shaders.join("replace");
+/// The sources under `shaders/<folder>` compiled at shader model `model` by `dxc` into `out`.
+fn replacements(shaders: &Path, folder: &str, out: &Path, model: &str, dxc: fn() -> PathBuf) {
+    let sources = shaders.join(folder);
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
     let Ok(entries) = std::fs::read_dir(&sources) else {
@@ -194,7 +200,7 @@ fn replacements(shaders: &Path, out: &Path, model: &str, dxc: fn() -> PathBuf) {
     };
     let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     files.sort();
-    if !files.iter().any(|f| f.extension().is_some_and(|e| e == "hlsl")) {
+    if folder == "replace" && !files.iter().any(|f| f.extension().is_some_and(|e| e == "hlsl")) {
         println!("cargo:warning=no replacement shaders in {}: set LARP_SHADERS_DIR to the local copy", sources.display());
     }
     std::fs::create_dir_all(out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));

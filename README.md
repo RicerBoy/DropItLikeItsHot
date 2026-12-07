@@ -245,6 +245,18 @@ launcher now has rows for them).
   chain carries HDR10 metadata at the display's peak; the F10/F3 panels show at
   paper white; DLSS-G, FSR FG and MVFG treat the HDR10 picture as PQ.
 - `exposure` (F10 menu, live; `LARP_EXPOSURE` -2.0 to +2.0 EV).
+- **HDR tone mapping before the HUD** (`hdr_tonemap` in settings.ini and on F10's Display page, `LARP_HDR_TONEMAP`;
+  off by default): with HDR on, the game's final composite (its twelve `PS_Composite` variants) and its PQ output's
+  highlight shoulder are replaced by hdr-larp's (sov87, GPL-3.0-or-later; RenoDRT and the grading after RenoDX by
+  clshortfuse, MIT): `renodrt`, `aces`, `dice`, `reinhard` or `game` (the game's curve with the grading) to the display's
+  peak, without the game's second highlight curve. It sits under the HDR10 output above: only the scene before the
+  HUD changes; the HUD keeps its paper white. Live rows: `hdr_peak_nits` (`display` or nits), `hdr_game_nits` (the
+  scene's white, 203), `hdr_black_floor`, `hdr_highlights`, `hdr_shadows`, `hdr_contrast`, `hdr_saturation`,
+  `hdr_vignette`; by variable only: `LARP_HDR_EXPOSURE`, `_HIGHLIGHT_SATURATION`, `_BLOWOUT`, `_HUE_CORRECTION`,
+  `_GRADE_STRENGTH` (`crates/larp-gpu/src/tonemap.rs`). The replacements are read only when a tone mapper is chosen at
+  the start, from `<hash>.pixel.hdr.dxil`, built from the local shaders' `replace-hdr` folder (not `replace`: a build
+  of another branch refuses names it does not know there). Their pipelines get a root parameter of 16 constants
+  (`b13 space50`), filled at each draw. From cuddlyblanket/larp-frontier (a2dc2ee10, 4b46e2e40).
 - `LARP_PROMPTS=auto|playstation|xbox|keys` (launcher: Button prompts): `auto`
   shows PlayStation symbols with a DualSense/DS4, else Xbox; `keys` shows keyboard
   key caps of what `controls.ini` binds (mouse buttons as LMB, RMB, MMB, M4, M5).

@@ -343,3 +343,8 @@ From cuddlyblanket/larp-frontier (github.com/cuddlyblanket/larp-frontier, GPL-3.
 - 70710131f, 9eda4bcbe, 3e28436d7, b5214a66d: the frame cap and smooth pacing (`crates/larp-gpu/src/framecap.rs`); here
   both off by default, settings.ini / F10 options, the presents always paced (no Reflex limit), the auto cap on the
   monitor of `monitor` (c1a7ca039).
+- a2dc2ee10, 4b46e2e40, in part: the HDR tone mapping before the HUD (`crates/larp-gpu/src/tonemap.rs`; the layer's
+  constants in `shader_replace.rs`, `pipeline/host.rs`, `draw.rs`; `.hdr` names in `apps/larp/build.rs`), itself after
+  sov87/hdr-larp (GPL-3.0-or-later: its PS_Composite tone mapper, grading and PQ shoulder bypass, the shaders kept
+  locally, not here) and RenoDX by clshortfuse (MIT: RenoDRT and the grading's conventions); here off by default, read
+  from a folder of its own (`replace-hdr`).

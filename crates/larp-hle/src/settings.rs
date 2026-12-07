@@ -273,6 +273,22 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::FrameCap | Target::FramePacing => {
             Some(s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map_or(-1.0, |c| c.value))
         }
+        // A tone mapper by its name, or a number.
+        Target::HdrTonemap { field: 0 } => {
+            let t = text.trim().to_ascii_lowercase();
+            if t == "off" {
+                Some(-1.0)
+            } else {
+                larp_gpu::tonemap::tone_mapper_of(&t).map(f64::from).or_else(|| t.parse::<f64>().ok().filter(|v| (-1.0..=4.0).contains(v)))
+            }
+        }
+        // The peak: `display` or nits.
+        Target::HdrTonemap { field: 1 } => match text.trim() {
+            t if t.eq_ignore_ascii_case("display") || t == "0" => Some(0.0),
+            t => t.parse::<f64>().ok().filter(|v| (200.0..=4000.0).contains(v)),
+        },
+        Target::HdrTonemap { field: 2 } => text.trim().parse::<f64>().ok().filter(|v| (80.0..=500.0).contains(v)),
+        Target::HdrTonemap { .. } => text.trim().parse::<f64>().ok().filter(|v| v.is_finite() && (0.0..=4.0).contains(v)),
         // No variable.
         Target::Perf(_) => None,
     };
@@ -333,6 +349,7 @@ fn ours(target: Target, value: Option<f64>) {
             _ => None,
         }),
         Target::FramePacing => larp_gpu::framecap::ask_smooth(value == Some(1.0)),
+        Target::HdrTonemap { field } => larp_gpu::tonemap::ask(field, value),
         // Read at the start ([`chosen`]).
         Target::Pad(_) | Target::Field { .. } | Target::OutputSize { .. } => {}
     }
@@ -361,6 +378,7 @@ fn ours_status(target: Target) -> String {
         | Target::Monitor
         | Target::FrameCap
         | Target::FramePacing => String::new(),
+        Target::HdrTonemap { .. } => larp_gpu::tonemap::status(),
     }
 }
 
@@ -694,7 +712,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Monitor
             | Target::MfgUnlock
             | Target::FrameCap
-            | Target::FramePacing => None,
+            | Target::FramePacing
+            | Target::HdrTonemap { .. } => None,
         }
     }
 }
@@ -732,7 +751,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Monitor
             | Target::MfgUnlock
             | Target::FrameCap
-            | Target::FramePacing => {}
+            | Target::FramePacing
+            | Target::HdrTonemap { .. } => {}
         }
     }
 }

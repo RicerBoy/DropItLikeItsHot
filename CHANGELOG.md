@@ -129,6 +129,10 @@ From cuddlyblanket/larp-frontier (GPL-3.0-or-later), ported by hand, each off by
   Display page; `LARP_FRAME_CAP=auto|<30..360>`, `LARP_FRAME_PACING=smooth`; both off by default): `auto` caps just
   under the monitor's refresh so variable refresh stays in range, frame generation's pictures counted; smooth pacing
   holds the game's frames to the time they have lately taken, for an even rate at some cost in average frame rate.
+- **HDR tone mapping before the HUD** (`hdr_tonemap` and its rows on F10's Display page, `LARP_HDR_TONEMAP`; off by
+  default): hdr-larp's RenoDRT, ACES, DICE or Reinhard (or the game's curve with the grading) to the display's peak, in
+  place of the game's final composite, under larp-dilih's HDR10 output; peak, scene white, black floor, contrast,
+  saturation and more change live. Needs the `replace-hdr` shaders in the build.
 
 ## 1.2.3 (2026-12-07)
 **Against 1.2.2 on the same bench** (Jason's house, continuous pans, 1440p DLSS Quality + Ray Reconstruction, RT on,
