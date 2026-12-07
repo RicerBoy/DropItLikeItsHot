@@ -1,6 +1,10 @@
 # larp-dilih changelog
 
 ## 1.2.4 (not released yet)
+- **Fed heap: announcements under several locks** (`LARP_HEAPFEED_SHARDS=<n>`, 2-16, off by default): the title's
+  cache write-backs and draw records queue their copies to the card under n locks by 64 KiB stripe of the heap
+  instead of one lock every title thread waited for (about 10 ms of CPU a frame spent waiting in a 60 s sample at
+  Jason's porch). The copies of each byte keep their order; the card buffer ends the same.
 - **Crash fix: lower resolutions no longer end the game at start** (a breakpoint, 0x80000003, at title+0x247af2d,
   seen in a player's crash log): the title's back-buffer pool breaks when smaller back buffers leave more than 2 MiB
   of it unused; that check is removed and the pool raised to 192 MiB (Bad3r, from larp-linux 9a1a24e).
