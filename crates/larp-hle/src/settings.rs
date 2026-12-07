@@ -165,6 +165,23 @@ fn wide_size(text: &str) -> Option<(u32, u32)> {
     (wider_than_16_9(size) && (720..=4320).contains(&size.1) && size.0 <= 16384).then_some(size)
 }
 
+/// The value of `s`'s choice named `text`, case and `_`/`-` for spaces
+/// left aside (`ultra_performance` is "ultra performance"; larp-frontier's).
+fn choice_named(s: &Setting, text: &str) -> Option<f64> {
+    let name = text.trim().replace(['_', '-'], " ");
+    s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(&name)).map(|c| c.value)
+}
+
+#[cfg(test)]
+#[test]
+fn upscaler_scale_takes_a_mode_name() {
+    let s = SETTINGS.iter().find(|s| s.key == "upscaler_mode").unwrap();
+    assert_eq!(choice_named(s, "Quality"), Some(2.0 / 3.0));
+    assert_eq!(choice_named(s, " ultra_performance "), Some(1.0 / 3.0));
+    assert_eq!(choice_named(s, "dlaa"), Some(1.0));
+    assert_eq!(choice_named(s, "0.5"), None);
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
@@ -176,11 +193,13 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         std::env::var(var).ok()?
     };
     let value = match s.target {
+        // A part of the output's size, or a mode's name (`quality`, `ultra_performance`, `dlaa`).
         Target::UpscalerScale => text
             .trim()
             .parse::<f64>()
             .ok()
-            .filter(|v| (0.33..=1.0).contains(v)),
+            .filter(|v| (0.33..=1.0).contains(v))
+            .or_else(|| choice_named(s, &text)),
         Target::Field { .. } => text
             .trim()
             .parse::<u32>()

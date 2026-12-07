@@ -320,6 +320,8 @@ mapped picture and before the HUD is drawn (`crates/larp-gpu/src/postfx.rs`).
   and the interface is put back over its frames unmoved (MVFG's interface pass).
 - **DLAA**: `LARP_UPSCALER_SCALE=1.0` (settings `upscaler_mode=dlaa`, the launcher's "DLAA (100%)"): DLSS at the
   output's size, preset K unless `LARP_DLSS_PRESET` names one.
+  `LARP_UPSCALER_SCALE` also takes a mode's name: `dlaa`, `quality`, `balanced`, `performance`,
+  `ultra_performance` (larp-frontier).
 - **MFG Unlocker** (`LARP_MFG_UNLOCKER=1`, or `LARP_MFG_UNLOCKER_DLL=<path>`; the launcher's MFG Unlocker row):
   loads the MFG Unlocker mod's `winmm.dll` (beside larp.exe, in `mfg\`, `%LOCALAPPDATA%\larp\mfg\`; or
   `bin\mfg\MFGUnlocker.dll`, GIMZZY's layout) before the D3D12

@@ -105,6 +105,8 @@ it changes speed or behaviour:
   present still reads one flag and nothing else. `LARP_OVERLAY=0` draws no panel at all (no F10 menu, F9 panel or
   pipelines' progress), should a card refuse the draw.
 
+From cuddlyblanket/larp-frontier (GPL-3.0-or-later), ported by hand, each off by default where it changes behaviour:
+- `LARP_UPSCALER_SCALE` takes a mode's name too: `quality`, `balanced`, `performance`, `ultra_performance`, `dlaa`.
 
 ## 1.2.3 (2026-12-07)
 **Against 1.2.2 on the same bench** (Jason's house, continuous pans, 1440p DLSS Quality + Ray Reconstruction, RT on,
