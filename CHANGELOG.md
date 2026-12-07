@@ -143,6 +143,8 @@ From cuddlyblanket/larp-frontier (GPL-3.0-or-later), ported by hand, each off by
 - Ray tracing: the positions pass reads an instance's transform once a thread instead of three times a triangle; the
   structures' map is read under a shared lock, and two buffer addresses are kept instead of asked for each frame.
   Same results; less card and processor time in the structure builds (CNF's larp, by way of larp-frontier).
+- `LARP_RT_NARROW_BARRIERS=1` (off by default, for an A/B): the ray-tracing structure copies and instance arrays wait
+  on the buffers they wrote alone, not on every unordered-access write before them.
 
 ## 1.2.3 (2026-12-07)
 **Against 1.2.2 on the same bench** (Jason's house, continuous pans, 1440p DLSS Quality + Ray Reconstruction, RT on,

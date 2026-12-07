@@ -356,3 +356,4 @@ From cuddlyblanket/larp-frontier (github.com/cuddlyblanket/larp-frontier, GPL-3.
 - bdbfdeb50, in part: the ray-tracing positions pass's transform read once a thread, the structures' map behind a
   read-write lock, the empty structure's and the counts' addresses kept (`crates/larp-gpu/src/rt.rs`, CNF's larp
   2026-12-07).
+- bdbfdeb50, in part: `LARP_RT_NARROW_BARRIERS` (`crates/larp-gpu/src/rt.rs` `uav_barrier_for`), here off by default.

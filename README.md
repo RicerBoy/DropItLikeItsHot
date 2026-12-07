@@ -523,6 +523,13 @@ The mode is logged once; the RT report line of a diagnostics build
 (`--features diagnostics`, `LARP_LOG=info,larp_gpu::rt=debug`)
 counts the builds it changed a frame.
 
+## Narrow ray-tracing barriers (A/B)
+
+`LARP_RT_NARROW_BARRIERS=1` (off by default): the ray-tracing structure copies and the instance arrays wait on the
+buffers they wrote alone (UAV barriers on those resources) instead of on every unordered-access write before them.
+Less card idle inside the structure builds where other compute work is in flight. From CNF's larp 2026-12-07 by way
+of cuddlyblanket/larp-frontier (bdbfdeb50; on by default there), `crates/larp-gpu/src/rt.rs` `uav_barrier_for`.
+
 ## Shadow limits
 ## GIMZZY ports (dev switches, 1.2.3)
 
