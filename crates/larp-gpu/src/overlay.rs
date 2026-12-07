@@ -16,6 +16,7 @@
 
 mod blend;
 mod draw;
+mod logo;
 pub mod menu;
 pub mod perf;
 mod text;

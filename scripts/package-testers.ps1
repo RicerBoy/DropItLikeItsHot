@@ -93,10 +93,8 @@ if (-not $VcRedist) {
     if (-not $VcRedist) { throw 'no Visual C++ redistributable in the installed Visual Studio: name one with -VcRedist' }
 }
 
-# The launcher and larp.exe, built in the checkout (the build also compiles the replacement shaders into
-# <checkout>\target\shader-replace).
-& (Join-Path $BuildDir 'scripts\build-launcher.ps1')
-$launcher = Join-Path $BuildDir 'target\launcher\larp-launcher.exe'
+# larp.exe and the launcher, built in the checkout (larp's build also compiles the replacement shaders into
+# <checkout>\target\shader-replace, and makes the icon the launcher's build takes, target\icon\larp.ico).
 # Source paths in the program's messages: the checkout's as '.', the cargo registry's as '~'.
 $env:RUSTFLAGS = "--remap-path-prefix=$($env:USERPROFILE)=~ --remap-path-prefix=$BuildDir=."
 Push-Location $BuildDir
@@ -105,6 +103,8 @@ try { & cargo build --release --locked -p larp --target-dir (Join-Path $BuildDir
 finally { Pop-Location; Remove-Item Env:RUSTFLAGS; $ErrorActionPreference = 'Stop' }
 if ($built -ne 0) { throw 'larp did not build' }
 $larp = Join-Path $BuildDir 'target\release\larp.exe'
+& (Join-Path $BuildDir 'scripts\build-launcher.ps1')
+$launcher = Join-Path $BuildDir 'target\launcher\larp-launcher.exe'
 
 # No path of this PC's user in either program, as 8-bit or UTF-16 text (the strings check).
 $userPath = '[A-Za-z]:[\\/]+Users[\\/]+' + [regex]::Escape($env:USERNAME) + '\b'
