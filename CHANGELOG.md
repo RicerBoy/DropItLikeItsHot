@@ -149,6 +149,13 @@ it changes speed or behaviour:
   `LARP_MEM_TRIM_PCT` (90) of the card's budget the layer's budget is held at the use, so kept mip textures and empty
   texture heaps go; still over 95% after a trim, or the commit over 92%, a 15 s "Memory running low - save and restart
   soon" notice. A summary line at exit and in every crash report. Nothing is added to the frame.
+- **DirectStorage: the oldest batch first, one worker woken per read** (on by default; zeex64's ReVIctory f49e421,
+  as DropItLikeItsHot d0150b1d7 carries it): the title retires its batch ring in order and waits on the oldest batch,
+  so within a priority the workers now start the oldest submitted batch first, and in a batch its costliest reads
+  first, instead of sharing themselves fairly between the queues (which made every batch in flight finish late when
+  the workers were all busy). The weighted round robin between priorities, the staging limit and the head-of-line
+  bypass stay; status entries and first-failure reporting are unchanged. A submit wakes one idle worker per read it
+  adds instead of all of them. `LARP_DSTORAGE_ORDER=fair` and `LARP_DSTORAGE_WAKE=all` go back.
 
 **Quality of life** (ported from other larp repositories, each credited):
 - **Photo mode saves its photos.** Taking a photo used to fail with "couldn't save, please try again later"; the
