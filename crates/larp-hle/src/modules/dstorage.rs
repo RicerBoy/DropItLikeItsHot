@@ -604,12 +604,13 @@ fn order_oldest() -> bool {
 }
 
 /// `LARP_DSTORAGE_WAKE` (read once): how many idle workers a submit wakes.
-/// `one` (the default): one per read it adds, at most. `all`: every worker,
-/// as before; woken for a submit of a few reads, most found them taken and
-/// went back to sleep, each through the lock the title's enqueues take.
+/// `all` (the default): every worker, as before. `one`: one per read it adds,
+/// at most. Back to `all` by default after a run on `one` sat at the loading
+/// screen with no texture decoded for 4.5 minutes (N12-124-long20, 1 of 14
+/// runs): a lost wake is suspected until shown otherwise.
 fn wake_one() -> bool {
     static ONE: OnceLock<bool> = OnceLock::new();
-    *ONE.get_or_init(|| switch_is("LARP_DSTORAGE_WAKE", "one", "all"))
+    *ONE.get_or_init(|| !switch_is("LARP_DSTORAGE_WAKE", "all", "one"))
 }
 
 /// Workers waiting in `work` for something to start (changed under the

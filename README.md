@@ -594,9 +594,9 @@ byte (tests on every layout, valid and damaged streams). The log's
 The title retires its DirectStorage batches in order, so within a priority
 the workers start the oldest submitted batch first, and in a batch its
 costliest reads first (`LARP_DSTORAGE_ORDER`, `oldest` by default; `fair`
-shares the workers between the queues as before). A submit wakes one idle
-worker per read it adds (`LARP_DSTORAGE_WAKE`, `one` by default; `all` as
-before). Both are read once; any other value warns once and takes the
+shares the workers between the queues as before). `LARP_DSTORAGE_WAKE=one`
+makes a submit wake one idle worker per read it adds instead of all of them
+(`all` by default: one run with `one` sat at the loading screen). Both are read once; any other value warns once and takes the
 default. The log's "dstorage: workers" line says which run.
 
 ## Ray-tracing build flags
