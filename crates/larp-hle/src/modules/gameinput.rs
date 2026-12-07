@@ -35,6 +35,7 @@ mod binds;
 pub(crate) mod menumouse;
 pub(crate) mod mnk;
 mod mouse;
+mod padcursor;
 pub(crate) use mnk::aim_settings;
 pub(crate) use mouse::{direct_aim, setting};
 
@@ -764,6 +765,9 @@ impl Hub {
         stats::host_pads(&pads, now());
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
+        for pad in pads.iter().flatten() {
+            padcursor::poll(pad);
+        }
         let (pad, keys) = held_at_menu(menu_input(merged(&pads), perf_key(keys)));
         let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();

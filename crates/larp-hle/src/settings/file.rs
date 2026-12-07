@@ -187,7 +187,7 @@ mod tests {
     fn the_new_keys_round_trip_through_the_file() {
         let mut file = File::parse(&default_text());
         let has = |f: &File, key: &str| f.entries().find(|e| e.key == key).map(|e| e.value.to_owned());
-        for key in ["perf_position", "perf_size", "perf_layout", "perf_background", "button_prompts", "ds_triggers", "ds_lightbar"] {
+        for key in ["perf_position", "perf_size", "perf_layout", "perf_background", "button_prompts", "ds_triggers", "ds_lightbar", "pad_hides_cursor"] {
             assert_eq!(has(&file, key).as_deref(), Some("default"), "{key} in the default file");
         }
         let set = [
@@ -198,6 +198,7 @@ mod tests {
             ("button_prompts", "playstation"),
             ("ds_triggers", "off"),
             ("ds_lightbar", "amber"),
+            ("pad_hides_cursor", "on"),
         ];
         for (key, value) in set {
             file.set(key, value, Page::Picture);

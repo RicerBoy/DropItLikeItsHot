@@ -328,3 +328,5 @@ From cuddlyblanket/larp-frontier (github.com/cuddlyblanket/larp-frontier, GPL-3.
 - dddba1532: `LARP_UPSCALER_SCALE` by a mode's name (`crates/larp-hle/src/settings.rs` `choice_named`).
 - 9f414d87d, in part: short key taps kept until read (`crates/larp-hle/src/modules/gameinput/taps.rs`), itself from
   gamingwithhomie's larp 1.1.8 (`gameinput/taps.rs`, GPL-3.0).
+- 9f414d87d, in part: the cursor hidden while a pad plays (`crates/larp-hle/src/modules/gameinput/padcursor.rs`), from
+  CNF's larp 2026-12-06e; here off by default, a settings.ini / F10 option.

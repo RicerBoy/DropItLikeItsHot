@@ -592,6 +592,10 @@ static SWALLOWED: AtomicU32 = AtomicU32::new(0);
 /// the cursor hidden over the client area while the look holds it. Every
 /// message but a hidden cursor's goes on to the window as before.
 pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    // A pad in use and the window fullscreen: no cursor (`padcursor`, pad_hides_cursor).
+    if let Some(answer) = super::padcursor::window_message(hwnd, message, lparam) {
+        return Some(answer);
+    }
     // Without bindings.ini: the keyboard and mouse of `LARP_CONTROLS` (`mouse`).
     if !enabled() {
         return super::mouse::handle_window_message(hwnd, message, wparam, lparam).then_some(0);

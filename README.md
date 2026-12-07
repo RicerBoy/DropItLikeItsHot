@@ -244,6 +244,9 @@ launcher now has rows for them).
 - `LARP_PROMPTS=auto|playstation|xbox|keys` (launcher: Button prompts): `auto`
   shows PlayStation symbols with a DualSense/DS4, else Xbox; `keys` shows keyboard
   key caps of what `controls.ini` binds (mouse buttons as LMB, RMB, MMB, M4, M5).
+- `pad_hides_cursor = on` (settings.ini, F10 Controller page; `LARP_PAD_HIDES_CURSOR=1`), off by default: in
+  fullscreen (the window covers its monitor) the mouse cursor hides while a pad plays; moving the mouse a few
+  pixels, a mouse button or a key shows it again. From CNF's larp 2026-12-06e by way of larp-frontier.
 - `LARP_TRAINER=1`: shares a page with a Z-ROX mod menu so the pad's D-pad, A, B,
   LB and RB move the menu, not the game, while it is open (needs a mod loader).
 

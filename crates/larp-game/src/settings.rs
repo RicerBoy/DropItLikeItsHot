@@ -98,6 +98,8 @@ pub enum PadPart {
     Triggers,
     /// A DualSense's lightbar (`LARP_DS_LIGHTBAR`).
     Lightbar,
+    /// The cursor hidden in fullscreen while a pad plays (`LARP_PAD_HIDES_CURSOR`).
+    HidesCursor,
 }
 
 impl Target {
@@ -127,6 +129,7 @@ impl Target {
             Target::Pad(PadPart::Prompts) => Some("PlayStation with a DualSense or DS4, else Xbox"),
             Target::Pad(PadPart::Triggers) => Some("on with a DualSense at the start"),
             Target::Pad(PadPart::Lightbar) => Some("magenta with a DualSense at the start"),
+            Target::Pad(PadPart::HidesCursor) => Some("off"),
         }
     }
 
@@ -591,6 +594,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_DS_LIGHTBAR"),
     },
     Setting {
+        key: "pad_hides_cursor",
+        page: Page::Picture,
+        label: "Hide cursor on controller",
+        about: "In fullscreen the mouse cursor hides while a pad plays; moving the mouse, a mouse button or a key shows it again (CNF's larp, by way of larp-frontier).",
+        target: Target::Pad(PadPart::HidesCursor),
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Restart("read once, when the pads are first opened"),
+        env: Some("LARP_PAD_HIDES_CURSOR"),
+    },
+    Setting {
         key: "perf_position",
         page: Page::Picture,
         label: "Position",
@@ -850,6 +863,7 @@ mod tests {
         assert_eq!(topic("reflex"), Topic::FrameGeneration);
         assert_eq!(topic("ds_triggers"), Topic::Controller);
         assert_eq!(topic("button_prompts"), Topic::Controller);
+        assert_eq!(topic("pad_hides_cursor"), Topic::Controller);
         for key in ["perf_position", "perf_size", "perf_layout", "perf_background"] {
             assert_eq!(topic(key), Topic::PerfOverlay);
         }
