@@ -1,6 +1,10 @@
 # larp-dilih changelog
 
 ## 1.2.4 (not released yet)
+- **NVIDIA shader heap sized properly** (against 0x887A0005 device-removed crashes): the driver profile setting
+  0x001ABC0F is a heap size, not a flag. It is now 2048 MiB on cards with 12 GB or more and 1024 MiB below (as
+  larpcity's `nv-profile --mb`); a larger size set on purpose is kept, and the 1536 / 3072 MiB that earlier builds
+  made by OR-ing 1024 MiB into an existing value are put right.
 - **Crash fix: lower resolutions no longer end the game at start** (a breakpoint, 0x80000003, at title+0x247af2d,
   seen in a player's crash log): the title's back-buffer pool breaks when smaller back buffers leave more than 2 MiB
   of it unused; that check is removed and the pool raised to 192 MiB (Bad3r, from larp-linux 9a1a24e).
