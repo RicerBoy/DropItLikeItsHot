@@ -105,6 +105,11 @@ it changes speed or behaviour:
   present still reads one flag and nothing else. `LARP_OVERLAY=0` draws no panel at all (no F10 menu, F9 panel or
   pipelines' progress), should a card refuse the draw.
 
+**Quality of life** (ported from other larp repositories, each credited):
+- **Photo mode saves its photos.** Taking a photo used to fail with "couldn't save, please try again later"; the
+  picture on screen is now saved as a full-size PNG (`photo_<date>_<time>.png`) in a `larp photos` folder in your
+  Pictures folder (OneDrive's too); `LARP_PHOTO_DIR` names another folder. The game's own gallery does not list them
+  (larpcity/larp #1010 by Geckomacabre).
 
 ## 1.2.3 (2026-12-07)
 **Against 1.2.2 on the same bench** (Jason's house, continuous pans, 1440p DLSS Quality + Ray Reconstruction, RT on,

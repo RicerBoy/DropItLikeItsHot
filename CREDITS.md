@@ -322,3 +322,8 @@ For 1.2.4 (branch `next/1.2.4`):
   TaPiOn- and idarius) and lowbit's ps5-gta6-weather (GPL-3.0). Adapted: only the weather pieces are taken.
 - Bad3r/larp (branch `linux-support`), commit 631cbf0f1 (from larp-linux 9a1a24e): the back-buffer pool size and the
   removed unused-space break (`apps/larp/src/hooks.rs`, `crates/larp-game/src/hooks.rs` `backbuffer_pool`).
+
+Quality-of-life ports for 1.2.4 (branch `feat/qol-124`), each GPL-3.0-or-later like larp:
+- larpcity/larp #1010 by Geckomacabre (head c7b36fd18): photo mode's photos saved (`crates/larp-hle/src/modules/display.rs`
+  `take_screenshot`, `crates/larp-gpu/src/capture.rs` `photo`). Adapted: the folder lookup lives in `capture.rs`; a
+  photo reads the read-back buffer only to the last row's texels, as saved frames do here.

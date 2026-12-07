@@ -222,6 +222,16 @@ here changes a 16:9 output on a 16:9 monitor.
   from VIctory-xmem), and `LARP_SKIP_BINK=1` the movies that play once (logos,
   intros), `=all` every movie (menu backgrounds then stay dark).
 
+## Quality of life (1.2.4)
+
+Ported from other larp repositories (GPL-3.0-or-later), each credited in `CREDITS.md`.
+
+- Photo mode's photos are saved (larpcity/larp #1010 by Geckomacabre): the game's screenshot call
+  (`XAppCaptureTakeScreenshot`) saves the next picture shown, larp's panels left out, whole, as
+  `photo_<date>_<time>_<ms>.png` in `larp photos` in the Pictures folder, or in `LARP_PHOTO_DIR`. 8-bit and 10-bit
+  pictures; with HDR10 on, the photo holds the screen's PQ values (not tone mapped). The game's gallery does not
+  list them.
+
 ## HDR, exposure, button prompts, mod-menu hold
 
 From gamingwithhomie/larp dfb445b01 (HDR10 and exposure were already here; the
