@@ -339,3 +339,5 @@ Quality-of-life ports for 1.2.4 (branch `feat/qol-124`), each GPL-3.0-or-later l
   (`crates/larp-hle/src/modules/gameinput/mouse.rs` `keep_clipped`). Adapted to this tree's client-area clip.
 - larpcity/larp #1538 by vanya890: the cursor hidden in pad-only mode
   (`crates/larp-hle/src/modules/gameinput/mouse.rs` `should_hide_pad_cursor`).
+- hawttawtyprincess's larp fork, commits 930b8f00c and e286b5dad (launcher 1.0.6/1.0.7): the idea of checking the game
+  folder when it is picked (`launcher/Launcher.cs` `Settings.MissingGameFiles`); written anew for this launcher.

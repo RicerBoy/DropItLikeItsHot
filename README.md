@@ -251,6 +251,8 @@ Ported from other larp repositories (GPL-3.0-or-later), each credited in `CREDIT
   50 ms of mouse input the clip is checked and, with the game's window in front, set again.
 - Pad only (`LARP_CONTROLS=pad`; larpcity/larp #1538 by vanya890): the cursor is hidden over the game's client area
   while its window is in front (`WM_SETCURSOR`, `HTCLIENT` only); nothing is clipped or captured.
+- Launcher: the game's .exe picked without `shaders.rpf` beside it is questioned (a wrong file or a half-copied
+  game) before it is kept (the idea of hawttawtyprincess's launcher 1.0.6/1.0.7 setup checks; our code).
 
 ## HDR, exposure, button prompts, mod-menu hold
 

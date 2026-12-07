@@ -595,6 +595,14 @@ namespace Larp
             return string.Equals(Path.GetFileName(dir), "bin", StringComparison.OrdinalIgnoreCase) ? Path.GetDirectoryName(dir) : dir;
         }
 
+        // What a game folder lacks beside the game's .exe `exe` (after hawttawtyprincess's launcher 1.0.6/1.0.7 setup
+        // checks): "" when it looks whole. shaders.rpf is the file every copy of the game has beside its .exe.
+        public static string MissingGameFiles(string exe)
+        {
+            string dir = Path.GetDirectoryName(exe);
+            return dir != null && File.Exists(Path.Combine(dir, "shaders.rpf")) ? "" : "shaders.rpf";
+        }
+
         // A folder chosen in the launcher, if it is still there, else `otherwise`.
         public static string Folder(Store s, string key, string otherwise)
         {
@@ -887,6 +895,9 @@ namespace Larp
                 string now = store.Get("game_exe", "");
                 if (now.Length > 0 && Directory.Exists(Path.GetDirectoryName(now))) d.InitialDirectory = Path.GetDirectoryName(now);
                 if (d.ShowDialog(this) != DialogResult.OK) return;
+                // A wrong file or a half-copied game otherwise shows only as a failed start.
+                string missing = Settings.MissingGameFiles(d.FileName);
+                if (missing.Length > 0 && MessageBox.Show(this, "This doesn't look like the game's folder, or the game is not fully copied: " + missing + " is missing beside " + Path.GetFileName(d.FileName) + ".\n\nPick the game's own .exe (game.exe or game_scarlett_master.exe) in the folder that also holds shaders.rpf. Use this file anyway?", "Game folder", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
                 store.Set("game_exe", d.FileName);
                 store.Save();
                 ShowGame();

@@ -124,6 +124,9 @@ it changes speed or behaviour:
   moves: the captured cursor's clip is put back (larpcity/larp #1890 by Anon0ne).
 - **No mouse cursor over the picture when playing with a controller only** (`LARP_CONTROLS=pad`); the title bar
   and borders keep theirs (larpcity/larp #1538 by vanya890).
+- **Launcher: picking the game checks its folder.** When `shaders.rpf` is not beside the chosen .exe (a wrong file
+  or a half-copied game) the launcher says so and asks before keeping it, instead of the game failing to start later
+  (after hawttawtyprincess's launcher 1.0.6/1.0.7 setup checks).
 
 ## 1.2.3 (2026-12-07)
 **Against 1.2.2 on the same bench** (Jason's house, continuous pans, 1440p DLSS Quality + Ray Reconstruction, RT on,

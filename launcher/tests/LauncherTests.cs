@@ -168,6 +168,14 @@ namespace Larp
             Same("arguments, the intro played", Settings.Arguments(Stored("game_exe", "g.exe", "intro", "play"), opts), "run \"g.exe\" --console series-x --execute");
             Same("arguments, console not in the list", Settings.Arguments(Stored("game_exe", "g.exe", "console", "xbox"), opts), "run \"g.exe\" --console series-x --execute -- -skipToIIS");
 
+            // The game folder check: shaders.rpf beside the game's .exe.
+            string game = Path.Combine(Path.GetTempPath(), "larp-launcher-test-game-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(game);
+            Same("game folder without shaders.rpf", Settings.MissingGameFiles(Path.Combine(game, "game.exe")), "shaders.rpf");
+            File.WriteAllText(Path.Combine(game, "shaders.rpf"), "");
+            Same("game folder with shaders.rpf", Settings.MissingGameFiles(Path.Combine(game, "game.exe")), "");
+            Directory.Delete(game, true);
+
             // The first Play's shader heap step: over once set, not needed, or asked (also when cancelled).
             Same("heap: set / nothing to do / failed before asking / not run",
                 "" + MainForm.HeapSettled(0, false) + MainForm.HeapSettled(3, false) + MainForm.HeapSettled(1, false) + MainForm.HeapSettled(-1, false), "TrueTrueFalseFalse");
