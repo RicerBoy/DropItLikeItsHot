@@ -242,8 +242,21 @@ pub fn status() -> String {
 fn taken() -> u64 {
     let asked = asked_for();
     match TAKEN.compare_exchange(NOT_TAKEN, asked, Relaxed, Relaxed) {
-        Ok(_) => asked,
+        Ok(_) => {
+            say_fallback();
+            asked
+        }
         Err(taken) => taken,
+    }
+}
+
+/// An upscaler asked for that cannot answer in this run (DLSS on an AMD or Intel card, a GTX card,
+/// files missing): one line saying what answers instead (`larp_core::sense`).
+fn say_fallback() {
+    let asked = ASKED_UPSCALER.load(Relaxed);
+    if matches!(asked, DLSS | FSR | DLSS_RR | DITTO) && !ready(asked) {
+        let why = MISSING[asked as usize - 1].get().or(MISSING[0].get()).map_or("not there in this run", String::as_str);
+        larp_core::sense::fixed("upscaler", name(asked), why, name(asked_upscaler()));
     }
 }
 
@@ -286,6 +299,7 @@ pub fn resetting() {
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
+        say_fallback();
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
             scale = f32::from_bits(asked as u32),

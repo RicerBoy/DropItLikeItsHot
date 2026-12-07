@@ -443,7 +443,6 @@ The mode is logged once; the RT report line of a diagnostics build
 (`--features diagnostics`, `LARP_LOG=info,larp_gpu::rt=debug`)
 counts the builds it changed a frame.
 
-## Shadow limits
 ## GIMZZY ports (dev switches, 1.2.3)
 
 From GIMZZY's larp fork v3.0.0 (GPL-3.0-or-later). All off by default; each is read once and logged when set.
@@ -457,13 +456,53 @@ From GIMZZY's larp fork v3.0.0 (GPL-3.0-or-later). All off by default; each is r
 | `LARP_F16_NATIVE=1` | 16-bit float results narrowed by a shorter instruction sequence that gives the same bits as today's emulation for every input (tests prove it over every half and a sample of floats). Fewer shader instructions; no picture change. Part of the shader cache key. |
 | `LARP_CARD_RESERVE_MB=<1-4096>` | The texture heaps' free-space reserve near the card memory target in MB, in place of a sixteenth of the budget. |
 
-## Ray-traced sun shadows floor
+## Safe settings
 
-No setting may break the shadows (owner, 2026-12-06), whatever `settings.ini`, the F10 menu or the launcher ask:
-ray-traced sun shadows run at Medium at least (the title's own value is Low, which gives blocky tiles). Since 1.2.3's
-shadow fixes, soft shadows High and lamp shadows Low draw clean and are not limited. Left at "default", soft shadows
-and the ray-tracing structures run at Low (the title's own: High) and lamp shadows at the title's own Low: the
-fastest setup that still looked right in the tests (N12-sb-lo).
+The game never runs on a setting known to break it, or on one that makes no sense (owner, 2026-12-07),
+whatever `settings.ini`, the F10 menu, the launcher, the game's own graphics menu, a `LARP_*` variable or
+a `larp run` option asks. The nearest safe or sensible value runs instead and the log says so once:
+`settings: <key> <asked> is not allowed (breaks <what>); using <safe>` or
+`settings: <key> <asked> makes no sense (<why>); using <value>`. A setting never stops the game from starting.
+
+**Known to break the game** (held at every entry point):
+
+| Setting or switch | Bad value | What it breaks | Evidence | Now |
+|---|---|---|---|---|
+| `rt_directional_shadows` (ray-traced sun shadows) | Low (the title's own value) | blocky shadow tiles | run N12-122-sunLow, 6a8d14ccd | Medium at least; not offered in F10 or the launcher |
+| `LARP_NVIDIA_SHADOW_REPLACE` | `1` | 16 x 16 shadow blocks above Low soft and lamp shadows (#180); NVIDIA 616.x drivers run out of memory compiling it | 6049d96b2, gamingwithhomie/larp #249 | ignored unless `LARP_DEV=1` |
+| `LARP_AMD_GLASS_PREPASS` | `1` | AMD cards: amdxc64 crashes compiling the breakable-glass prepass | c4d9f9c4f | ignored unless `LARP_DEV=1` |
+| `LARP_SHIFT_CLAMP`, `LARP_CLAMP_RANGE` (perf/shader-overhead, not in 1.2.4) | on | the card: device removed at load | runs PERF-SO-arm1, PERF-SO-arm2 | ignored unless `LARP_DEV=1` |
+
+**For developers:** `LARP_DEV=1` lets the switches above take effect (one warning each), for testing a fix.
+They are taken out of the environment at the start otherwise, so nothing reads them.
+
+Since 1.2.3's shadow fixes, soft shadows High and lamp shadows Low draw clean and are not limited. Left at
+"default", soft shadows and the ray-tracing structures run at Low (the title's own: High) and lamp shadows at
+the title's own Low: the fastest setup that still looked right in the tests (N12-sb-lo).
+
+**Values that make no sense:**
+- A `settings.ini` value that is not one of the option's (a typo, a number not listed, garbage) runs as default.
+- `LARP_UPSCALER_SCALE` (0.33 to 1), `LARP_FRAME_RATE` (1 to 1000), `LARP_SHARPENING` (0 to 1) and
+  `LARP_EXPOSURE` (-2 to 2) are held to their range; no number, or zero or less for a scale or a rate, is not used.
+- `larp run --card-budget` / `--stream-budget`: 0 is none (the default), under 1536 MB is raised to 1536 MB
+  (the least the title's streaming takes, larpcity/larp #2136); a card budget above what the system gives the game
+  on the card is the system's; a stream budget above the card's own memory is the card's.
+
+**Settings that contradict each other** (larp.exe and the launcher alike):
+- Frame generation with the upscaler off: frame generation off (it needs DLSS or FSR); back as asked once the
+  upscaler is on again.
+- Ray Reconstruction with another upscaler than DLSS: off (the launcher's row).
+- A frame generator chosen with frame generation off, an upscaler quality with the upscaler off: kept, said once
+  (they change nothing).
+
+**What the card does not have:**
+- DLSS or DLSS Ray Reconstruction on a card without them (AMD, Intel, GeForce GTX): FSR.
+- DLSS or Skodar frame generation on a card that is not NVIDIA's: the automatic generator (FSR, or MVFG as
+  chosen).
+- Reflex on a card without it: off. HDR with Windows' display in SDR: SDR. `LARP_VRS=1` without variable rate
+  shading tier 2: off. `LARP_RT_POSITION_FETCH=1` where the runtime, shader model or RT tier lacks it: off.
+- The F10 menu does not offer what the card cannot run, nor frame generation with the upscaler off; the
+  launcher puts such rows right before Play and says what it changed.
 
 ## Memory and the submit path (1.2)
 

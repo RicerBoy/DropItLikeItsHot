@@ -22,6 +22,7 @@
 //! at the launch by its environment variable and is in neither the file nor
 //! the menu (`larp_game::settings::Setting::at_launch`).
 
+mod coherent;
 mod file;
 mod menu;
 
@@ -176,17 +177,9 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         std::env::var(var).ok()?
     };
     let value = match s.target {
-        Target::UpscalerScale => text
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|v| (0.33..=1.0).contains(v)),
-        Target::Field { .. } => text
-            .trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|r| (1..=1000).contains(r))
-            .map(f64::from),
+        Target::UpscalerScale => within(var, &text, 0.33, 1.0, true),
+        // The frame rate cap.
+        Target::Field { .. } => within(var, &text, 1.0, 1000.0, true).map(f64::round),
         // One of the option's own values, by its text, or its number; off
         // also leaves the title's upscaler unhooked
         // (`larp_gpu::dlss::wanted`).
@@ -204,11 +197,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // A strength from 0 to 1, or off.
         Target::Sharpening => match text.trim() {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
-            t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
+            _ => within(var, &text, 0.0, 1.0, false),
         },
         Target::Exposure => match text.trim() {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
-            t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
+            _ => within(var, &text, -2.0, 2.0, false),
         },
         // One of the option's own values, by its text.
         Target::HudPlacement | Target::HudScale | Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
@@ -251,9 +244,71 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
         None => {
-            tracing::warn!("settings: {var}={text} is not a value this option takes, not used");
+            larp_core::sense::fixed(var, &text, &format!("not a value of {} ({})", s.key, file::values(s)), "settings.ini's");
             None
         }
+    }
+}
+
+/// The number `text` of variable `var` within `lo..=hi`, clamped to it with a line; `None` (the
+/// option's other source) for no number, and for zero or less where `positive` (a size or a rate).
+fn within(var: &str, text: &str, lo: f64, hi: f64, positive: bool) -> Option<f64> {
+    let v = text.trim().parse::<f64>().ok().filter(|v| v.is_finite())?;
+    if positive && v <= 0.0 {
+        return None;
+    }
+    let held = v.clamp(lo, hi);
+    if held != v {
+        larp_core::sense::fixed(var, text.trim(), &format!("outside {lo} to {hi}"), held);
+    }
+    Some(held)
+}
+
+#[cfg(test)]
+#[test]
+fn numbers_from_the_environment_are_held_to_their_range() {
+    assert_eq!(within("LARP_UPSCALER_SCALE", "0.5", 0.33, 1.0, true), Some(0.5));
+    assert_eq!(within("LARP_UPSCALER_SCALE", "0.1", 0.33, 1.0, true), Some(0.33));
+    assert_eq!(within("LARP_UPSCALER_SCALE", "2", 0.33, 1.0, true), Some(1.0));
+    assert_eq!(within("LARP_UPSCALER_SCALE", "0", 0.33, 1.0, true), None);
+    assert_eq!(within("LARP_FRAME_RATE", "-30", 1.0, 1000.0, true), None);
+    assert_eq!(within("LARP_FRAME_RATE", "5000", 1.0, 1000.0, true), Some(1000.0));
+    assert_eq!(within("LARP_EXPOSURE", "-9", -2.0, 2.0, false), Some(-2.0));
+    assert_eq!(within("LARP_SHARPENING", "nan", 0.0, 1.0, false), None);
+    assert_eq!(within("LARP_SHARPENING", "lots", 0.0, 1.0, false), None);
+}
+
+/// The layer's options that depend on each other made coherent ([`coherent::coherent`]) from what
+/// the file and the environment ask: frame generation runs off while the upscaler is off, and as
+/// asked again once it is on. With `apply` (a change in F10) a changed value goes to the layer.
+/// shortcut: a frame generation fixed by the environment and turned off here comes back as the
+/// file's value, not the variable's, when the upscaler is turned on again in F10; keep the
+/// variable's apart if that ever matters.
+fn cohere(opts: &mut [Opt], apply: bool) {
+    let find = |t: Target| opts.iter().position(|o| o.def.target == t);
+    let (Some(u), Some(s), Some(f), Some(g)) =
+        (find(Target::Upscaler), find(Target::UpscalerScale), find(Target::FrameGeneration), find(Target::FrameGenerator))
+    else {
+        return;
+    };
+    let asked = |o: &Opt| o.env.as_ref().map(|e| e.1).or_else(|| o.wanted.map(|i| o.def.choices[i].value));
+    let frames = asked(&opts[f]);
+    let runs = coherent::coherent(coherent::Asked {
+        upscaler: asked(&opts[u]),
+        scale: asked(&opts[s]),
+        frames,
+        generator: asked(&opts[g]),
+    });
+    let o = &mut opts[f];
+    let was = o.written();
+    if runs.frames != frames {
+        o.env = None;
+        o.running = runs.frames.and_then(|v| o.def.choices.iter().position(|c| c.value == v));
+    } else if o.env.is_none() {
+        o.running = o.wanted;
+    }
+    if apply && o.written() != was {
+        ours(o.def.target, o.written());
     }
 }
 
@@ -395,19 +450,18 @@ pub fn load(path: PathBuf) {
         }
         match parse(o.def, e.value) {
             Some(pick) => o.wanted = pick,
-            None => tracing::warn!(
-                "settings: {} line {}: `{}` is not a value of {} ({}), ignored",
-                path.display(),
-                e.line,
-                e.value,
+            None => larp_core::sense::fixed(
                 e.key,
-                file::values(o.def)
+                e.value,
+                &format!("line {} of {}: not one of {}", e.line, path.display(), file::values(o.def)),
+                "default",
             ),
         }
     }
     for o in &mut opts {
         o.running = o.wanted;
     }
+    cohere(&mut opts, false);
     // Reflex last: its default follows frame generation (see `ours`).
     let (reflex, rest): (Vec<_>, Vec<_>) = opts.iter().partition(|o| matches!(o.def.target, Target::Reflex));
     for o in rest.into_iter().chain(reflex) {
@@ -777,10 +831,18 @@ fn floor(key: &str, written: Option<f64>, title: f64) -> Option<f64> {
     const LOW: f64 = 0.0;
     let value = written.unwrap_or(title);
     match key {
-        "rt_directional_shadows" if value < MEDIUM => Some(MEDIUM),
+        "rt_directional_shadows" if value < MEDIUM => {
+            larp_core::sense::blocked(key, quality(value), "the sun's shadows: blocky tiles (run N12-122-sunLow)", "medium");
+            Some(MEDIUM)
+        }
         "shadow_soft_shadows" | "bvh_quality" if written.is_none() && title > LOW => Some(LOW),
         _ => written,
     }
+}
+
+/// The title's quality level `v` by name, as its menu says it (a number past them).
+fn quality(v: f64) -> String {
+    ["low", "medium", "high", "ultra"].get(v as usize).filter(|_| v >= 0.0 && v.fract() == 0.0).map_or_else(|| v.to_string(), |n| (*n).to_owned())
 }
 
 #[cfg(test)]

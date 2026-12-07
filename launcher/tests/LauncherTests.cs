@@ -133,8 +133,29 @@ namespace Larp
             Check("NVIDIA GeForce GTX 1080 Ti", 11, 32, 12, 1440, "resolution=2560x1440 upscaler=fsr upscaler_mode=balanced framegen=off fps=60");
             Check(null, 0, 16, 8, 0, "resolution=2560x1440 framegen=off fps=30");
 
+            // Safe settings: rows that contradict each other, or need a card this PC lacks, are put right before Play.
+            Func<string, Store, string> fixedRows = (card, st) =>
+            {
+                Coherent.Fix(st, card);
+                return st.Get("upscaler", "dlss") + "," + st.Get("rr", "off") + "," + st.Get("framegen", "off") + "," + st.Get("framegen_by", "default");
+            };
+            Same("coherent: AMD, DLSS rows", fixedRows("AMD Radeon RX 7900 XTX", Stored("upscaler", "dlss", "rr", "on", "framegen", "2x", "framegen_by", "skodar")), "fsr,off,2x,default");
+            Same("coherent: AMD, the default upscaler", fixedRows("AMD Radeon RX 6600", Stored()), "fsr,off,off,default");
+            Same("coherent: GTX, no DLSS", fixedRows("NVIDIA GeForce GTX 1080 Ti", Stored("framegen_by", "dlss")), "fsr,off,off,default");
+            Same("coherent: Intel keeps MVFG", fixedRows("Intel(R) Arc(TM) A770", Stored("upscaler", "fsr", "framegen", "2x", "framegen_by", "mvfg")), "fsr,off,2x,mvfg");
+            Same("coherent: RTX keeps them", fixedRows("NVIDIA GeForce RTX 5080", Stored("upscaler", "dlss", "rr", "on", "framegen", "3x", "framegen_by", "skodar")), "dlss,on,3x,skodar");
+            Same("coherent: no card found, as chosen", fixedRows(null, Stored("upscaler", "dlss", "framegen_by", "dlss")), "dlss,off,off,dlss");
+            Same("coherent: upscaler off, no frame generation", fixedRows("NVIDIA GeForce RTX 5080", Stored("upscaler", "off", "framegen", "2x", "rr", "on")), "off,off,off,default");
+            Same("coherent: FSR, no Ray Reconstruction", fixedRows("NVIDIA GeForce RTX 5080", Stored("upscaler", "fsr", "rr", "on")), "fsr,off,off,default");
+            Same("coherent: what changed is said", Coherent.Fix(Stored("upscaler", "off", "framegen", "2x"), "NVIDIA GeForce RTX 5080"), "Frame generation needs DLSS or FSR upscaling: off.");
+            Same("coherent: nothing to put right", Coherent.Fix(Stored("upscaler", "dlss", "framegen", "2x"), "NVIDIA GeForce RTX 4070"), "");
+
             Opt[] opts = Settings.Options();
             Rows(opts, args.Length > 0 ? args[0] : ".");
+            // No Ray tracing preset writes what breaks the game: the sun's shadows Low (blocky tiles, N12-122-sunLow).
+            Opt rays0 = Array.Find(opts, o => o.Key == "raytracing");
+            foreach (string[] p in rays0.Presets)
+                if (p != null) Same("ray tracing presets: sun shadows never low", p[Array.IndexOf(rays0.Inis, "rt_directional_shadows")] == "low" ? "low" : "safe", "safe");
             // What Recommended sets is in the rows' lists.
             foreach (KeyValuePair<string, string> p in Recommended.For("NVIDIA GeForce RTX 4060", 8, 15.8, 12, 1080))
                 Same("recommended " + p.Key + "=" + p.Value + " is a row's value", (Array.IndexOf(Array.Find(opts, o => o.Key == p.Key).Values, p.Value) >= 0).ToString(), "True");

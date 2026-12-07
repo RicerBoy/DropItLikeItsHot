@@ -198,7 +198,14 @@ fn look() -> (Option<Figures>, u64) {
     }
     let asked = ASKED.load(Relaxed);
     l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
+        budget: if asked == 0 {
+            system
+        } else {
+            if asked > system {
+                larp_core::sense::fixed("--card-budget", asked >> 20, "more than the system gives the game on the card", system >> 20);
+            }
+            system.min(asked)
+        },
         system,
         used,
     });

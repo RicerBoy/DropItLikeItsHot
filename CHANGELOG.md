@@ -1,6 +1,12 @@
 # larp-dilih changelog
 
 ## 1.2.4 (not released yet)
+- **Safe settings:** the game never runs on a setting known to break it or one that makes no sense, from
+  settings.ini, F10, the launcher, the game's own menu, `LARP_*` variables or `larp run` options; the nearest safe
+  value runs and the log says so once (README, "Safe settings"). `LARP_NVIDIA_SHADOW_REPLACE=1` (blocky shadows)
+  and `LARP_AMD_GLASS_PREPASS=1` (AMD crash) now need `LARP_DEV=1`; out-of-range variables are held to their range;
+  frame generation is off while the upscaler is off; DLSS, DLSS/Skodar frame generation and Reflex choices are not
+  offered on cards without them; memory budgets under 1536 MB or above the card's memory are corrected.
 - **Crash fix: lower resolutions no longer end the game at start** (a breakpoint, 0x80000003, at title+0x247af2d,
   seen in a player's crash log): the title's back-buffer pool breaks when smaller back buffers leave more than 2 MiB
   of it unused; that check is removed and the pool raised to 192 MiB (Bad3r, from larp-linux 9a1a24e).

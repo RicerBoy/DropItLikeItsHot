@@ -207,10 +207,10 @@ fn act_on(s: &mut State, act: u32) {
     if let (Some(e), Item::Opt(o)) = (s.menu.edit, item) {
         let n = s.opts[o].def.choices.len() + 1;
         if act & LEFT != 0 {
-            s.menu.edit = Some((e + n - 1) % n);
+            s.menu.edit = Some(step(s, o, e, n - 1));
             return;
         } else if act & RIGHT != 0 {
-            s.menu.edit = Some((e + 1) % n);
+            s.menu.edit = Some(step(s, o, e, 1));
             return;
         } else if act & CONFIRM != 0 {
             s.menu.edit = None;
@@ -240,8 +240,8 @@ fn act_on(s: &mut State, act: u32) {
                     let n = s.opts[o].def.choices.len() + 1;
                     let e = index(s.opts[o].wanted);
                     s.menu.edit = Some(match act {
-                        a if a & LEFT != 0 => (e + n - 1) % n,
-                        a if a & RIGHT != 0 => (e + 1) % n,
+                        a if a & LEFT != 0 => step(s, o, e, n - 1),
+                        a if a & RIGHT != 0 => step(s, o, e, 1),
                         _ => e,
                     });
                 }
@@ -263,6 +263,27 @@ fn act_on(s: &mut State, act: u32) {
     let page = s.menu.page;
     let at = s.menu.cursor[page];
     s.menu.top[page] = in_view(s.menu.top[page], at);
+}
+
+/// The next place from `e` by `by` (1 right, the list's length less one left) in option `o`'s list
+/// (0: default) that the menu offers: not what the card cannot run, nor frame generation with the
+/// upscaler off (`super::coherent::offered`).
+fn step(s: &State, o: usize, e: usize, by: usize) -> usize {
+    let def = s.opts[o].def;
+    let n = def.choices.len() + 1;
+    let nvidia = larp_gpu::vendor::nvidia_features();
+    let upscaler_off = s
+        .opts
+        .iter()
+        .any(|x| x.def.target == Target::Upscaler && x.written() == Some(0.0));
+    let mut at = e;
+    for _ in 0..n {
+        at = (at + by) % n;
+        if at == 0 || super::coherent::offered(def.key, def.choices[at - 1].value, nvidia, upscaler_off) {
+            return at;
+        }
+    }
+    e
 }
 
 /// The first row shown so that row `at` is in view, from `top`.
@@ -307,6 +328,9 @@ fn change(s: &mut State, o: usize, to: Pick) {
         When::Start(why) | When::Restart(why) => format!("at the next start ({why})"),
     };
     println!("settings       menu: {} {} -> {}, {when}; {saved}", def.key, was, opt.text(to));
+    if matches!(def.target, Target::Upscaler | Target::UpscalerScale | Target::FrameGeneration | Target::FrameGenerator) {
+        super::cohere(&mut s.opts, true);
+    }
 }
 
 /// The menu as it stands, shown from the next present.

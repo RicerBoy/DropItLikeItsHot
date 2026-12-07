@@ -4,11 +4,13 @@
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
+//! * [`sense`]: safe settings: the switches that break the game, and one line per value replaced.
 
 pub mod config;
 pub mod logging;
 pub mod pad;
 pub mod policy;
+pub mod sense;
 pub mod switch;
 
 pub use config::Config;
