@@ -249,6 +249,8 @@ Ported from other larp repositories (GPL-3.0-or-later), each credited in `CREDIT
 - The captured cursor's clip put back (larpcity/larp #1890 by Anon0ne): Windows drops a clip when another window
   takes the front even for a moment, or the window moves or the display changes; on those messages and at most every
   50 ms of mouse input the clip is checked and, with the game's window in front, set again.
+- Pad only (`LARP_CONTROLS=pad`; larpcity/larp #1538 by vanya890): the cursor is hidden over the game's client area
+  while its window is in front (`WM_SETCURSOR`, `HTCLIENT` only); nothing is clipped or captured.
 
 ## HDR, exposure, button prompts, mod-menu hold
 

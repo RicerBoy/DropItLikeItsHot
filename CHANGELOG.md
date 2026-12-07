@@ -122,6 +122,8 @@ it changes speed or behaviour:
   Anon0ne). Keyboard and mouse without bindings.ini.
 - **The mouse stays in the game's window** after a notification or another window takes the front, or the window
   moves: the captured cursor's clip is put back (larpcity/larp #1890 by Anon0ne).
+- **No mouse cursor over the picture when playing with a controller only** (`LARP_CONTROLS=pad`); the title bar
+  and borders keep theirs (larpcity/larp #1538 by vanya890).
 
 ## 1.2.3 (2026-12-07)
 **Against 1.2.2 on the same bench** (Jason's house, continuous pans, 1440p DLSS Quality + Ray Reconstruction, RT on,

@@ -400,6 +400,13 @@ fn set_capture(hwnd: *mut c_void, capture: bool) {
     }
 }
 
+/// Whether a pad-only window message hides the cursor: `WM_SETCURSOR` over the
+/// client area of the window in front.
+fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    message == wm::WM_SETCURSOR && foreground && (lparam as u16) == wm::HTCLIENT as u16
+}
+
 /// A window message (through `mnk::window_message`, only while `bindings.ini`
 /// is off): true when it was taken (the click that captures the cursor).
 pub(super) fn handle_window_message(
@@ -413,7 +420,18 @@ pub(super) fn handle_window_message(
     };
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-    if !mnk_enabled() || hwnd.is_null() {
+    if hwnd.is_null() {
+        return false;
+    }
+    if !mnk_enabled() {
+        // Pad only (`LARP_CONTROLS=pad`): no cursor over the game's picture while its window is in front;
+        // the title bar's and borders' stay Windows' (larpcity/larp #1538 by vanya890).
+        // SAFETY: plain queries and a null cursor, on the window's thread.
+        let foreground = unsafe { wm::GetForegroundWindow() } == hwnd;
+        if should_hide_pad_cursor(message, lparam, foreground) {
+            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            return true;
+        }
         return false;
     }
     register_raw_mouse(hwnd);
@@ -602,6 +620,16 @@ shoot_key = Mouse5
         assert!(!clip_check_due(1_000_000 + CLIP_CHECK_US - 1, 1_000_000, false));
         assert!(clip_check_due(1_000_000 + CLIP_CHECK_US, 1_000_000, false));
         assert!(clip_check_due(1_000_001, 1_000_000, true));
+    }
+
+    #[test]
+    fn pad_only_hides_the_cursor_only_over_the_front_windows_client_area() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        assert!(should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCLIENT as isize, true));
+        assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCAPTION as isize, true));
+        assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTLEFT as isize, true));
+        assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCLIENT as isize, false));
+        assert!(!should_hide_pad_cursor(wm::WM_MOUSEMOVE, wm::HTCLIENT as isize, true));
     }
 
     #[test]
