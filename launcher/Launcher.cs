@@ -746,7 +746,7 @@ namespace Larp
             list.Add(new Opt(Group.FrameGen, "mfg_unlocker", "MFG Unlocker", "off",
                 new string[] { "off", "on" },
                 new string[] { "Off", "On" },
-                "Loads the MFG Unlocker mod you put in bin\\mfg\\ or beside larp.exe (its winmm.dll; not part of larp): it unlocks DLSS frame generation on cards NVIDIA doesn't enable it for. Off leaves a winmm.dll beside larp.exe unloaded.") { Env = "LARP_MFG_UNLOCKER", Sets = new string[] { "0", "1" } });
+                "Loads the MFG Unlocker mod (the MFG Unlocker button below gets it, or put its winmm.dll in bin\\mfg\\ or beside larp.exe; not part of larp): it unlocks DLSS frame generation on cards NVIDIA doesn't enable it for. Off leaves a winmm.dll beside larp.exe unloaded.") { Env = "LARP_MFG_UNLOCKER", Sets = new string[] { "0", "1" } });
             list.Add(new Opt(Group.Upscaling, "sharpen_mode", "DLSS sharpener", "nis",
                 new string[] { "nis", "cas" },
                 new string[] { "NVIDIA Image Scaling", "AMD FidelityFX CAS" },
@@ -1134,7 +1134,15 @@ namespace Larp
             card = Page("Upscaling", "The upscaler and Ray Reconstruction, the render size it starts from, and the sharpening after it");
             Fit(card, Rows(card, Group.Upscaling, Inset).Bottom);
             card = Page("Frame generation", "The frame rate, and the frames generated between the game's own");
-            Fit(card, Rows(card, Group.FrameGen, Inset).Bottom);
+            int mfgX = Inset + OptionsPanel.LabelWidth, mfgY = Rows(card, Group.FrameGen, Inset).Bottom + 8;
+            Button mfg = null;
+            mfg = Do(ref mfgX, mfgY, 260, "MFG Unlocker", delegate
+                {
+                    MfgUnlocker.Get(this, mfg, delegate(string got) { store.Set("mfg_unlocker", "on"); store.Save(); Push(); Fill(); });
+                },
+                "Downloads the latest MFG Unlocker (github.com/dashdogy/MFG-Unlocker, someone else's mod, MIT licence), checks it against the release's checksums, installs it as bin\\mfg\\winmm.dll and turns the MFG Unlocker row on. Press it again to update.");
+            card.Controls.Add(mfg);
+            Fit(card, mfgY + 32);
             card = Page("Picture", "Ray-traced shadows, the game's own screen effects, its colour and brightness, and texture detail");
             Fit(card, Rows(card, Group.Picture, Inset).Bottom);
             card = Page("Controls", "Mouse and keyboard, and the button pictures in the game's prompts");

@@ -534,6 +534,15 @@ namespace Larp
             ds4.AddRange(ds);
             Same("pads: DS4 and DualSense keep them", (Pads.DualSenseOnly(ds4) != null).ToString(), "False");
 
+            // MFG Unlocker: the release's SHA256SUMS.txt (v1.7.3's), a name that can't go into a URL, a missing DLL line
+            string sums = "004A22747FD00AA0EA906B5D9A6F2F7EF35578631B7F3849DA73CBA811CD1222  MFGUnlocker-v1.7.3.zip" + nl
+                + "AE31D1D40AD47C017E7A61C94B40EE828475EBC544BF4A84711C70B7FA46DB7C  MFGUnlocker.dll" + nl;
+            string mz, mzs, mds;
+            Same("mfg: sums", MfgUnlocker.ParseSums(sums, out mz, out mzs, out mds) + " " + mz + " " + MfgUnlocker.Version(mz) + " " + mzs.Substring(0, 4) + " " + mds.Substring(0, 4),
+                "True MFGUnlocker-v1.7.3.zip v1.7.3 004A AE31");
+            Same("mfg: odd zip name refused", MfgUnlocker.ParseSums(sums.Replace("v1.7.3.zip", "v1/../x.zip"), out mz, out mzs, out mds).ToString(), "False");
+            Same("mfg: no DLL line", MfgUnlocker.ParseSums(sums.Split('\n')[0], out mz, out mzs, out mds).ToString(), "False");
+
             Console.WriteLine(fails == 0 ? "launcher tests: all pass" : "launcher tests: " + fails + " failed");
             return fails == 0 ? 0 : 1;
         }

@@ -7,6 +7,9 @@
   and the launcher, whose lists mark those choices "RTX 40/50 only" (DLSS upscaling "RTX cards only" on GTX).
 - **NVIDIA CVV is no longer an option** (launcher, F10): it measured slower than Windows' GPU upload heaps (23.3 against
   25.5 fps). `LARP_CVV` now needs `LARP_DEV=1`.
+- **Launcher: MFG Unlocker button** (Frame generation page): downloads the latest MFG Unlocker
+  (github.com/dashdogy/MFG-Unlocker, MIT, not part of larp), checks the zip and the DLL against the release's
+  SHA256SUMS.txt, installs it as `bin\mfg\winmm.dll` and turns the MFG Unlocker row on. Press it again to update.
 - **Launcher: bring over from an older version**: unzip an update into a new folder and start its launcher; it
   offers to bring over the older folder's settings and saves (`data\`, copied), shaders (`cache\`, moved on the same
   drive, else copied with a progress bar) and your own `controls.ini`. Also on the Folders page. What it replaces is

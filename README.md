@@ -604,7 +604,9 @@ Ported from cuddlyblanket/larp-frontier (70710131f, 9eda4bcbe, 3e28436d7, b5214a
   loads the MFG Unlocker mod's `winmm.dll` (beside larp.exe, in `mfg\`, `%LOCALAPPDATA%\larp\mfg\`; or
   `bin\mfg\MFGUnlocker.dll`, GIMZZY's layout) before the D3D12
   device and NGX are made, for DLSS frame generation on cards NVIDIA does not offer it on. It is a third party's and
-  not shipped with larp: the player supplies it. `LARP_MFG_UNLOCKER=0` leaves a `winmm.dll` beside larp.exe unloaded.
+  not shipped with larp: the player supplies it, or the launcher's MFG Unlocker button (Frame generation page)
+  downloads the latest release from github.com/dashdogy/MFG-Unlocker, checks it against the release's checksums and
+  installs it as `bin\mfg\winmm.dll`. `LARP_MFG_UNLOCKER=0` leaves a `winmm.dll` beside larp.exe unloaded.
   The log line "DLSS: NGX's frame generation capability" says what NGX reports, and whether the unlocker was loaded.
 - **RTX 40: DLSS 3x and 4x, built in** (`dlss_mfg_unlock = on` in settings.ini, F10's Frame generation page;
   `LARP_DLSSG_UNLOCK=1`; off by default): for DLSS frame generation through Streamline (`LARP_FG_BACKEND=streamline`)
