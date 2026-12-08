@@ -222,20 +222,9 @@ impl Module {
                             || joined && k < self.blocks[b].phis.len()
                             || match (self.dx_code(i), &inst.op) {
                                 (Some(WAVE_LANE_INDEX | FLAT_THREAD_ID | WAVE_PREFIX_OP), _) => true,
-                                (
-                                    Some(
-                                        WAVE_LANE_COUNT
-                                            | WAVE_ANY
-                                            | WAVE_ALL
-                                            | WAVE_ALL_EQUAL
-                                            | WAVE_BALLOT
-                                            | WAVE_READ_FIRST
-                                            | WAVE_ACTIVE_OP
-                                            | WAVE_ACTIVE_BIT
-                                            | WAVE_ALL_BIT_COUNT,
-                                    ),
-                                    _,
-                                ) => false,
+                                (Some(WAVE_ANY | WAVE_ALL | WAVE_BALLOT | WAVE_READ_FIRST | WAVE_ACTIVE_OP | WAVE_ACTIVE_BIT), _) => {
+                                    false
+                                }
                                 (Some(WAVE_READ_AT), Op::Call(_, args)) => args.get(2).is_some_and(|&l| is_var(l)),
                                 _ => {
                                     let mut any = self.effect(i);

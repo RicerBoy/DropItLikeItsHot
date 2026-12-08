@@ -429,12 +429,6 @@ impl Shader {
             (Some(g), Some(64), None) if g % 64 == 0 && self.lds_dwords == 0 && self.lds.is_none() => g,
             _ => return Err("lane pairs: not a compute program of whole 64-lane waves without group memory"),
         };
-        // Clean up dead/constant/uniform values before lane-pairing so `pair_lanes` does not
-        // duplicate dead varying regions or fail on folds `opt` removes.
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
-        if passes != 0 {
-            self.m.optimise(passes);
-        }
         let counter = if group > 64 {
             self.lds_dwords = 1;
             Some((self.lds(), 0, mode))

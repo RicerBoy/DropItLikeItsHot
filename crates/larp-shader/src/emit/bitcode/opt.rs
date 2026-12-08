@@ -632,54 +632,11 @@ impl Module {
                     if let Some(r) = check_pair(a, b).or_else(|| check_pair(b, a)) {
                         return Some(r);
                     }
-                    // `(x & m1) | (x & m2)` -> `x & (m1 | m2)`
-                    if op == Bin::Or
-                        && let (V::Inst(ai), V::Inst(bi)) = (a, b)
-                        && let (Op::Bin(Bin::And, ax, ay), Op::Bin(Bin::And, bx, by)) =
-                            (self.insts[ai as usize].op.clone(), self.insts[bi as usize].op.clone())
-                    {
-                        let p1 = match (self.int_k(ax), self.int_k(ay)) {
-                            (None, Some((_, m))) => Some((ax, m)),
-                            (Some((_, m)), None) => Some((ay, m)),
-                            _ => None,
-                        };
-                        let p2 = match (self.int_k(bx), self.int_k(by)) {
-                            (None, Some((_, m))) => Some((bx, m)),
-                            (Some((_, m)), None) => Some((by, m)),
-                            _ => None,
-                        };
-                        if let (Some((x1, m1)), Some((x2, m2))) = (p1, p2)
-                            && x1 == x2
-                        {
-                            let k = self.k(ty, bits, m1 | m2);
-                            self.insts[i as usize].op = Op::Bin(Bin::And, x1, k);
-                            *changed = true;
-                            return None;
-                        }
-                    }
                 }
                 // Constant reassociation & shift-mask idioms when RHS is a constant.
                 if let (V::Inst(ai), Some(c2)) = (a, kb) {
                     let inner = self.insts[ai as usize].op.clone();
                     match (op, inner) {
-                        // `(x | m1) & m2`: if `(m1 & m2) == 0` -> `x & m2`; if `(m1 & m2) == m2` -> `m2`.
-                        (Bin::And, Op::Bin(Bin::Or, ix, iy)) => {
-                            let pair = match (self.int_k(ix), self.int_k(iy)) {
-                                (None, Some((_, m1))) => Some((ix, m1)),
-                                (Some((_, m1)), None) => Some((iy, m1)),
-                                _ => None,
-                            };
-                            if let Some((x, m1)) = pair {
-                                if (m1 & c2) == 0 {
-                                    self.insts[i as usize].op = Op::Bin(Bin::And, x, b);
-                                    *changed = true;
-                                    return None;
-                                }
-                                if (m1 & c2) == c2 {
-                                    return Some(b);
-                                }
-                            }
-                        }
                         // `(x << s) >> s` -> `x & (all >> s)` (unsigned)
                         (Bin::LShr, Op::Bin(Bin::Shl, x, s1))
                             if c2 < u64::from(bits) && self.int_k(s1).is_some_and(|k| k.1 == c2) =>
@@ -822,73 +779,14 @@ impl Module {
                 if a == b {
                     return Some(self.bool(holds(0, 0, 32)));
                 }
-                // A bit widened and tested again is the bit (or its negation).
-                if let Some((bits, kb)) = self.int_k(b) {
-                    let all = mask(bits);
-                    if let V::Inst(z) = a {
-                        match self.insts[z as usize].op {
-                            Op::Cast(Cast::ZExt, x) if self.type_of(x) == ty => {
-                                if (p == pred::NE && kb == 0) || (p == pred::EQ && kb == 1) {
-                                    return Some(x);
-                                }
-                                if (p == pred::EQ && kb == 0) || (p == pred::NE && kb == 1) {
-                                    let yes = self.bool(true);
-                                    self.insts[i as usize].op = Op::Bin(Bin::Xor, x, yes);
-                                    *changed = true;
-                                    return None;
-                                }
-                            }
-                            Op::Cast(Cast::SExt, x) if self.type_of(x) == ty => {
-                                if (p == pred::NE && kb == 0) || (p == pred::EQ && kb == all) {
-                                    return Some(x);
-                                }
-                                if (p == pred::EQ && kb == 0) || (p == pred::NE && kb == all) {
-                                    let yes = self.bool(true);
-                                    self.insts[i as usize].op = Op::Bin(Bin::Xor, x, yes);
-                                    *changed = true;
-                                    return None;
-                                }
-                            }
-                            // `cmp(select(c, k1, k2), k3)` -> `c`, `!c`, `true`, or `false`.
-                            Op::Select(c, t, f) => {
-                                if let (Some((_, kt)), Some((_, kf))) = (self.int_k(t), self.int_k(f)) {
-                                    let th = holds(kt, kb, bits);
-                                    let fh = holds(kf, kb, bits);
-                                    if th == fh {
-                                        return Some(self.bool(th));
-                                    }
-                                    if th {
-                                        return Some(c);
-                                    }
-                                    let yes = self.bool(true);
-                                    self.insts[i as usize].op = Op::Bin(Bin::Xor, c, yes);
-                                    *changed = true;
-                                    return None;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                // Non-wrapping `(x + y) < y` (unsigned 32-bit wrap test, e.g. `Lower::shifted`):
-                // when `upper_bound(x) + upper_bound(y) <= 0xFFFF_FFFF`, the sum cannot wrap.
-                if p == pred::IULT
-                    && self.int_bits(self.type_of(a)) == Some(32)
-                    && let V::Inst(ai) = a
-                    && let Op::Bin(Bin::Add, ax, ay) = self.insts[ai as usize].op
+                // A bit widened and tested again is the bit.
+                if p == pred::NE
+                    && self.int_k(b).is_some_and(|k| k.1 == 0)
+                    && let V::Inst(z) = a
+                    && let Op::Cast(Cast::ZExt, x) = self.insts[z as usize].op
+                    && self.type_of(x) == ty
                 {
-                    let other = if ay == b {
-                        Some(ax)
-                    } else if ax == b {
-                        Some(ay)
-                    } else {
-                        None
-                    };
-                    if let Some(other) = other
-                        && self.upper_bound(other, 8) + self.upper_bound(b, 8) <= 0xFFFF_FFFF
-                    {
-                        return Some(self.bool(false));
-                    }
+                    return Some(x);
                 }
                 // `(x + c1) == c2` -> `x == (c2 - c1)`, `(x - c1) == c2` -> `x == (c2 + c1)`,
                 // `(x ^ c1) == c2` -> `x == (c2 ^ c1)` (and `!=`).
@@ -980,16 +878,6 @@ impl Module {
                     if kt == Some(1) {
                         // `select(c, true, f)` -> `c | f` (feeds FACTS / boolean folding)
                         self.insts[i as usize].op = Op::Bin(Bin::Or, c, f);
-                        *changed = true;
-                        return None;
-                    }
-                    if t == c {
-                        self.insts[i as usize].op = Op::Bin(Bin::Or, c, f);
-                        *changed = true;
-                        return None;
-                    }
-                    if f == c {
-                        self.insts[i as usize].op = Op::Bin(Bin::And, c, t);
                         *changed = true;
                         return None;
                     }
@@ -1369,43 +1257,6 @@ impl Module {
         let fixed = (passes & FIXED != 0).then(|| !self.stores_to_buffers());
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
-        let (yes, no) = (self.bool(true), self.bool(false));
-        // Edge-specific FACTS on Phi incoming values: when predecessor `from` ends in
-        // `CondBr(c, t, f)` with `t != f`, `c` is known on the edge `from -> b`.
-        if passes & FACTS != 0 {
-            for &b in &tree.order {
-                for &p in &self.blocks[b].phis {
-                    let Op::Phi(incoming) = &self.insts[p as usize].op else {
-                        continue;
-                    };
-                    let mut updates: Vec<(usize, V)> = Vec::new();
-                    for (idx, &(v, from)) in incoming.iter().enumerate() {
-                        if let Some(Term::CondBr(c, t, f)) = self.blocks[from].term
-                            && t != f
-                            && (t == b || f == b)
-                        {
-                            let taken = t == b;
-                            if v == c {
-                                updates.push((idx, if taken { yes } else { no }));
-                            } else if let V::Inst(vi) = v
-                                && let Op::Select(sc, st, sf) = self.insts[vi as usize].op
-                                && sc == c
-                            {
-                                updates.push((idx, if taken { st } else { sf }));
-                            }
-                        }
-                    }
-                    if !updates.is_empty()
-                        && let Op::Phi(incoming) = &mut self.insts[p as usize].op
-                    {
-                        for (idx, nv) in updates {
-                            incoming[idx].0 = nv;
-                        }
-                        changed = true;
-                    }
-                }
-            }
-        }
         // Joins of one value: until none is left (one gone can leave
         // another with one value).
         if passes & FOLD != 0 {
@@ -1422,16 +1273,9 @@ impl Module {
                         };
                         let mut one = None;
                         let mut same = true;
-                        let mut saw_undef = false;
                         for &(v, _) in incoming {
                             let v = resolve(&repl, v);
                             if v == V::Inst(p) {
-                                continue;
-                            }
-                            if let V::Const(ci) = v
-                                && matches!(self.consts[ci as usize].1, Const::Undef)
-                            {
-                                saw_undef = true;
                                 continue;
                             }
                             match one {
@@ -1440,9 +1284,7 @@ impl Module {
                                 Some(_) => same = false,
                             }
                         }
-                        if let (true, Some(v)) = (same, one)
-                            && (!saw_undef || matches!(v, V::Const(_)))
-                        {
+                        if let (true, Some(v)) = (same, one) {
                             repl[p as usize] = Some(v);
                             again = true;
                             changed = true;
@@ -1457,6 +1299,7 @@ impl Module {
         // The reads of the block being walked since its last store.
         let mut read: HashMap<Key, V> = HashMap::new();
         let mut facts = Facts::default();
+        let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
             Leave(Vec<Key>, Learned),
@@ -2006,45 +1849,6 @@ mod tests {
             assert_eq!(s.m.int_k(rhs), Some((32, 32)));
         } else {
             panic!("expected simplified Cmp");
-        }
-
-        // Wave 8: cmp(select(c, 1, 0), 0) != -> c, non-wrapping (tid + 12) < 12 -> false,
-        // (x | 16) & 15 -> x & 15, (x & 3) | (x & 12) -> x & 15
-        let k1 = s.m.i32(1);
-        let k0 = s.m.i32(0);
-        let k12 = s.m.i32(12);
-        let k15 = s.m.i32(15);
-        let k3 = s.m.i32(3);
-        let sel01 = s.m.select(b, c, k1, k0);
-        let cmp_sel = s.m.cmp(b, pred::NE, sel01, k0);
-        let V::Inst(i_cs) = cmp_sel else { unreachable!() };
-        assert_eq!(s.m.simplify(i_cs, &mut changed), Some(c));
-
-        let tid_plus = s.m.bin(b, Bin::Add, tid, k12);
-        let wrap_chk = s.m.cmp(b, pred::IULT, tid_plus, k12);
-        let V::Inst(i_wc) = wrap_chk else { unreachable!() };
-        assert_eq!(s.m.simplify(i_wc, &mut changed).and_then(|v| s.m.int_k(v)), Some((1, 0)));
-
-        let or16 = s.m.bin(b, Bin::Or, x, k16);
-        let and15 = s.m.bin(b, Bin::And, or16, k15);
-        let V::Inst(i_a15) = and15 else { unreachable!() };
-        changed = false;
-        assert!(s.m.simplify(i_a15, &mut changed).is_none());
-        assert!(changed);
-        assert!(matches!(s.m.insts[i_a15 as usize].op, Op::Bin(Bin::And, lhs, rhs) if lhs == x && rhs == k15));
-
-        let a3 = s.m.bin(b, Bin::And, x, k3);
-        let a12 = s.m.bin(b, Bin::And, x, k12);
-        let or_masks = s.m.bin(b, Bin::Or, a3, a12);
-        let V::Inst(i_om) = or_masks else { unreachable!() };
-        changed = false;
-        assert!(s.m.simplify(i_om, &mut changed).is_none());
-        assert!(changed);
-        if let Op::Bin(Bin::And, lhs, rhs) = s.m.insts[i_om as usize].op {
-            assert_eq!(lhs, x);
-            assert_eq!(s.m.int_k(rhs), Some((32, 15)));
-        } else {
-            panic!("expected merged mask And");
         }
     }
 }
