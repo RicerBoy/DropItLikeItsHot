@@ -247,7 +247,7 @@ function Get-Version([string]$file) { (Get-Item (Join-Path $bin $file)).VersionI
 
 # Every file against the allowlist: no game data, no preview runtime, no cache, save or log.
 $allowed = @(
-    '^(README\.txt|HOW-TO-PLAY\.txt|BUILD\.txt|SOURCE-OFFER\.txt|LICENSE|CREDITS\.md|CHANGELOG\.md|options\.ini|configure\.cmd|series-[sx]\.cmd|larp-launcher\.exe)$'
+    '^(README\.txt|HOW-TO-PLAY\.txt|BUILD\.txt|SOURCE-OFFER\.txt|LICENSE|CREDITS\.md|CHANGELOG\.md|options\.ini|configure\.cmd|series-[sx]\.cmd|larp-launcher\.exe|controls\.ini)$'
     '^bin\\(larp\.exe|launch\.ps1|configure\.ps1|msvcp140\.dll|vcruntime140(_1)?\.dll|SDL3\.dll)$'
     '^bin\\D3D12\\(D3D12Core|d3d12SDKLayers)\.dll$'
     '^bin\\dlss\\nvngx_dlss[dg]?\.dll$'
