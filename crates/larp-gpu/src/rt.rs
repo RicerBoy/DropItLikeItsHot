@@ -2024,10 +2024,10 @@ struct Job {
     /// A build's in a reserved block: the span of its destination's bytes, and the bytes it was
     /// taken for ([`placed`]).
     span: Option<(Arc<Span>, u64)>,
-    /// A build's: its range of the title's scratch buffer, the host address and the bytes
-    /// ([`title_scratch`]). `None` for a rehydrate's: the title gives a rehydrate no scratch,
-    /// and the layer's own is used.
-    scratch: Option<(u64, u64)>,
+    /// A build's: its range of the title's scratch buffer, the host address, bytes, and host
+    /// buffer ([`title_scratch`]). `None` for a rehydrate's: the title gives a rehydrate no
+    /// scratch, and the layer's own is used.
+    scratch: Option<(u64, u64, ID3D12Resource)>,
     /// Where the title asks for the structure's compacted size (its post-build
     /// descriptions' destinations).
     posts: Vec<u64>,
@@ -2101,7 +2101,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
 /// reuse the buffer the title puts an unordered access barrier, as on the console. Refused,
 /// counted (the record at `dest` ends), when the description names no scratch, the address
 /// is in no memory the card owns, or its host address is not on 256 bytes.
-fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
+fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64, ID3D12Resource)> {
     let refuse = |why: usize| {
         C[why].fetch_add(1, Ordering::Relaxed);
         map().as_mut().and_then(|m| gone(m, dest));
@@ -2128,8 +2128,9 @@ fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
     if !gpu.is_multiple_of(256) {
         return refuse(C_SCRATCH_UNALIGNED);
     }
+    let buf = copy.buffer.clone();
     COPIES.with(|c| c.borrow_mut().push((copy, at, range)));
-    Some((gpu, range))
+    Some((gpu, range, buf))
 }
 
 /// The compacted-size asks of the 80-byte build description at `d`: its post-build
@@ -3225,6 +3226,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // The builds.
     let mut descs = Vec::new();
+    // Unique host buffers written by this call's builds, position copies, and post-build info,
+    // for scoped post-build UAV barriers (`LARP_RT_NARROW_BARRIERS=1`).
+    let mut written_resources: Vec<ID3D12Resource> = Vec::new();
+    let push_unique = |list: &mut Vec<ID3D12Resource>, res: &ID3D12Resource| {
+        let raw = res.as_raw();
+        if !list.iter().any(|r| r.as_raw() == raw) {
+            list.push(res.clone());
+        }
+    };
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
     // offset in it, for a rehydrate).
     let mut scratch_at: Vec<Result<u64, u64>> = Vec::new();
@@ -3332,15 +3342,18 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 }
             }
             let need = if updating { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
-            match job.scratch {
+            match &job.scratch {
                 // (an update the layer makes a full build needs the full build's scratch, more
                 // than the title gave it)
-                Some((_, range)) if need > range => {
+                Some((_, range, _)) if need > *range => {
                     C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
                     gone(m, job.dest);
                     continue;
                 }
-                Some((at, _)) => scratch_at.push(Ok(at)),
+                Some((at, _, buf)) => {
+                    scratch_at.push(Ok(*at));
+                    push_unique(&mut written_resources, buf);
+                }
                 None => {
                     scratch_at.push(Err(scratch_len));
                     scratch_len += need.max(1).next_multiple_of(256);
@@ -3353,6 +3366,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 None => info.ResultDataMaxSizeInBytes,
             };
             l.keep(&resource);
+            push_unique(&mut written_resources, &resource);
             let span = job.span.as_ref().map(|s| s.0.clone());
             keep_span(l, &span);
             // (a prebuilt structure's range: not handed out again before this list has run,
@@ -3573,7 +3587,23 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        l4.ResourceBarrier(&[uav_barrier()]);
+        if narrow_barriers() {
+            if let Some(s) = &scratch {
+                push_unique(&mut written_resources, s);
+            }
+            if !writes.is_empty() {
+                push_unique(&mut written_resources, &ready.copies._pool);
+            }
+            if let Some(p) = &post {
+                push_unique(&mut written_resources, &p.resource);
+            }
+            let after: Vec<D3D12_RESOURCE_BARRIER> = written_resources.iter().map(uav_barrier_for).collect();
+            if !after.is_empty() {
+                l4.ResourceBarrier(&after);
+            }
+        } else {
+            l4.ResourceBarrier(&[uav_barrier()]);
+        }
     }
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
@@ -3861,23 +3891,26 @@ fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
     }
 }
 
-/// A UAV barrier on `resource` alone with `LARP_RT_NARROW_BARRIERS=1` (off by default; CNF's larp
-/// 2026-12-07 by way of cuddlyblanket/larp-frontier bdbfdeb50, on there): the structure copies and the
-/// instance arrays wait only on what they wrote, not on every UAV write before them. Off: a barrier on all
-/// of them, as before.
-fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+/// `LARP_RT_NARROW_BARRIERS=1` (on by default; CNF's larp 2026-12-07 by way of
+/// cuddlyblanket/larp-frontier bdbfdeb50, extended to post-build barriers): structure builds,
+/// copies, and instance arrays wait only on the resources they wrote, not on every UAV write.
+fn narrow_barriers() -> bool {
     static NARROW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let narrow = *NARROW.get_or_init(|| {
+    *NARROW.get_or_init(|| {
         let on = match std::env::var("LARP_RT_NARROW_BARRIERS") {
             Ok(v) => matches!(v.trim(), "1" | "on"),
             Err(_) => true,
         };
         if on {
-            tracing::info!("ray tracing: structure copies and instance arrays wait on what they wrote alone (LARP_RT_NARROW_BARRIERS=1)");
+            tracing::info!("ray tracing: structure builds, copies, and instance arrays wait on what they wrote alone (LARP_RT_NARROW_BARRIERS=1)");
         }
         on
-    });
-    if !narrow {
+    })
+}
+
+/// A UAV barrier on `resource` alone when [`narrow_barriers`] is on; a global UAV barrier when off.
+fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    if !narrow_barriers() {
         return uav_barrier();
     }
     D3D12_RESOURCE_BARRIER {
