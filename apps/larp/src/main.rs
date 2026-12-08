@@ -178,6 +178,9 @@ enum Command {
         /// Threads (default: every logical processor).
         #[arg(long)]
         jobs: Option<usize>,
+        /// Progress as lines on stdout (`progress <done>/<total> <phase> <seconds left>`), for the launcher.
+        #[arg(long)]
+        progress: bool,
     },
 }
 
@@ -263,7 +266,7 @@ fn main() -> Result<()> {
             larp_hle::modules::gameinput::list_pads(test, &mut |line| println!("{line}"));
             Ok(())
         }
-        Command::Precompile { paths, used_only, if_needed, jobs } => precompile::run(paths, used_only, if_needed, jobs),
+        Command::Precompile { paths, used_only, if_needed, jobs, progress } => precompile::run(paths, used_only, if_needed, jobs, progress),
     }
 }
 

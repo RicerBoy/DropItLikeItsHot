@@ -83,6 +83,12 @@
 - **Store fix: an add-on or store query could read past a table and crash or misbehave** (Skodar, larp-dilih 1.2.2
   Skodar build): the offline store now answers the five result calls it lacked (consumable balance and
   fulfillment, purchase, redeem and product pages) with the store's offline error, as the calls before them do.
+- **Shaders are prepared before play:** Play first makes the game's shaders and pipelines with the game closed, on
+  every core, in a "Preparing shaders" window with a progress bar and the time left, then starts the game. It runs
+  only when something changed (first install, a larp, game or driver update, other settings, new pipelines the last
+  session used) and returns in about 3 seconds otherwise; Cancel plays right away. The first session after a fresh
+  install still makes its pipelines while it plays (they need what a run records); every Play after it makes them
+  first. Setting: Advanced > Prepare shaders and F10 > Display (auto, on, off).
 - **Crash fix: lower resolutions no longer end the game at start** (a breakpoint, 0x80000003, at title+0x247af2d,
   seen in a player's crash log): the title's back-buffer pool breaks when smaller back buffers leave more than 2 MiB
   of it unused; that check is removed and the pool raised to 192 MiB (Bad3r, from larp-linux 9a1a24e).

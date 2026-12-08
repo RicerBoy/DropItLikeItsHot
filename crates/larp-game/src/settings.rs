@@ -97,6 +97,9 @@ pub enum Target {
     /// The automatic kept textures' cap on cards of 12 GB or less
     /// (`larp_gpu::mips::ask_auto_cap`): 0 off, 1 on.
     KeptAutoCap,
+    /// Read by the launcher, not the game: whether Play prepares the
+    /// shaders first (`larp precompile`), by the text of the choice.
+    Launcher,
 }
 
 /// A setting of the performance panel.
@@ -199,6 +202,7 @@ impl Target {
             Target::VramLimit => Some("off: the system's budget"),
             Target::KeptTextures => Some("a 24th of the target on cards of 12 GB or less, else the budget alone"),
             Target::KeptAutoCap => Some("on"),
+            Target::Launcher => Some("auto"),
         }
     }
 
@@ -229,7 +233,8 @@ impl Target {
             | Target::HdrTonemap { .. }
             | Target::VramLimit
             | Target::KeptTextures
-            | Target::KeptAutoCap => false,
+            | Target::KeptAutoCap
+            | Target::Launcher => false,
         }
     }
 }
@@ -370,7 +375,7 @@ impl Setting {
         }
         match self.key {
             "resolution" | "frame_rate" | "sync_interval" | "desired_fps" | "exposure" | "gamma" | "hud_placement" | "hud_scale"
-            | "first_person" | "motion_blur" | "motion_blur_limit" | "motion_blur_scale" | "monitor" | "frame_cap"
+            | "first_person" | "prepare_shaders" | "motion_blur" | "motion_blur_limit" | "motion_blur_scale" | "monitor" | "frame_cap"
             | "frame_pacing" => Topic::Display,
             "hdr_tonemap" | "hdr_peak_nits" | "hdr_game_nits" | "hdr_black_floor" | "hdr_highlights" | "hdr_shadows" | "hdr_contrast" | "hdr_saturation" | "hdr_vignette" => Topic::Display,
             "upscaler" | "upscaler_mode" | "upscaler_sharpening" | "scaling_mode" | "taa" | "sharpen_intensity" | "texture_detail" => {
@@ -881,6 +886,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("primary", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
         when: When::Restart("the window is made once, at the start"),
         env: Some("LARP_MONITOR"),
+    },
+    Setting {
+        key: "prepare_shaders",
+        page: Page::Picture,
+        label: "Prepare shaders before play",
+        about: "The launcher's Play first makes the game's shaders and pipelines with the game closed, on every core, so the game does not stutter making them. Auto: only when something changed (first install, a larp, game or driver update, new pipelines the last session used). On: a full check at every Play. Off: the game makes them itself while it plays.",
+        target: Target::Launcher,
+        choices: &[c("auto", 0.0), c("on", 1.0), c("off", 2.0)],
+        when: When::Restart("the launcher reads it at the next Play"),
+        env: None,
     },
     Setting {
         key: "button_prompts",
