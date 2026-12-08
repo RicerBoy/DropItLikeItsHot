@@ -536,8 +536,60 @@ impl Module {
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
             Op::Bin(op, a, b) => {
-                // Floats: `x + 0.0`, `x * 1.0` and the like are not `x` for
-                // every `x` (a negative zero, a signalling NaN).
+                let fmf = self.insts[i as usize].fmf;
+                // Fast-math float constant folding & identities (only when `fmf != 0`,
+                // so strict IEEE ops like `intersect.rs` and `legacy_mul` stay untouched).
+                if matches!(self.types[ty.0 as usize], TypeDef::Float) {
+                    if fmf == 0 {
+                        return None;
+                    }
+                    let (fa, fb) = (self.float_k(a), self.float_k(b));
+                    if let (Some(x), Some(y)) = (fa, fb) {
+                        let r = match op {
+                            Bin::Add => x + y,
+                            Bin::Sub => x - y,
+                            Bin::Mul => x * y,
+                            Bin::SDiv if y != 0.0 => x / y,
+                            _ => return None,
+                        };
+                        if r.is_finite() {
+                            return Some(self.f32(r.to_bits()));
+                        }
+                    }
+                    if fmf & super::fmf::NO_SIGNED_ZEROS != 0 {
+                        let is_zero = |k: Option<f32>| k.is_some_and(|v| v == 0.0);
+                        let is_one = |k: Option<f32>| k.is_some_and(|v| v == 1.0);
+                        if let Some(simple) = match op {
+                            Bin::Add if is_zero(fb) => Some(a),
+                            Bin::Add if is_zero(fa) => Some(b),
+                            Bin::Sub if is_zero(fb) => Some(a),
+                            Bin::Mul if is_one(fb) => Some(a),
+                            Bin::Mul if is_one(fa) => Some(b),
+                            Bin::SDiv if is_one(fb) => Some(a),
+                            _ => None,
+                        } {
+                            return Some(simple);
+                        }
+                        // Double negation: `(-0.0 - (-0.0 - x))` -> `x`.
+                        if op == Bin::Sub
+                            && fa.is_some_and(|v| v == 0.0)
+                            && let V::Inst(bi) = b
+                            && self.insts[bi as usize].fmf & super::fmf::NO_SIGNED_ZEROS != 0
+                            && let Op::Bin(Bin::Sub, p, q) = self.insts[bi as usize].op
+                            && self.float_k(p).is_some_and(|v| v == 0.0)
+                        {
+                            return Some(q);
+                        }
+                    }
+                    if fmf & (super::fmf::NO_NANS | super::fmf::NO_INFS)
+                        == (super::fmf::NO_NANS | super::fmf::NO_INFS)
+                        && op == Bin::Mul
+                        && (fa.is_some_and(|v| v == 0.0) || fb.is_some_and(|v| v == 0.0))
+                    {
+                        return Some(self.f32(0));
+                    }
+                    return None;
+                }
                 let bits = self.int_bits(ty)?;
                 let (ka, kb) = (self.int_k(a).map(|k| k.1), self.int_k(b).map(|k| k.1));
                 let all = mask(bits);
@@ -582,20 +634,72 @@ impl Module {
                 } {
                     return Some(simple);
                 }
-                // Redundant mask on a zero-extended narrower integer: `(zext x) & m == zext x`.
+                // Redundant low-bit mask: `val & m == val` when `upper_bound(val) <= m`
+                // for a contiguous low-bit mask `m` (e.g. `0xFFFF`, `0xFF`, `0x3FF`, `1`).
+                // Also collapses disjoint bit-pack masks: `((old & ~m) | x) & m` -> `x & m`.
                 if op == Bin::And {
                     let (val, m) = match (ka, kb) {
                         (None, Some(m)) => (a, m),
                         (Some(m), None) => (b, m),
                         _ => (a, 0),
                     };
-                    if m != 0
-                        && let V::Inst(vi) = val
-                        && let Op::Cast(Cast::ZExt, src) = self.insts[vi as usize].op
-                        && let Some(src_bits) = self.int_bits(self.type_of(src))
-                        && (m & mask(src_bits)) == mask(src_bits)
-                    {
-                        return Some(val);
+                    if m != 0 {
+                        if let V::Inst(vi) = val
+                            && let Op::Cast(Cast::ZExt, src) = self.insts[vi as usize].op
+                            && let Some(src_bits) = self.int_bits(self.type_of(src))
+                            && (m & mask(src_bits)) == mask(src_bits)
+                        {
+                            return Some(val);
+                        }
+                        if bits == 32 && (m & (m + 1)) == 0 && self.upper_bound(val, 4) <= m {
+                            return Some(val);
+                        }
+                        if let V::Inst(vi) = val
+                            && let Op::Bin(Bin::Or, p, q) = self.insts[vi as usize].op
+                        {
+                            let disjoint = |x: V| -> bool {
+                                if let V::Inst(xi) = x
+                                    && let Op::Bin(Bin::And, r, s) = self.insts[xi as usize].op
+                                {
+                                    self.int_k(r).is_some_and(|k| (k.1 & m) == 0)
+                                        || self.int_k(s).is_some_and(|k| (k.1 & m) == 0)
+                                } else {
+                                    false
+                                }
+                            };
+                            if disjoint(p) {
+                                let mk = self.k(ty, bits, m);
+                                self.insts[i as usize].op = Op::Bin(Bin::And, q, mk);
+                                *changed = true;
+                                return None;
+                            }
+                            if disjoint(q) {
+                                let mk = self.k(ty, bits, m);
+                                self.insts[i as usize].op = Op::Bin(Bin::And, p, mk);
+                                *changed = true;
+                                return None;
+                            }
+                        }
+                    }
+                }
+                // High-half unpack: `((low_val) | hi) >> s` -> `hi >> s` when `low_val < (1 << s)`.
+                if op == Bin::LShr
+                    && bits == 32
+                    && let (V::Inst(ai), Some(s)) = (a, kb)
+                    && s > 0
+                    && s < 32
+                    && let Op::Bin(Bin::Or, p, q) = self.insts[ai as usize].op
+                {
+                    let limit = 1u64 << s;
+                    if self.upper_bound(p, 3) < limit {
+                        self.insts[i as usize].op = Op::Bin(Bin::LShr, q, b);
+                        *changed = true;
+                        return None;
+                    }
+                    if self.upper_bound(q, 3) < limit {
+                        self.insts[i as usize].op = Op::Bin(Bin::LShr, p, b);
+                        *changed = true;
+                        return None;
                     }
                 }
                 // Bitwise/boolean complement, absorption, and idempotence:
@@ -981,9 +1085,22 @@ impl Module {
                 }
             }
             Op::Call(func, ref args) => {
+                let fname = self.funcs[func as usize].name.as_str();
+                // Under `LARP_HOST_FLOAT=1`, collapse `legacyF16ToF32(legacyF32ToF16(x)) -> x`
+                // across consecutive f16 ALU ops (eliminates redundant F2F round-trips and
+                // enables FFMA fusion; buffer/texture/export stores still convert via legacyF32ToF16).
+                if fname == "dx.op.legacyF16ToF32"
+                    && args.len() == 2
+                    && crate::emit::lower::levers::host_float_on()
+                    && let V::Inst(arg_i) = args[1]
+                    && let Op::Call(f2, ref args2) = self.insts[arg_i as usize].op
+                    && self.funcs[f2 as usize].name == "dx.op.legacyF32ToF16"
+                    && args2.len() == 2
+                {
+                    return Some(args2[1]);
+                }
                 let bits = self.int_bits(ty)?;
                 let all = mask(bits);
-                let fname = self.funcs[func as usize].name.as_str();
                 let opcode = args.first().and_then(|&a| self.int_k(a)).map(|k| k.1)?;
                 if fname.starts_with("dx.op.binary.") && args.len() == 3 {
                     let (a, b) = (args[1], args[2]);
@@ -1198,10 +1315,10 @@ impl Module {
         Some(match &inst.op {
             Op::Bin(op, a, b) => {
                 // Integer sums, products and bit operations whichever way
-                // round; float ones as written (which NaN an operation of
-                // two NaNs gives is the hardware's choice by operand).
+                // round; fast-math float add/mul also commute.
                 let commutes = matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
-                    && self.int_bits(inst.ty).is_some();
+                    && (self.int_bits(inst.ty).is_some()
+                        || (inst.fmf != 0 && matches!(op, Bin::Add | Bin::Mul)));
                 let (a, b) = if commutes && b < a {
                     (*b, *a)
                 } else {
@@ -1235,7 +1352,10 @@ impl Module {
                 let mut key_args = args.clone();
                 if key_args.len() == 3
                     && self.funcs[*f as usize].name.starts_with("dx.op.binary.")
-                    && self.int_k(key_args[0]).is_some_and(|k| matches!(k.1, 37..=40))
+                    && self.int_k(key_args[0]).is_some_and(|k| {
+                        matches!(k.1, 37..=40)
+                            || (crate::emit::lower::levers::host_float_on() && matches!(k.1, 35 | 36))
+                    })
                     && key_args[2] < key_args[1]
                 {
                     key_args.swap(1, 2);
@@ -1852,5 +1972,59 @@ mod tests {
         } else {
             panic!("expected simplified Cmp");
         }
+    }
+
+    #[test]
+    fn simplify_bitpack_and_fast_float() {
+        use crate::emit::shader::Shader;
+        let mut s = Shader::new(false);
+        let (b, i32t, f32t) = (s.entry, s.t.i32, s.t.f32);
+        let old = s.m.undef(i32t);
+        let fx = s.m.undef(f32t);
+        let h = s.op(b, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[fx]);
+        let (k16, klo, khi) = (s.m.i32(16), s.m.i32(0xFFFF), s.m.i32(0xFFFF_0000));
+
+        // Low-half pack+unpack: `((old & 0xFFFF0000) | h) & 0xFFFF` -> `h & 0xFFFF` -> `h`.
+        let keep_hi = s.m.bin(b, Bin::And, old, khi);
+        let pack_lo = s.m.bin(b, Bin::Or, keep_hi, h);
+        let unpack_lo = s.m.bin(b, Bin::And, pack_lo, klo);
+        let V::Inst(i_ulo) = unpack_lo else { unreachable!() };
+        let mut changed = false;
+        assert!(s.m.simplify(i_ulo, &mut changed).is_none());
+        assert!(changed);
+        assert_eq!(s.m.simplify(i_ulo, &mut changed), Some(h));
+
+        // High-half pack+unpack: `((old & 0xFFFF) | (h << 16)) >> 16` -> `(h << 16) >> 16` -> `h & 0xFFFF` -> `h`.
+        let keep_lo = s.m.bin(b, Bin::And, old, klo);
+        let sh_hi = s.m.bin(b, Bin::Shl, h, k16);
+        let pack_hi = s.m.bin(b, Bin::Or, keep_lo, sh_hi);
+        let unpack_hi = s.m.bin(b, Bin::LShr, pack_hi, k16);
+        let V::Inst(i_uhi) = unpack_hi else { unreachable!() };
+        changed = false;
+        assert!(s.m.simplify(i_uhi, &mut changed).is_none());
+        assert!(changed);
+        assert!(s.m.simplify(i_uhi, &mut changed).is_none());
+        assert_eq!(s.m.simplify(i_uhi, &mut changed), Some(h));
+
+        // Fast-math float identities fold when `fmf == FAST`, strict IEEE (`fmf == 0`) stays untouched.
+        let f0 = s.m.f32(0);
+        let f1 = s.m.f32(1.0f32.to_bits());
+        let fn0 = s.m.f32(0x8000_0000);
+        let strict_add = s.m.bin(b, Bin::Add, fx, f0);
+        let fast_add = s.m.bin_fmf(b, Bin::Add, fx, f0, super::super::fmf::FAST);
+        let fast_mul1 = s.m.bin_fmf(b, Bin::Mul, fx, f1, super::super::fmf::FAST);
+        let fast_mul0 = s.m.bin_fmf(b, Bin::Mul, fx, f0, super::super::fmf::FAST);
+        let neg1 = s.m.bin_fmf(b, Bin::Sub, fn0, fx, super::super::fmf::FAST);
+        let neg2 = s.m.bin_fmf(b, Bin::Sub, fn0, neg1, super::super::fmf::FAST);
+        let V::Inst(i_sa) = strict_add else { unreachable!() };
+        let V::Inst(i_fa) = fast_add else { unreachable!() };
+        let V::Inst(i_fm1) = fast_mul1 else { unreachable!() };
+        let V::Inst(i_fm0) = fast_mul0 else { unreachable!() };
+        let V::Inst(i_n2) = neg2 else { unreachable!() };
+        assert_eq!(s.m.simplify(i_sa, &mut changed), None);
+        assert_eq!(s.m.simplify(i_fa, &mut changed), Some(fx));
+        assert_eq!(s.m.simplify(i_fm1, &mut changed), Some(fx));
+        assert_eq!(s.m.simplify(i_fm0, &mut changed).and_then(|v| s.m.float_k(v)), Some(0.0));
+        assert_eq!(s.m.simplify(i_n2, &mut changed), Some(fx));
     }
 }

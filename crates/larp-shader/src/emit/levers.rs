@@ -104,8 +104,9 @@ pub(super) fn bfe_native_on() -> bool {
 }
 
 /// `LARP_HOST_FLOAT=1`: host-native float forms for `f16_bits`, `max_min`,
-/// `med3`, `fract`, and `trig_turns` (larpcity #484).
-pub(super) fn host_float_on() -> bool {
+/// `med3`, `fract`, and `trig_turns` (larpcity #484), plus DXIL fast-math flags,
+/// `v_div_fixup_f32` / `v_mad_f32` lowering, and f16 chain fusion.
+pub(in crate::emit) fn host_float_on() -> bool {
     once!("LARP_HOST_FLOAT")
 }
 

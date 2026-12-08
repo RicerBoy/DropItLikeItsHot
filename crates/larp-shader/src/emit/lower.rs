@@ -4037,7 +4037,7 @@ impl<'a> Lower<'a> {
         }
         if v.neg >> k & 1 != 0 {
             let z = self.s.m.f32(0x8000_0000);
-            f = self.s.m.bin(self.cur, Bin::Sub, z, f);
+            f = self.fbin(Bin::Sub, z, f);
         }
         Ok(f)
     }
@@ -4125,7 +4125,7 @@ impl<'a> Lower<'a> {
 
     fn fbin(&mut self, op: Bin, a: V, b: V) -> V {
         if levers::host_float_on() {
-            self.s.m.bin_fmf(self.cur, op, a, b, super::bitcode::fmf::HOST)
+            self.s.m.bin_fmf(self.cur, op, a, b, super::bitcode::fmf::FAST)
         } else {
             self.s.m.bin(self.cur, op, a, b)
         }
@@ -4405,10 +4405,10 @@ impl<'a> Lower<'a> {
     fn trig_turns(&mut self, x: V, cosine: bool) -> V {
         let c = self.cur;
         let whole = self.unary(26, x);
-        let part = self.s.m.bin(c, Bin::Sub, x, whole);
+        let part = self.fbin(Bin::Sub, x, whole);
         if levers::host_float_on() {
             let k = self.s.m.f32(TWO_PI.to_bits());
-            let angle = self.s.m.bin(c, Bin::Mul, part, k);
+            let angle = self.fbin(Bin::Mul, part, k);
             return self.unary(if cosine { 12 } else { 13 }, angle);
         }
         let zero = self.s.m.f32(0);
@@ -5317,7 +5317,7 @@ impl<'a> Lower<'a> {
             k => {
                 let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(k)];
                 let c = self.s.m.f32(factor.to_bits());
-                f = self.s.m.bin(self.cur, Bin::Mul, f, c);
+                f = self.fbin(Bin::Mul, f, c);
             }
         }
         if v.clamp {
@@ -9500,7 +9500,7 @@ impl<'a> Lower<'a> {
                 let neg = |l: &mut Self, v: V| l.s.m.cmp(c, pred::OLT, v, zero);
                 let minus = |l: &mut Self, v: V| {
                     let z = l.s.m.f32(0x8000_0000);
-                    l.s.m.bin(c, Bin::Sub, z, v)
+                    l.fbin(Bin::Sub, z, v)
                 };
                 let pick = |l: &mut Self, zv: V, yv: V, xv: V| {
                     let t = l.s.m.select(c, ymaj, yv, xv);
@@ -9539,7 +9539,7 @@ impl<'a> Lower<'a> {
                     _ => {
                         let t = pick(self, z, y, x);
                         let two = self.s.m.f32(2.0f32.to_bits());
-                        self.s.m.bin(c, Bin::Mul, t, two)
+                        self.fbin(Bin::Mul, t, two)
                     }
                 };
                 float(self, r)
@@ -9753,10 +9753,10 @@ impl<'a> Lower<'a> {
             "v_div_fixup_f32" => {
                 let (q, den, num) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 if levers::host_float_on() {
-                    // Exact IEEE-754 division `num / den` replaces the ~115-op RDNA2
+                    // Host float division `num / den` replaces the ~115-op RDNA2
                     // software Newton-Raphson sequence (`v_div_scale`/`v_div_fmas`/`v_div_fixup`);
                     // DCE removes the dead scaling/refinement instructions.
-                    let r = self.s.m.bin(c, Bin::SDiv, num, den);
+                    let r = self.fbin(Bin::SDiv, num, den);
                     return float(self, r);
                 }
                 let (qi, di, ni) = (self.as_int(q), self.as_int(den), self.as_int(num));
@@ -10015,7 +10015,7 @@ impl<'a> Lower<'a> {
                     }
                     if v.neg >> i & 1 != 0 {
                         let z = self.s.m.f32(0x8000_0000);
-                        x = self.s.m.bin(c, Bin::Sub, z, x);
+                        x = self.fbin(Bin::Sub, z, x);
                     }
                     xs.push(x);
                 }
@@ -10659,7 +10659,7 @@ impl<'a> Lower<'a> {
         }
         if v.neg >> k & 1 != 0 {
             let z = self.s.m.f32(0x8000_0000);
-            f = self.s.m.bin(self.cur, Bin::Sub, z, f);
+            f = self.fbin(Bin::Sub, z, f);
         }
         Ok(f)
     }
@@ -10796,7 +10796,7 @@ impl<'a> Lower<'a> {
                 k => {
                     let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(k)];
                     let k = l.s.m.f32(factor.to_bits());
-                    f = l.s.m.bin(l.cur, Bin::Mul, f, k);
+                    f = l.fbin(Bin::Mul, f, k);
                 }
             }
             if v.clamp {
@@ -11114,7 +11114,7 @@ impl<'a> Lower<'a> {
                     let neg = if high { v.neg_hi } else { v.neg };
                     if neg >> k & 1 != 0 {
                         let z = self.s.m.f32(0x8000_0000);
-                        f = self.s.m.bin(c, Bin::Sub, z, f);
+                        f = self.fbin(Bin::Sub, z, f);
                     }
                     xs.push(f);
                 } else {
@@ -11973,7 +11973,7 @@ impl<'a> Lower<'a> {
                         if omod != 0 {
                             let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(omod & 3)];
                             let k = self.s.m.f32(factor.to_bits());
-                            f = self.s.m.bin(c, Bin::Mul, f, k);
+                            f = self.fbin(Bin::Mul, f, k);
                         }
                         if clamp {
                             f = self.unary(7, f);
@@ -12053,15 +12053,14 @@ impl<'a> Lower<'a> {
             };
         };
         let v0 = self.vertex_input(id, col, 0);
-        let c = self.cur;
         let mut acc = p0.then_some(v0);
         for (k, w) in [(1, i), (2, j)] {
             let Some(w) = w else { continue };
             let vk = self.vertex_input(id, col, k);
-            let d = self.s.m.bin(c, Bin::Sub, vk, v0);
+            let d = self.fbin(Bin::Sub, vk, v0);
             acc = Some(match acc {
                 Some(a) => self.fmad(w, d, a),
-                None => self.s.m.bin(c, Bin::Mul, w, d),
+                None => self.fbin(Bin::Mul, w, d),
             });
         }
         let acc = acc.ok_or("an interpolation")?;
