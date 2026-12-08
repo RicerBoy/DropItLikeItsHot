@@ -1,7 +1,8 @@
 // The MFG Unlocker button (owner 2026-12-07: "a button that downloads this latest version then renames it winmm.dll then
 // place it in the correct folder"). Downloads the newest release of github.com/dashdogy/MFG-Unlocker (MIT; someone else's
 // mod, nothing of it ships in the package), checks the zip and the DLL in it against the release's SHA256SUMS.txt, and
-// writes the DLL as bin\mfg\winmm.dll: the first place larp's mod loader looks (apps/larp/src/mods.rs).
+// writes the DLL as bin\mfg\winmm.dll, or over a winmm.dll already beside larp.exe (larp's mod loader,
+// apps/larp/src/mods.rs, takes that one first).
 using System;
 using System.Diagnostics;
 using System.IO;
@@ -83,7 +84,9 @@ namespace Larp
                             }
                 if (dll == null) throw new InvalidDataException(zip + " has no " + Dll + ".");
                 if (Sha(dll) != dllSha) throw new InvalidDataException(Dll + " doesn't match its checksum.");
-                string dir = Path.Combine(Path.GetDirectoryName(larpExe), "mfg");
+                // A winmm.dll beside larp.exe is loaded before bin\mfg\'s (mods.rs), so a hand-installed one there is the one updated.
+                string bin = Path.GetDirectoryName(larpExe);
+                string dir = File.Exists(Path.Combine(bin, "winmm.dll")) ? bin : Path.Combine(bin, "mfg");
                 Directory.CreateDirectory(dir);
                 string dest = Path.Combine(dir, "winmm.dll"), part = dest + ".download";
                 File.WriteAllBytes(part, dll);
@@ -111,7 +114,7 @@ namespace Larp
                 string version = null, error = null;
                 try { version = Install(larp); }
                 catch (Exception ex) { error = ex.Message; }
-                owner.BeginInvoke((MethodInvoker)delegate
+                MethodInvoker finish = delegate
                 {
                     owner.UseWaitCursor = false;
                     button.Enabled = true;
@@ -121,9 +124,12 @@ namespace Larp
                         return;
                     }
                     installed(version);
-                    MessageBox.Show(owner, "MFG Unlocker " + version + " is installed (bin\\mfg\\winmm.dll) and turned on. Taken at the next start.",
+                    MessageBox.Show(owner, "MFG Unlocker " + version + " is installed and turned on. Taken at the next start.",
                         title, MessageBoxButtons.OK, MessageBoxIcon.Information);
-                });
+                };
+                // The launcher may have been closed meanwhile: nothing to tell then (an uncaught throw here would crash it).
+                try { if (!owner.IsDisposed) owner.BeginInvoke(finish); }
+                catch (InvalidOperationException) { }
             });
         }
     }
