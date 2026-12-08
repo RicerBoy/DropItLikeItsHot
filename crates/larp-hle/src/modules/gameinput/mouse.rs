@@ -185,7 +185,7 @@ pub(crate) fn set_mouse_sens(kind: larp_game::settings::MouseSens, value: Option
     };
     let v = value.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(f32::NAN);
     SET_SENS[i].store(v.to_bits(), Ordering::Relaxed);
-    if i == 0 && mnk_enabled() && std::env::var_os("LARP_MNK_BINDINGS").is_none() {
+    if i == 0 && mnk_enabled() && !super::mnk::enabled() {
         crate::mouselook::set_sensitivity(crate::mouselook::DEFAULT_SENS * sens(0));
     }
 }
@@ -220,7 +220,8 @@ fn direct_mode(value: Option<&str>) -> bool {
 /// title's menus keep the stick. `None` (the mouse stays the right stick): pads only,
 /// `bindings.ini` in charge (`mnk`), or `mouse_mode = stick`.
 pub(crate) fn direct_aim() -> Option<super::mnk::AimSettings> {
-    if !mnk_enabled() || std::env::var_os("LARP_MNK_BINDINGS").is_some() {
+    // A bindings.ini that does not read (a leftover path, a controls.ini) leaves this on (#231).
+    if !mnk_enabled() || super::mnk::enabled() {
         return None;
     }
     if !direct_mode(setting("mouse_mode", "LARP_MOUSE_MODE").as_deref()) {

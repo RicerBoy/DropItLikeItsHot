@@ -1580,7 +1580,9 @@ namespace Larp
             dataBox.Text = Settings.Folder(store, "data_dir", "(default: " + Path.Combine(root, "data") + ")");
             streamlineBox.Text = Settings.Folder(store, "streamline_dir", "(default: streamline beside larp.exe)");
             string bindings = store.Get("bindings", "");
-            bindingsBox.Text = bindings.Length > 0 && File.Exists(bindings) ? bindings : "(not set: a pad only)";
+            // A path that is gone (carried over from another build) is cleared, not kept hidden (#231).
+            if (bindings.Length > 0 && !File.Exists(bindings)) { store.Set("bindings", ""); store.Save(); bindings = ""; }
+            bindingsBox.Text = bindings.Length > 0 ? bindings : "(not set: controls.ini)";
         }
 
         // Cancel: back to the default. The data folder holds settings.ini: its values come in.
@@ -1645,7 +1647,7 @@ namespace Larp
         {
             using (OpenFileDialog d = new OpenFileDialog())
             {
-                d.Title = "larp's mouse and keyboard bindings (bindings.ini). Cancel: a pad only.";
+                d.Title = "larp's mouse and keyboard bindings (bindings.ini). Cancel: controls.ini.";
                 d.Filter = "Bindings (*.ini)|*.ini|All files (*.*)|*.*";
                 store.Set("bindings", d.ShowDialog(this) == DialogResult.OK ? d.FileName : "");
                 store.Save();

@@ -57,7 +57,7 @@ mod taps;
 /// larp-frontier), else `controls.ini`'s (or its defaults) for each of its
 /// situations; `None` with pads only (`LARP_CONTROLS=pad`).
 pub fn prompt_keys() -> Option<Vec<Vec<(larp_core::pad::PadControl, Vec<u8>)>>> {
-    if std::env::var_os("LARP_MNK_BINDINGS").is_some() {
+    if mnk::enabled() {
         return mnk::prompt_keys().map(|keys| vec![keys]);
     }
     (mouse::controls_mode() != mouse::ControlsMode::Pad).then(mouse::bound_keys)

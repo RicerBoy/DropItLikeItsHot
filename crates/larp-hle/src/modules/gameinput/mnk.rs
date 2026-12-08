@@ -308,7 +308,10 @@ fn config() -> Option<&'static Bindings> {
                     Some(b)
                 }
                 Err(e) => {
-                    tracing::warn!("mouse and keyboard: off, bindings.ini does not read: {e}");
+                    tracing::warn!(
+                        "bindings.ini ({}) not used, it does not read: {e}; controls.ini's keyboard and mouse instead (1:1 look). Clear the launcher's Folders > Mouse and keys row",
+                        std::path::Path::new(&file).display()
+                    );
                     None
                 }
             }

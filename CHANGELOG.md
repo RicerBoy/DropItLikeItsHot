@@ -9,6 +9,9 @@
   a car. Now on foot, in a car, in menus, the weapon wheel and so on each show their own keys.
 - **Keyboard: Q refuels and repairs at a petrol station** (#230). The pump wants the controller's X button, and no
   driving key pressed it. New `[vehicle]` line in controls.ini: `refuel = Q | held`.
+- **Keyboard: a leftover "Mouse and keys" (bindings.ini) path no longer turns off mouse look** (#231). When that file
+  does not read (for example it is a controls.ini), larp says so in the log and uses controls.ini with 1:1 mouse look.
+  The launcher clears a path whose file is gone, and the empty row now reads "(not set: controls.ini)".
 
 ## 1.2.4.1 (2026-12-08)
 - **Fixes a crash after about an hour on large graphics cards: video memory kept growing.** On a 24 GB card the
