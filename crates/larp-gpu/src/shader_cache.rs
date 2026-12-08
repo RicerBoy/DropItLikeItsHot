@@ -74,9 +74,12 @@ fn build() -> &'static [u8; 32] {
         // And whether the host runs waves of 32 (wave64 programs are made
         // for them then), and the switches whose default is the host's
         // vendor (`LARP_LOOP_EXIT` and the other AMD switches): their names
-        // in `SWITCHES` below see only what the environment says.
+        // in `SWITCHES` below see only what the environment says. Also
+        // whether the host is NVIDIA's, whose graphics stages add the host's
+        // zero to their user-data rows (`larp_shader::emit::USER_ZERO`).
         hash.update(&[
             u8::from(larp_shader::emit::host_uses_wave32()),
+            u8::from(larp_shader::emit::nv_user_zero()),
             u8::from(larp_shader::emit::bvh_fences()),
             u8::from(larp_shader::emit::loop_exit()),
             u8::from(larp_shader::emit::join_edges()),
