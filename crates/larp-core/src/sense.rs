@@ -72,6 +72,13 @@ pub const BREAKING: &[Breaking] = &[
         breaks: "speed: NVIDIA CPU-visible VRAM is slower than Windows' GPU upload heaps (23.3 against 25.5 fps on an RTX 5080)",
         evidence: "PERF-CM runs, 2026-12-03; removed as an option in 1.2.4 (owner)",
     },
+    // Held On until the bilateral-grid copy of the gradient is found for every player; the launcher's row too.
+    Breaking {
+        name: "LARP_NO_SCREEN_GRADIENT",
+        bad: &["1"],
+        breaks: "the sky: blocks around the sun for some players",
+        evidence: "#203",
+    },
     // Not in 1.2.4 (perf/shader-overhead, d39461caf); here so they are held back the day they land.
     Breaking {
         name: "LARP_SHIFT_CLAMP",
@@ -161,6 +168,8 @@ mod tests {
         assert_eq!(names(&[("LARP_NVIDIA_SHADOW_REPLACE", " 1 ")]), ["LARP_NVIDIA_SHADOW_REPLACE"]);
         assert!(names(&[("LARP_NVIDIA_SHADOW_REPLACE", "0")]).is_empty());
         assert_eq!(names(&[("LARP_AMD_GLASS_PREPASS", "1")]), ["LARP_AMD_GLASS_PREPASS"]);
+        assert_eq!(names(&[("LARP_NO_SCREEN_GRADIENT", "1")]), ["LARP_NO_SCREEN_GRADIENT"]);
+        assert!(names(&[("LARP_NO_SCREEN_GRADIENT", "0")]).is_empty());
         // Any on word of a plain switch.
         assert_eq!(names(&[("LARP_SHIFT_CLAMP", "on"), ("LARP_CLAMP_RANGE", "1")]), ["LARP_SHIFT_CLAMP", "LARP_CLAMP_RANGE"]);
         assert!(names(&[("LARP_SHIFT_CLAMP", "0"), ("LARP_CLAMP_RANGE", "off"), ("LARP_RT_FAST_TRACE", "1")]).is_empty());

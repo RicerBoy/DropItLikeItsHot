@@ -1209,7 +1209,7 @@ namespace Larp
                 c.MouseUp += reset;
                 l.MouseUp += reset;
                 // A greyed-out control shows no tooltip of its own: the label carries it.
-                if (o.Disabled != null) { tips.SetToolTip(l, o.Disabled); c.Enabled = false; }
+                if (o.Disabled != null) { tips.SetToolTip(l, o.Disabled); c.Enabled = false; l.ForeColor = Theme.Faint; }
                 Controls.Add(c);
                 picks[o.Key] = pick;
                 labels[o.Key] = l;

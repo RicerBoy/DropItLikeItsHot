@@ -778,6 +778,7 @@ a `larp run` option asks. The nearest safe or sensible value runs instead and th
 | `rt_directional_shadows` (ray-traced sun shadows) | Low (the title's own value) | blocky shadow tiles | run N12-122-sunLow, 6a8d14ccd | Medium at least; not offered in F10 or the launcher |
 | `LARP_NVIDIA_SHADOW_REPLACE` | `1` | 16 x 16 shadow blocks above Low soft and lamp shadows (#180); NVIDIA 616.x drivers run out of memory compiling it | 6049d96b2, gamingwithhomie/larp #249 | ignored unless `LARP_DEV=1` |
 | `LARP_AMD_GLASS_PREPASS` | `1` | AMD cards: amdxc64 crashes compiling the breakable-glass prepass | c4d9f9c4f | ignored unless `LARP_DEV=1` |
+| `LARP_NO_SCREEN_GRADIENT` (the launcher's Screen gradient Off) | `1` | the sky: blocks around the sun for some players | #203 | ignored unless `LARP_DEV=1`; the launcher row is held On |
 | `LARP_SHIFT_CLAMP`, `LARP_CLAMP_RANGE` (perf/shader-overhead, not in 1.2.4) | on | the card: device removed at load | runs PERF-SO-arm1, PERF-SO-arm2 | ignored unless `LARP_DEV=1` |
 
 **For developers:** `LARP_DEV=1` lets the switches above take effect (one warning each), for testing a fix.

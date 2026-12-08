@@ -18,6 +18,8 @@
   loaded yet shows plain grey instead.
 - **Phone photos are no longer black** (laranjeirajulianoo, larpcity #2259): the copy that saves a photo waits for the
   finished picture.
+- **Screen gradient can't be turned off for now: it broke the sky around the sun (#203).** The launcher's row is held
+  On and `LARP_NO_SCREEN_GRADIENT=1` is ignored (one log line) unless `LARP_DEV=1`.
 
 ## 1.2.4 (2026-12-07)
 - **Frame generation on every NVIDIA card:** RTX 20/30 get FSR frame generation with DLSS upscaling (and Ray

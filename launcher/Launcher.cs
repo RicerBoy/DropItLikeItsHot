@@ -612,8 +612,15 @@ namespace Larp
                 "flare", "Lens flare", "LARP_NO_LENS_FLARE", "The game's lens flares: the ghosts and halos of bright light and the star streaks of bright points.",
                 "dof", "Depth of field", "LARP_NO_DOF", "The blur of what is nearer or farther than the focus. Off: everything in focus." };
             for (int n = 0; n < effects.Length; n += 4)
-                list.Add(new Opt(Group.Picture, effects[n], effects[n + 1], "on", new string[] { "off", "on" }, new string[] { "Off", "On" }, effects[n + 3])
-                    { Env = effects[n + 2], Sets = new string[] { "1", null } });
+            {
+                // #203: Off gave some players blocks in the sky around the sun; held On (larp ignores the switch too).
+                bool held = effects[n] == "gradient";
+                list.Add(new Opt(Group.Picture, effects[n], effects[n + 1], "on",
+                    held ? new string[] { "on" } : new string[] { "off", "on" },
+                    held ? new string[] { "On (held: #203)" } : new string[] { "Off", "On" }, effects[n + 3])
+                    { Env = effects[n + 2], Sets = held ? new string[] { null } : new string[] { "1", null },
+                      Disabled = held ? "Held On for now: Off broke the sky around the sun for some players (#203)." : null });
+            }
             list.Add(new Opt(Group.Upscaling, "sharpening", "Sharpening", "off",
                 new string[] { "off", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1" },
                 new string[] { "Off", "0.1", "0.2", "0.3 (light)", "0.4", "0.5 (medium)", "0.6", "0.7", "0.8 (strong)", "0.9", "1.0" },
