@@ -109,7 +109,7 @@ without them Windows' Segoe UI and Consolas stand in). Text is rasterised at the
 - About: the version (`LARP_VERSION`, which the launcher gives) and a row that opens the log folder
   (`LARP_LOG_DIR`, which the launcher gives, else the settings file's folder).
 
-## PlayStation controllers
+## PlayStation controllers (PlayStation 4 and 5)
 
 A DualSense, DualSense Edge or DualShock 4 works over USB or Bluetooth, without Steam Input or DS4Windows. larp
 reads every pad through SDL3 (`SDL3.dll` beside `larp.exe`: the tester package has it in `bin\`, a checkout gets it
@@ -130,10 +130,16 @@ launcher's Controls page too. The log names each pad at the start (`host pads: c
 - Haptics (`ds_haptics = on`, `LARP_DS_HAPTICS=1`): off by default. The game's PadHaptics sounds play on a DualSense's
   actuators through its 4-channel USB audio device (none over Bluetooth); `LARP_HAPTICS_GAIN_DB` (default 8),
   `LARP_HAPTICS_LOG=1`.
+- Light bar (`ds_lightbar`, `LARP_DS_LIGHTBAR`), a DualSense's and a DualShock 4's: by default the game's colours with
+  a PlayStation pad connected at the start (the PlayStation version's magenta, police red and blue); `red`, `amber`,
+  `white`, `magenta` or `#RRGGBB` fix a colour; `off` leaves the pad's own. A DualShock 4 gets the light bar and
+  rumble only (no trigger effects, no haptics, no PS5 rumble split).
 - Release: the triggers are let go and the motors stop while the game is not the window in front, and when it ends
   in any way (exit, a crash, Ctrl+C, the console closed).
 - `larp pads` lists the connected pads and exits (no game, no GPU): a line for SDL3.dll, then
-  `pad <type> <source> <name>` each; the launcher runs it for its Controls page.
+  `pad <type> <source> <name>` each (source `sdl-usb`, `sdl-bluetooth`, `hid-usb`, `hid-bluetooth`, `xinput`); the
+  launcher runs it for its Controls page. `larp pads --test` also rumbles each pad (heavy, then light motor) and
+  shows the game's light bar colours on a PlayStation pad, one step a line: a quick check for a player's report.
 
 From larp-frontier RC1 (`gameinput/ps5_trigger.rs`, `haptics.rs`, `larp-loader` `vehicle_notch.rs`,
 `ps5_rumble.rs`), which carries larp 1.2.0's PS5 controller work from lobomfz/VIctory-xmem#273; the SDL path, the

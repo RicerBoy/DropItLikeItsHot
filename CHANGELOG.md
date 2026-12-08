@@ -64,7 +64,7 @@
   `perf_size`, `perf_layout`, `perf_background`; position and size also on the launcher's Display page): any
   corner or the middle of the top or bottom edge, 75% to 200%, full or compact (frame rate and time alone),
   see-through or solid. Taken at once.
-- **PlayStation controllers work better:** a DualSense's adaptive triggers and light bar now work with the tester
+- **PlayStation 4 and 5 controllers work better:** a DualSense's adaptive triggers and light bar now work with the tester
   package (SDL3.dll beside larp.exe, which before kept them still), and the game's effects reach the right trigger
   (L2 effects went to R2) at the right strength: weapon resistance, the PlayStation version's R2 notch when driving,
   trigger rumble, and the light bar colours the game sets (police lights). New: the PlayStation version's rumble
@@ -74,9 +74,15 @@
   off (`pad_rumble = off`); an Xbox One or Series pad gets the game's trigger rumble on its trigger motors. The log
   names each controller at the start (SDL or XInput, and its type). Ported from larp-frontier RC1, which carries
   larp 1.2.0's PS5 controller work from lobomfz/VIctory-xmem#273 (CREDITS).
-- **Launcher, Controls page:** rows for Rumble, Adaptive triggers, Trigger strength and Haptics, and a line naming
-  the connected controllers (from `larp pads`), with a note when SDL3.dll is missing; the sidebar shows the
-  controller in front ("DualSense", "Xbox" or "Keyboard").
+- **DualShock 4 first-class:** its light bar shows the game's colours too (magenta, police red and blue, amber) through
+  SDL and larp's own reader (USB and Bluetooth); `ds_lightbar` fixes a colour or turns it off for either pad. A
+  DualShock 4 keeps its own rumble (the PS5 split is the DualSense's alone) and is never sent trigger effects or
+  haptics. Checked on a real DualShock 4 over Bluetooth, through SDL and through larp's own reader: rumble and the
+  light bar colours. `larp pads --test` rumbles each pad and shows the light bar colours, for support.
+- **Launcher, Controls page:** rows for Rumble, Adaptive triggers, Trigger strength, Haptics and Light bar, and a line
+  naming the connected controllers (from `larp pads`), with a note when SDL3.dll is missing; with a DualShock 4 the
+  DualSense-only rows are greyed out. The sidebar shows the controller in front ("DualSense", "DualShock 4", "Xbox" or
+  "Keyboard"). The window is a little taller for the rows.
 - **Controller page:** button prompts (`button_prompts`), DualSense adaptive triggers (`ds_triggers`) and lightbar
   (`ds_lightbar`) in settings.ini and F10, taken at the next start; `LARP_PROMPTS`, `LARP_DS_TRIGGERS` and
   `LARP_DS_LIGHTBAR` still win.

@@ -155,7 +155,12 @@ enum Command {
     /// List the connected controllers and exit: a line for SDL3.dll (`sdl ...`
     /// or `sdl missing ...`), then `pad <type> <source> <name>` for each pad.
     /// The launcher's Controls page runs it; no game, no GPU.
-    Pads,
+    Pads {
+        /// Then rumble each pad (heavy, then light) and show the game's light
+        /// bar colours on a PlayStation pad, saying each step.
+        #[arg(long)]
+        test: bool,
+    },
     /// Make the game's pipelines before play, outside the game: translate
     /// the shaders in the given files (the game's shaders.rpf, its exe and
     /// DLLs) and create every pipeline earlier runs listed, on every
@@ -251,8 +256,11 @@ fn main() -> Result<()> {
         Command::Config => show_config(),
         Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
         Command::ZipLogs => ziplogs::run(),
-        Command::Pads => {
-            larp_hle::modules::gameinput::list_pads().iter().for_each(|line| println!("{line}"));
+        Command::Pads { test } => {
+            if test {
+                println!("testing your controller: rumble then light bar colours");
+            }
+            larp_hle::modules::gameinput::list_pads(test, &mut |line| println!("{line}"));
             Ok(())
         }
         Command::Precompile { paths, used_only, if_needed, jobs } => precompile::run(paths, used_only, if_needed, jobs),
@@ -285,4 +293,17 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     let game = larp_core::Config::load()?.game_dir;
     anyhow::ensure!(game.is_some(), "no paths given and LARP_GAME_DIR is not set");
     Ok(game.into_iter().collect())
+}
+
+#[cfg(test)]
+mod pads_tests {
+    use super::{Cli, Command};
+    use clap::Parser;
+
+    #[test]
+    fn pads_takes_test() {
+        assert!(matches!(Cli::try_parse_from(["larp", "pads"]).unwrap().command, Command::Pads { test: false }));
+        assert!(matches!(Cli::try_parse_from(["larp", "pads", "--test"]).unwrap().command, Command::Pads { test: true }));
+        assert!(Cli::try_parse_from(["larp", "pads", "--rumble"]).is_err());
+    }
 }

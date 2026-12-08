@@ -118,9 +118,11 @@ fn rumble_on() -> bool {
     *ON
 }
 
-/// `larp pads`: the host's pads, one line each, for the launcher's Controls page; see [`sdl::list`].
-pub fn list_pads() -> Vec<String> {
-    sdl::list()
+/// `larp pads` (`--test`): the host's pads, a line each to `say`, for the launcher's Controls page
+/// and support; with `test` each rumbles and a PlayStation pad shows the game's light bar colours.
+/// See [`sdl::pads`].
+pub fn list_pads(test: bool, say: &mut dyn FnMut(&str)) {
+    sdl::pads(test, say);
 }
 
 /// The documented errors.

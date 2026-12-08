@@ -139,22 +139,33 @@ fn triggers_on(given: Option<&str>, dualsense: bool) -> bool {
 /// A DualSense (or DualSense Edge) among the HID devices when first asked, read from the device paths without
 /// opening one (as [`present`]); none with `LARP_DUALSENSE=0`. A pad plugged in later does not turn the
 /// automatic triggers and lightbar on (set `LARP_DS_TRIGGERS=1` / `LARP_DS_LIGHTBAR` for that).
-#[cfg(windows)]
 fn dualsense_at_start() -> bool {
-    static AT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        let found = mode() != Mode::Off
-            && hid_paths().iter().any(|path| in_path(&String::from_utf16_lossy(path)) == Some(Sony::DualSense));
-        if found {
+    at_start().contains(&Sony::DualSense)
+}
+
+/// The PlayStation pads among the HID devices when first asked (as [`dualsense_at_start`]): a
+/// DualShock 4 there turns the light bar on as a DualSense does, nothing else.
+#[cfg(windows)]
+fn at_start() -> &'static [Sony] {
+    static AT: std::sync::LazyLock<Vec<Sony>> = std::sync::LazyLock::new(|| {
+        let found: Vec<Sony> = if mode() == Mode::Off {
+            Vec::new()
+        } else {
+            hid_paths().iter().filter_map(|path| in_path(&String::from_utf16_lossy(path))).collect()
+        };
+        if found.contains(&Sony::DualSense) {
             tracing::info!("DualSense connected: adaptive triggers and the lightbar on (LARP_DS_TRIGGERS=0 / LARP_DS_LIGHTBAR=off to turn off)");
+        } else if found.contains(&Sony::DualShock4) {
+            tracing::info!("DualShock 4 connected: the light bar on (LARP_DS_LIGHTBAR=off to turn it off)");
         }
         found
     });
-    *AT
+    &AT
 }
 
 #[cfg(not(windows))]
-fn dualsense_at_start() -> bool {
-    false
+fn at_start() -> &'static [Sony] {
+    &[]
 }
 
 fn trigger_mode_override() -> Option<&'static str> {
@@ -207,23 +218,24 @@ pub(super) fn release() {
     host::wait_released(std::time::Duration::from_millis(150));
 }
 
-/// DualSense lightbar via `LARP_DS_LIGHTBAR` (`#RRGGBB`, `RRGGBB`, `red`, `amber`, `magenta`, `white`; `off` or `0`:
-/// left as the pad has it). Unset: the settings file's `ds_lightbar`, else the title's PlayStation magenta when a
-/// DualSense is connected at the start.
-pub(super) fn configured_lightbar() -> Option<[u8; 3]> {
-    static LIGHTBAR: std::sync::LazyLock<Option<[u8; 3]>> = std::sync::LazyLock::new(|| {
+/// The light bar of a DualSense or DualShock 4 via `LARP_DS_LIGHTBAR` (`#RRGGBB`, `RRGGBB`, `red`, `amber`,
+/// `magenta`, `white`: that colour, fixed; `off` or `0`: left as the pad has it). Unset: the settings file's
+/// `ds_lightbar`, else, with a PlayStation pad connected at the start, the game's colours (the PlayStation
+/// version's magenta, and what the game sets: police lights). The colour, and whether the game's colours show.
+pub(super) fn configured_lightbar() -> Option<([u8; 3], bool)> {
+    static LIGHTBAR: std::sync::LazyLock<Option<([u8; 3], bool)>> = std::sync::LazyLock::new(|| {
         let given = std::env::var("LARP_DS_LIGHTBAR").ok().or_else(|| crate::settings::chosen("ds_lightbar").map(str::to_owned));
-        lightbar_for(given.as_deref(), dualsense_at_start())
+        lightbar_for(given.as_deref(), !at_start().is_empty())
     });
     *LIGHTBAR
 }
 
-/// [`configured_lightbar`]'s rule: a value given decides; none follows the DualSense.
-fn lightbar_for(given: Option<&str>, dualsense: bool) -> Option<[u8; 3]> {
+/// [`configured_lightbar`]'s rule: a value given decides (fixed); none follows the game with a PlayStation pad.
+fn lightbar_for(given: Option<&str>, playstation: bool) -> Option<([u8; 3], bool)> {
     match given.map(str::trim) {
         Some(v) if v.eq_ignore_ascii_case("off") || v == "0" => None,
-        Some(v) => parse_lightbar_color(v),
-        None => dualsense.then_some(title_presets::LIGHTBAR_MAGENTA),
+        Some(v) => parse_lightbar_color(v).map(|c| (c, false)),
+        None => playstation.then_some((title_presets::LIGHTBAR_MAGENTA, true)),
     }
 }
 
@@ -335,7 +347,7 @@ fn lock_triggers(slot: &'static std::sync::Mutex<Triggers>) -> Triggers {
 /// built any this frame, otherwise the trigger levels GameInput's
 /// `SetRumble` carries.
 pub(super) fn triggers() -> Triggers {
-    if let_go() {
+    if let_go() || !enabled() {
         return Triggers::default();
     }
     match trigger_mode_override() {
@@ -424,18 +436,35 @@ pub(super) const IMAGE_MAX: usize = 0xb06c200;
 /// shows it (police lights and the like; lobomfz/VIctory-xmem#273, by way of larp-frontier).
 static TITLE_LIGHTBAR: std::sync::Mutex<Option<[u8; 3]>> = std::sync::Mutex::new(None);
 
-/// The light bar to show: the title's colour while it sets one, else `ds_lightbar`'s; none (the
-/// pad's own) with `ds_lightbar = off`.
+/// `larp pads --test`'s colour, ahead of every other.
+static TEST_LIGHTBAR: std::sync::Mutex<Option<[u8; 3]>> = std::sync::Mutex::new(None);
+
+pub(super) fn test_lightbar(colour: Option<[u8; 3]>) {
+    *TEST_LIGHTBAR.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = colour;
+}
+
+/// The light bar to show (a DualSense's or a DualShock 4's): with the game's colours, the title's
+/// while it sets one, else magenta; a fixed `ds_lightbar` colour; none (the pad's own) with
+/// `ds_lightbar = off`.
 pub(super) fn lightbar() -> Option<[u8; 3]> {
+    if let Some(test) = *TEST_LIGHTBAR.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+        return Some(test);
+    }
     let title = *TITLE_LIGHTBAR.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    configured_lightbar().map(|chosen| title.unwrap_or(chosen))
+    configured_lightbar().map(|(chosen, game)| if game { title.unwrap_or(chosen) } else { chosen })
+}
+
+/// The PS5 build's split of single-strength rumble is for a DualSense's motors: not with a DualShock 4 alone.
+fn rumble_curve_on(triggers: bool, dualsense: bool) -> bool {
+    triggers && dualsense
 }
 
 /// Points the title's pad apply at [`apply_hook`], which forwards the effects
-/// it builds and then runs the original, and places the PS5 build's R2 notch
-/// and rumble curve (`larp_loader::vehicle_notch`, `ps5_rumble`). Only with
-/// the adaptive triggers on, and only when the slot still holds the expected
-/// function.
+/// it builds (trigger effects, light bar colours) and then runs the original,
+/// and places the PS5 build's R2 notch and rumble curve
+/// (`larp_loader::vehicle_notch`, `ps5_rumble`) with the adaptive triggers on.
+/// With the triggers on, or the light bar following the game (a DualShock 4
+/// too), and only when the slot still holds the expected function.
 #[cfg(windows)]
 pub(super) fn install_hook() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -445,7 +474,8 @@ pub(super) fn install_hook() {
     if INSTALLED.swap(true, Ordering::AcqRel) {
         return;
     }
-    if !enabled() {
+    let game_lightbar = configured_lightbar().is_some_and(|(_, game)| game);
+    if !enabled() && !game_lightbar {
         return;
     }
     let Some(base) = crate::runtime::main_image() else {
@@ -484,12 +514,18 @@ pub(super) fn install_hook() {
         )
     };
     ORIGINAL.store(original, std::sync::atomic::Ordering::Release);
+    if !enabled() {
+        tracing::info!("light bar: following the game's colours");
+        return;
+    }
     tracing::info!(strength = strength(), "adaptive triggers: forwarding the title's DualSense effects");
     let log = std::env::var("LARP_PAD_EFFECTS_LOG").is_ok_and(|v| v.trim() == "1");
     // SAFETY: the mapped title image, before its code runs.
     unsafe {
         larp_loader::vehicle_notch::install(base, IMAGE_MAX, log, true);
-        larp_loader::ps5_rumble::install(base, IMAGE_MAX, true);
+        if rumble_curve_on(true, dualsense_at_start()) {
+            larp_loader::ps5_rumble::install(base, IMAGE_MAX, true);
+        }
     }
 }
 
@@ -788,7 +824,7 @@ pub(super) fn rumble_report_with_lightbar(
         }
     };
     // DualSense: compatible vibration and haptics select, plus the triggers
-    // that carry an effect. DualShock 4: the motors only (not the light bar).
+    // that carry an effect. DualShock 4: the motors (its light bar below).
     r[common] = match pad {
         Sony::DualSense => 0x03,
         Sony::DualShock4 => 0x01,
@@ -819,6 +855,15 @@ pub(super) fn rumble_report_with_lightbar(
             r[common + 45] = green;
             r[common + 46] = blue;
         }
+    }
+    // DualShock 4: the light bar's flag, then its colour after the motors (as Linux's hid-playstation).
+    if pad == Sony::DualShock4
+        && let Some([red, green, blue]) = lightbar
+    {
+        r[common] |= 0x02;
+        r[common + 5] = red;
+        r[common + 6] = green;
+        r[common + 7] = blue;
     }
     if bluetooth {
         let crc = crc32(&[&[0xA2], &r[..74]]);
@@ -1250,7 +1295,8 @@ mod host {
             if releasing {
                 wanted = (0, 0);
             }
-            let wanted_triggers = triggers();
+            // A DualShock 4 has no adaptive triggers: none is ever sent it.
+            let wanted_triggers = if kind == Sony::DualSense { triggers() } else { Triggers::default() };
             let lightbar = lightbar();
             let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
             if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar)
@@ -1487,12 +1533,14 @@ mod auto_tests {
 
     #[test]
     fn the_lightbar_follows_the_dualsense_unless_a_value_is_given() {
-        assert_eq!(lightbar_for(None, true), Some(title_presets::LIGHTBAR_MAGENTA));
+        // Unset with a PlayStation pad (DualSense or DualShock 4): the game's colours, magenta first.
+        assert_eq!(lightbar_for(None, true), Some((title_presets::LIGHTBAR_MAGENTA, true)));
         assert_eq!(lightbar_for(None, false), None);
         assert_eq!(lightbar_for(Some("off"), true), None);
         assert_eq!(lightbar_for(Some("0"), true), None);
-        assert_eq!(lightbar_for(Some("red"), false), Some(title_presets::LIGHTBAR_RED));
-        assert_eq!(lightbar_for(Some("#00FF00"), true), Some([0, 255, 0]));
+        // A colour given is fixed.
+        assert_eq!(lightbar_for(Some("red"), false), Some((title_presets::LIGHTBAR_RED, false)));
+        assert_eq!(lightbar_for(Some("#00FF00"), true), Some(([0, 255, 0], false)));
     }
 }
 
@@ -1779,6 +1827,37 @@ mod tests {
         // No rumble, light bar or other enable bit: SDL's own stay.
         assert!(e[1..10].iter().all(|&b| b == 0));
         assert_eq!(super::sdl_effect(Triggers::default()), [0; 32]);
+    }
+
+    #[test]
+    fn a_dualshock_4_report_carries_the_light_bar() {
+        let colour = Some(title_presets::LIGHTBAR_MAGENTA);
+        // USB: report 0x05, motors and light bar flags, the motors (light, heavy), then the colour.
+        let usb = rumble_report_with_lightbar(Sony::DualShock4, false, 32, 0xFF00, 0x8000, Triggers::default(), colour);
+        assert_eq!(usb.len(), 32);
+        assert_eq!(&usb[..9], &[0x05, 0x03, 0, 0, 0x80, 0xFF, 0xF3, 0x30, 0xD9]);
+        assert!(usb[9..].iter().all(|&b| b == 0));
+        // Bluetooth: report 0x11 with its CRC flag, the same fields three bytes in, the CRC at 74.
+        let bt = rumble_report_with_lightbar(Sony::DualShock4, true, 547, 0xFF00, 0x8000, Triggers::default(), colour);
+        assert_eq!(&bt[..12], &[0x11, 0xC0, 0, 0x03, 0, 0, 0x80, 0xFF, 0xF3, 0x30, 0xD9, 0]);
+        assert_eq!(bt[74..78], crc32(&[&[0xA2], &bt[..74]]).to_le_bytes());
+        assert_eq!(bt.len(), 547);
+        // No light bar asked: the motors' flag alone, the colour left as the pad has it.
+        let plain = rumble_report_with_lightbar(Sony::DualShock4, false, 32, 0, 0, Triggers::default(), None);
+        assert_eq!(&plain[..2], &[0x05, 0x01]);
+        assert!(plain[6..9].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn a_dualshock_4_gets_no_trigger_effects_and_no_ps5_rumble_split() {
+        let weapon = Triggers { left: effect_off(), right: [0x25, 0x44, 0, 7, 0, 0, 0, 0, 0, 0, 0] };
+        let r = rumble_report_with_lightbar(Sony::DualShock4, false, 32, 0x1234, 0xABCD, weapon, None);
+        // The game's speeds as they are: heavy (low) at 5, light (high) at 4; nothing of the triggers.
+        assert_eq!(&r[..6], &[0x05, 0x01, 0, 0, 0xAB, 0x12]);
+        assert!(r[6..].iter().all(|&b| b == 0));
+        assert!(!super::rumble_curve_on(true, false), "the PS5 split is the DualSense's");
+        assert!(super::rumble_curve_on(true, true));
+        assert!(!super::rumble_curve_on(false, true));
     }
 
     #[test]
