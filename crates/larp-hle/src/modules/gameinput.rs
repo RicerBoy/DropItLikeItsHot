@@ -37,7 +37,7 @@ pub(crate) mod mnk;
 mod mouse;
 mod padcursor;
 pub(crate) use mnk::aim_settings;
-pub(crate) use mouse::{direct_aim, setting};
+pub(crate) use mouse::{direct_aim, look_scale, mouse_captured, native_bindings_text, set_mouse_sens, setting};
 
 /// The F10 settings menu has the input.
 pub(crate) fn f10_open() -> bool {
@@ -1713,13 +1713,53 @@ mod host {
         down.into_iter()
             .map(|vk| KeyState {
                 // SAFETY: plain query.
-                scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
+                scan_code: native_scan(vk, unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) }),
                 virtual_key: vk,
                 // shortcut: no characters (code point 0);
                 // the title reads scan codes and virtual keys only.
                 ..Default::default()
             })
             .collect()
+    }
+
+    /// With native keyboard and mouse (`crate::native`, where the title reads the keyboard
+    /// itself) the extended keys' scan codes (0xE0xx): `MapVirtualKeyW(.., MAPVK_VK_TO_VSC_EX)`
+    /// can leave the 0xE0 off, and the title then took the arrows, Page Up / Down, Home, End,
+    /// Insert and Delete for the numpad keys of the same code. From FiveNine's truekeys larp
+    /// patch (native-truekeys, MIT).
+    fn native_scan(vk: u8, mapped: u32) -> u32 {
+        if crate::native::enabled() { extended_scan(vk, mapped) } else { mapped }
+    }
+
+    pub(super) fn extended_scan(vk: u8, mapped: u32) -> u32 {
+        let code = match vk {
+            0x21 => 0xE049, // Page Up
+            0x22 => 0xE051, // Page Down
+            0x23 => 0xE04F, // End
+            0x24 => 0xE047, // Home
+            0x25 => 0xE04B, // Left
+            0x26 => 0xE048, // Up
+            0x27 => 0xE04D, // Right
+            0x28 => 0xE050, // Down
+            0x2D => 0xE052, // Insert
+            0x2E => 0xE053, // Delete
+            0x5B => 0xE05B, // left Windows
+            0x5C => 0xE05C, // right Windows
+            0x5D => 0xE05D, // menu
+            0x6F => 0xE035, // numpad /
+            0xA3 => 0xE01D, // right Ctrl
+            0xA5 => 0xE038, // right Alt
+            _ => return mapped,
+        };
+        if mapped & 0xFF00 == 0 { code } else { mapped }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn the_arrows_are_extended_keys() {
+        assert_eq!(extended_scan(0x26, 0x48), 0xE048);
+        assert_eq!(extended_scan(0x26, 0xE048), 0xE048);
+        assert_eq!(extended_scan(b'W', 0x11), 0x11);
     }
 
     /// The foreground window is one of ours (the title's or our fallback).

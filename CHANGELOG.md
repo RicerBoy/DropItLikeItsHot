@@ -5,6 +5,31 @@
   offers to bring over the older folder's settings and saves (`data\`, copied), shaders (`cache\`, moved on the same
   drive, else copied with a progress bar) and your own `controls.ini`. Also on the Folders page. What it replaces is
   kept as `.before-carry-over-<date>`; nothing in the old folder is deleted.
+- **Keyboard and mouse, better defaults:** keys that pressed nothing now work: holster (X, a tap of LB), objective
+  (G, D-pad Down) and ducking in a car (Ctrl). Keys that pressed the wrong thing are fixed against the game's own
+  actions: detonate (J) is D-pad Right, the radio menu while driving (R) the D-pad Left vehicle menu, headlights (L)
+  a tap of B (D-pad Right did nothing), switch shoulder while aiming (E) D-pad Left (it took cover), the weapon
+  wheel's mouse wheel steps through items, and the parachute opens on A with its brakes on the triggers.
+- **Cycling has its own keys:** on a bicycle the [bicycle] section of controls.ini is used (before: [vehicle]).
+- **Mouse sensitivity per situation:** besides the look sensitivity, one for aiming, one for vehicles and one for
+  aircraft (times the look's), in controls.ini, settings.ini, the F10 menu's Controller page (taken at once) and
+  the launcher (look, aiming, vehicle). The lowest is now 0.1, for mice of very high DPI.
+- **Mouse wheel:** one press a notch, 150 ms apart, so a fast scroll no longer runs notches together; high-resolution
+  wheels count whole notches.
+- **Left click shoots; melee is V:** on foot a left click no longer shoots and punches at once. The keymap's old way
+  is an option: `melee_on_mouse1 = with_shoot` in controls.ini, or the launcher's "Left click on foot: Shoot and
+  melee".
+- **Set the game's control scheme to Classic** (Settings > Controls > Control scheme) for keyboard and mouse: the
+  keys are laid out for it, and larp can neither read nor change the game's scheme. The launcher's Keyboard and
+  mouse section and its key-bindings list say so.
+- **Native keyboard and mouse (experimental, off by default):** the game's own controls can read the keys and mouse,
+  as on a PC, instead of a stand-in controller (Night6767's native-truekeys; launcher: "Keys reach: The game",
+  or `LARP_NATIVE_INPUT=1`). larp makes its bindings from your controls.ini; what it cannot bind natively stays as
+  before. Not tried in play in this build yet.
+- **Launcher, Controls page:** a "Keyboard and mouse" section with the mouse rows, the new sensitivity and left-click
+  rows, the key-bindings list of every situation (the built-in keymap with your controls.ini over it), and buttons to
+  open controls.ini (made from the default if missing) and to reset it to the default (your file kept as
+  controls.ini.bak).
 - **Launcher: a sidebar of pages** (by uwutaube, #222): Game, Display, Upscaling, Frame generation, Picture,
   Controls, Folders and Advanced in one smaller, darker window (the Advanced window is gone); each page's entry shows
   what it is set to. No setting, value or default changed, and settings.ini's lines keep their order.
