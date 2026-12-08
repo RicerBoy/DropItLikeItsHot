@@ -7,6 +7,8 @@
 - **Keyboard: button prompts name the key of the situation you are in.** A prompt showed one key for every
   situation (on-foot keys first), so it could say Shift in a menu where Enter is the key, or Space at a petrol pump in
   a car. Now on foot, in a car, in menus, the weapon wheel and so on each show their own keys.
+- **Keyboard: Q refuels and repairs at a petrol station** (#230). The pump wants the controller's X button, and no
+  driving key pressed it. New `[vehicle]` line in controls.ini: `refuel = Q | held`.
 
 ## 1.2.4.1 (2026-12-08)
 - **Fixes a crash after about an hour on large graphics cards: video memory kept growing.** On a 24 GB card the

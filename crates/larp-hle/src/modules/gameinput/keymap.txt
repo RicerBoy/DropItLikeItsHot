@@ -85,6 +85,7 @@ melee = V | held
 look_behind = C, Mouse3 | held
 headlights = L | tap
 duck = Ctrl | held
+refuel = Q | held
 
 [phone]
 close = Y | tap

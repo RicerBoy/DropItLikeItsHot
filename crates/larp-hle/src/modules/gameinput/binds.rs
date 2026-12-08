@@ -254,6 +254,9 @@ const VEHICLE: &[Action] = &[
     // found in play that VEH_HEADLIGHT (D-pad Right) does not switch the headlights.
     a(&["headlights"], P(B)),
     a(&["duck"], P(B)),
+    // X: the petrol pump's refuel / repair (#230: its prompt named [foot]'s X key, Space,
+    // and no [vehicle] key pressed X).
+    a(&["refuel"], P(X)),
 ];
 const PHONE: &[Action] = &[
     a(&["close"], P(B)),
@@ -1123,7 +1126,7 @@ mod tests {
             assert_eq!((got.keys, got.mode), (want, mode.unwrap_or(Mode::Held)), "[{s}] {key}");
             n += 1;
         }
-        assert_eq!(n, 165);
+        assert_eq!(n, 166);
         assert_eq!(keys(&b, Ctx::Aim, "scope_in"), vec![Key { vk: WHEEL_UP, with: 0x10 }]);
         assert_eq!(keys(&b, Ctx::Vehicle, "accelerate"), ks(&["W"]));
         assert_eq!(b.mouse_mode(Ctx::TabMenu), MouseMode::Point);
@@ -1286,6 +1289,9 @@ mod tests {
         assert_eq!(out(Ctx::Aim, "switch_shoulder"), P(LEFT));
         assert_eq!(out(Ctx::Vehicle, "duck"), P(B));
         assert_eq!(out(Ctx::Vehicle, "headlights"), P(B));
+        // #230: Q at the petrol pump presses X, and the car's prompt for X names it.
+        assert_eq!(out(Ctx::Vehicle, "refuel"), P(X));
+        assert_eq!(b.keys_in(Ctx::Vehicle, P(X)), vec![b'Q']);
         assert_eq!(out(Ctx::TabMenu, "wear_other"), LT);
         assert_eq!((out(Ctx::TabMenu, "category_prev"), out(Ctx::TabMenu, "category_next")), (LT, RT));
         assert_eq!((out(Ctx::Parachute, "open"), out(Ctx::Parachute, "shoot")), (P(A), P(RIGHT_SHOULDER)));
