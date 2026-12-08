@@ -1131,7 +1131,6 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
-    list.mark_barriers();
     record(&list.list7, &[wait.global()], &[]);
 }
 
@@ -1207,7 +1206,6 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            list.mark_barriers();
             record(&list.list7, &read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
@@ -1223,81 +1221,16 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     })
 }
 
-/// Maps a legacy `D3D12_RESOURCE_STATES` texture state to its scoped
-/// Enhanced Barrier `(sync, access)` pair per the D3D12 Enhanced Barriers spec,
-/// avoiding full-pipeline `SYNC_ALL` drains on legacy transitions.
-fn state_sync_access(state: u32) -> (u32, u32) {
-    const SYNC_PIXEL_SHADING: u32 = 0x10;
-    const SYNC_RENDER_TARGET: u32 = 0x40;
-    const SYNC_RESOLVE: u32 = 0x400;
-    const SYNC_NON_PIXEL_SHADING: u32 = 0x2000;
-    const ACCESS_RENDER_TARGET: u32 = 0x8;
-    const ACCESS_DEPTH_STENCIL_READ: u32 = 0x40;
-    const ACCESS_RESOLVE_DEST: u32 = 0x1000;
-    const ACCESS_RESOLVE_SOURCE: u32 = 0x2000;
-    const ACCESS_SHADING_RATE_SOURCE: u32 = 0x1_0000;
-
-    let s = crate::host::texture_state(state);
-    match s {
-        0 => (SYNC_ALL, ACCESS_COMMON),
-        0x4 => (SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET),
-        0x8 => (SYNC_ALL_SHADING | SYNC_CLEAR_UAV, ACCESS_UNORDERED_ACCESS),
-        0x10 => (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_WRITE),
-        0x400 => (SYNC_COPY, ACCESS_COPY_DEST),
-        0x1000 => (SYNC_RESOLVE, ACCESS_RESOLVE_DEST),
-        _ => {
-            const KNOWN_READS: u32 = 0x20 | 0x40 | 0x80 | 0x800 | 0x2000 | 0x100_0000;
-            if s & !KNOWN_READS != 0 {
-                return (SYNC_ALL, ACCESS_COMMON);
-            }
-            let mut sync = 0u32;
-            let mut access = 0u32;
-            if s & 0x20 != 0 {
-                sync |= SYNC_DEPTH_STENCIL;
-                access |= ACCESS_DEPTH_STENCIL_READ;
-            }
-            if s & 0xc0 == 0xc0 {
-                sync |= SYNC_ALL_SHADING;
-                access |= ACCESS_SHADER_RESOURCE;
-            } else {
-                if s & 0x40 != 0 {
-                    sync |= SYNC_NON_PIXEL_SHADING;
-                    access |= ACCESS_SHADER_RESOURCE;
-                }
-                if s & 0x80 != 0 {
-                    sync |= SYNC_PIXEL_SHADING;
-                    access |= ACCESS_SHADER_RESOURCE;
-                }
-            }
-            if s & 0x800 != 0 {
-                sync |= SYNC_COPY;
-                access |= ACCESS_COPY_SOURCE;
-            }
-            if s & 0x2000 != 0 {
-                sync |= SYNC_RESOLVE;
-                access |= ACCESS_RESOLVE_SOURCE;
-            }
-            if s & 0x100_0000 != 0 {
-                sync |= SYNC_PIXEL_SHADING;
-                access |= ACCESS_SHADING_RATE_SOURCE;
-            }
-            (sync, access)
-        }
-    }
-}
-
 /// A legacy transition of the title's (`ResourceBarrier`) of title texture
 /// `resource` from state `before` to `after`, of one subresource or all
 /// (`u32::MAX`): the texture barrier between the layouts the specification
-/// gives the two states, with scoped sync/access for each state, recorded as a
+/// gives the two states, with every access either holds, recorded as a
 /// title entry is ([`title_groups`]). A title texture is driven by
 /// enhanced barriers alone.
 pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
-    let (sync_b, access_b) = state_sync_access(before);
-    let (sync_a, access_a) = state_sync_access(after);
     let record = TextureRecord {
-        sync: [sync_b, sync_a],
-        access: [access_b, access_a],
+        sync: [SYNC_ALL, SYNC_ALL],
+        access: [ACCESS_COMMON, ACCESS_COMMON],
         layout: [state_layout(before), state_layout(after)],
         resource,
         sub: [subresource, 0, 0, 0, 0, 0],
@@ -1341,18 +1274,14 @@ pub(crate) fn title_transitions(list: &HostList, transitions: &[Transition]) {
     RECORDS.with_borrow_mut(|records| {
         for run in transition_runs(transitions) {
             records.clear();
-            records.extend(run.iter().map(|t| {
-                let (sync_b, access_b) = state_sync_access(t.before);
-                let (sync_a, access_a) = state_sync_access(t.after);
-                TextureRecord {
-                    sync: [sync_b, sync_a],
-                    access: [access_b, access_a],
-                    layout: [state_layout(t.before), state_layout(t.after)],
-                    resource: t.resource,
-                    sub: [t.subresource, 0, 0, 0, 0, 0],
-                    flags: 0,
-                    _pad: 0,
-                }
+            records.extend(run.iter().map(|t| TextureRecord {
+                sync: [SYNC_ALL, SYNC_ALL],
+                access: [ACCESS_COMMON, ACCESS_COMMON],
+                layout: [state_layout(t.before), state_layout(t.after)],
+                resource: t.resource,
+                sub: [t.subresource, 0, 0, 0, 0, 0],
+                flags: 0,
+                _pad: 0,
             }));
             let group = Group { kind: GROUP_TEXTURE, count: records.len() as u32, records: records.as_ptr().cast() };
             title_groups(list, 1, std::ptr::from_ref(&group).cast());
