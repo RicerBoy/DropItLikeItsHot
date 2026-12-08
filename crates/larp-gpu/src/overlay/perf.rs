@@ -1,0 +1,619 @@
+//! The performance panel ([`super::show_in_corner`]), in the output's top
+//! left corner unless its settings move it ([`ask_position`], [`ask_size`],
+//! [`ask_layout`], [`ask_background`]: the settings file's and the F10
+//! menu's Performance overlay page, taken at once): the title's frame rate and frame time over
+//! the last second (with the rate frame generation presents at, while it
+//! runs, in brackets after the title's) and a graph of the last frames'
+//! times, the same pair
+//! for the slowest hundredth and thousandth of the last minute's frames and
+//! for its longest frame, how busy the card is and what a frame copies, the
+//! process's and the card's memory (the card's as use / the limit of the
+//! kept textures / budget), what of the card's memory each of the layer's
+//! pools holds (`crate::hostmem`), and the host pipelines made and being
+//! made, and the processor: the game's share of the whole CPU and the
+//! system's (`GetProcessTimes` / `GetSystemTimes` at each refresh). Toggled
+//! with F1 or F9 (`larp_hle`'s
+//! gameinput), shown from the start with `LARP_PERF_OVERLAY=1`. The
+//! settings menu, in the middle, shows beside it.
+//!
+//! Hidden, a present reads one atomic here. Shown, each of the title's
+//! frames at the host's present notes its time ([`frame`]), and four times a
+//! second the panel is made anew from counts kept elsewhere: atomics, the
+//! frame line's per-second figures ([`second`]) and the system's memory
+//! queries; no lock of the submission path is taken.
+
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+/// Toggles of the panel so far, odd while it shows; [`UNREAD`] until the
+/// environment was read.
+static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
+const UNREAD: u32 = u32::MAX;
+
+/// [`TOGGLES`], read from the environment the first time.
+fn toggles() -> u32 {
+    let t = TOGGLES.load(Ordering::Acquire);
+    if t != UNREAD {
+        return t;
+    }
+    let on = std::env::var("LARP_PERF_OVERLAY").is_ok_and(|v| !matches!(v.trim(), "" | "0"));
+    let _ = TOGGLES.compare_exchange(UNREAD, u32::from(on), Ordering::AcqRel, Ordering::Acquire);
+    TOGGLES.load(Ordering::Acquire)
+}
+
+/// The panel's settings, packed in one word: its position (0 top left, 1 top
+/// centre, 2 top right, 3 bottom left, 4 bottom centre, 5 bottom right), its
+/// size in percent (75 to 200) from bit 8, compact from bit 24 (the frame
+/// rate and time alone), solid from bit 25 (else see-through).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Style(u32);
+
+const DEFAULT_STYLE: u32 = 100 << 8;
+static STYLE: AtomicU32 = AtomicU32::new(DEFAULT_STYLE);
+
+impl Default for Style {
+    fn default() -> Style {
+        Style(DEFAULT_STYLE)
+    }
+}
+
+impl Style {
+    pub(crate) fn word(self) -> u32 {
+        self.0
+    }
+
+    pub(crate) fn position(self) -> u32 {
+        (self.0 & 0xFF).min(5)
+    }
+
+    /// The panel's scale over its standard one.
+    pub(crate) fn size(self) -> f32 {
+        ((self.0 >> 8) & 0xFFFF).clamp(75, 200) as f32 / 100.0
+    }
+
+    pub(crate) fn compact(self) -> bool {
+        self.0 & 1 << 24 != 0
+    }
+
+    /// The graphite's opacity: see-through (72%, the look's) or solid.
+    pub(crate) fn opacity(self) -> f32 {
+        if self.0 & 1 << 25 != 0 { 1.0 } else { 0.72 }
+    }
+}
+
+pub(crate) fn style() -> Style {
+    Style(STYLE.load(Ordering::Relaxed))
+}
+
+fn set_style(keep: u32, put: u32) {
+    let _ = STYLE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |w| Some(w & keep | put));
+}
+
+/// Where the panel goes: 0 top left (its default), 1 top centre, 2 top
+/// right, 3 bottom left, 4 bottom centre, 5 bottom right.
+pub fn ask_position(position: u32) {
+    set_style(!0xFF, position.min(5));
+}
+
+/// The panel's size in percent of its standard one, 75 to 200 (100 its default).
+pub fn ask_size(percent: u32) {
+    set_style(!(0xFFFF << 8), percent.clamp(75, 200) << 8);
+}
+
+/// Compact: the frame rate and time alone; else everything (its default).
+pub fn ask_layout(compact: bool) {
+    set_style(!(1 << 24), u32::from(compact) << 24);
+}
+
+/// Solid graphite behind the panel; else see-through (its default).
+pub fn ask_background(solid: bool) {
+    set_style(!(1 << 25), u32::from(solid) << 25);
+}
+
+/// Shows the panel if it is hidden, hides it if it shows.
+pub fn toggle() {
+    toggles();
+    // Under the sampler's lock, so that a panel being made as it is hidden
+    // is not shown after.
+    let _sampler = sampler::lock();
+    if TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1) % 2 == 0 {
+        super::hide_corner();
+    }
+}
+
+/// Swap chain presents so far, on either path (the title's frames, and
+/// frame generation's own with them).
+static PRESENTS: AtomicU64 = AtomicU64::new(0);
+
+/// A swap chain present was made.
+pub(crate) fn presented() {
+    PRESENTS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Frames shown by a present beyond the one it was given: those Streamline's
+/// frame generation adds to it.
+pub(crate) fn presented_more(n: u64) {
+    PRESENTS.fetch_add(n, Ordering::Relaxed);
+}
+
+/// The frame line's figures of its last second, as f32 bits (NaN before
+/// the first): the card's busy share in percent, and the megabytes of title
+/// memory a frame copied.
+static BUSY: AtomicU32 = AtomicU32::new(u32::MAX);
+static COPIED: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// The frame line's figures of the second just counted (`host`'s meter).
+pub(crate) fn second(busy_percent: f64, copied_mb: f64) {
+    BUSY.store((busy_percent as f32).to_bits(), Ordering::Relaxed);
+    COPIED.store((copied_mb as f32).to_bits(), Ordering::Relaxed);
+}
+
+pub(crate) use sampler::frame;
+
+/// Processor time so far, in 100 ns ticks: the process's (kernel and user),
+/// and the system's idle, kernel (which holds idle) and user, all processors
+/// together.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CpuTimes {
+    pub(crate) process: u64,
+    pub(crate) idle: u64,
+    pub(crate) kernel: u64,
+    pub(crate) user: u64,
+}
+
+impl CpuTimes {
+    /// Now (two plain system calls).
+    fn now() -> CpuTimes {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetSystemTimes};
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let ticks = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        let (mut idle, mut all_kernel, mut all_user) = (zero, zero, zero);
+        // SAFETY: our own process and valid out pointers.
+        unsafe {
+            GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user);
+            GetSystemTimes(&mut idle, &mut all_kernel, &mut all_user);
+        }
+        CpuTimes { process: ticks(kernel) + ticks(user), idle: ticks(idle), kernel: ticks(all_kernel), user: ticks(all_user) }
+    }
+}
+
+/// Between two readings: the game's share of the whole processor (all its
+/// cores: one core busy of 16 is 6.25%) and the whole system's busy share, in
+/// percent. `None` when no time passed or a count went back (the counts are
+/// 64-bit ticks that never wrap in practice; a smaller one is a bad reading,
+/// not a wrap, and gives no figure rather than a huge one).
+pub(crate) fn cpu_percent(before: CpuTimes, now: CpuTimes) -> Option<(f32, f32)> {
+    let d = |a: u64, b: u64| b.checked_sub(a);
+    let (process, idle) = (d(before.process, now.process)?, d(before.idle, now.idle)?);
+    let total = d(before.kernel, now.kernel)?.checked_add(d(before.user, now.user)?)?;
+    if total == 0 {
+        return None;
+    }
+    let share = |v: u64| (v as f64 * 100.0 / total as f64).clamp(0.0, 100.0) as f32;
+    Some((share(process), share(total.saturating_sub(idle))))
+}
+
+mod sampler {
+    use std::collections::VecDeque;
+    use std::sync::{Mutex, MutexGuard};
+    use std::time::{Duration, Instant};
+
+    use super::super::{Band, Panel, Row, Span, Tone};
+    use crate::hostmem::{Place, Pool};
+    use super::{BUSY, COPIED, CpuTimes, Ordering, PRESENTS, TOGGLES, cpu_percent, toggles};
+
+    /// The panel's width in characters. The graph has a bar for each three
+    /// pixels of it before scaling ([`GRAPH`] frames).
+    const COLUMNS: u16 = 30;
+    /// The compact layout's width: the head row alone (with the game's CPU share).
+    const COMPACT_COLUMNS: u16 = 28;
+    const GRAPH: usize = COLUMNS as usize * 4;
+    /// How often the panel is made anew.
+    const REFRESH: Duration = Duration::from_millis(250);
+    /// The frames the rate and the time are of: the last second's.
+    const RATE_OVER_MS: f32 = 1000.0;
+    /// The frames the lows and the longest frame are of: the last minute's.
+    const LOWS_OVER_MS: f32 = 60_000.0;
+    /// The lows have a figure from this many frames on.
+    const LOWS_LEAST: usize = 100;
+    /// The samples of the presents' count the presented rate is over (the
+    /// last second's, at [`REFRESH`]).
+    const PRESENT_SAMPLES: usize = 5;
+
+    /// What the panel is made from, kept while it shows.
+    pub(super) struct Sampler {
+        /// The [`TOGGLES`] it was started at: shown again, it starts anew.
+        toggles: u32,
+        last: Instant,
+        /// The last frames' times, milliseconds, oldest first.
+        times: VecDeque<f32>,
+        /// The times of the last [`LOWS_OVER_MS`] of frames, oldest first,
+        /// and their sum.
+        minute: VecDeque<f32>,
+        minute_ms: f32,
+        refreshed: Option<Instant>,
+        /// The presents' count at the last refreshes, oldest first.
+        presents: VecDeque<(Instant, u64)>,
+        /// The processor times at the last refresh, and the shares since the one before (game, system).
+        cpu_times: Option<CpuTimes>,
+        cpu: Option<(f32, f32)>,
+    }
+
+    static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
+
+    pub(super) fn lock() -> MutexGuard<'static, Option<Sampler>> {
+        SAMPLER.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// One of the title's frames reached the host's present (on either
+    /// path).
+    pub(crate) fn frame() {
+        if toggles() % 2 == 0 {
+            return;
+        }
+        let mut held = lock();
+        let t = TOGGLES.load(Ordering::Acquire);
+        if t % 2 == 0 {
+            return;
+        }
+        let now = Instant::now();
+        if held.as_ref().is_none_or(|s| s.toggles != t) {
+            *held = Some(Sampler {
+                toggles: t,
+                last: now,
+                times: VecDeque::with_capacity(GRAPH + 1),
+                minute: VecDeque::new(),
+                minute_ms: 0.0,
+                refreshed: None,
+                presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+                cpu_times: None,
+                cpu: None,
+            });
+        }
+        let s = held.as_mut().expect("made above");
+        if s.refreshed.is_some() {
+            let ms = now.duration_since(s.last).as_secs_f32() * 1000.0;
+            s.times.push_back(ms);
+            if s.times.len() > GRAPH {
+                s.times.pop_front();
+            }
+            s.minute.push_back(ms);
+            s.minute_ms += ms;
+            while s.minute.len() > 1 && s.minute_ms - s.minute[0] >= LOWS_OVER_MS {
+                s.minute_ms -= s.minute.pop_front().unwrap_or(0.0);
+            }
+        }
+        s.last = now;
+        if s.refreshed.is_some_and(|at| now.duration_since(at) < REFRESH) {
+            return;
+        }
+        s.refreshed = Some(now);
+        s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
+        if s.presents.len() > PRESENT_SAMPLES {
+            s.presents.pop_front();
+        }
+        // The processor at the refresh only (four times a second), never per frame.
+        let times = CpuTimes::now();
+        if let Some(before) = s.cpu_times {
+            s.cpu = cpu_percent(before, times).or(s.cpu);
+        }
+        s.cpu_times = Some(times);
+        super::super::show_in_corner(s.panel());
+    }
+
+    fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
+        Span {
+            column,
+            text: text.into(),
+            tone,
+        }
+    }
+
+    /// A span that ends at the panel's right edge.
+    fn right(columns: u16, text: impl Into<String>, tone: Tone) -> Span {
+        let text = text.into();
+        span(columns.saturating_sub(text.chars().count() as u16), text, tone)
+    }
+
+    /// A row of a label at the left and its value at the right.
+    fn line(label: &str, value: impl Into<String>, tone: Tone) -> Row {
+        Row {
+            band: Band::Plain,
+            spans: vec![span(0, label, Tone::Dim), right(COLUMNS, value, tone)],
+        }
+    }
+
+    /// A frame time as the rate it makes and itself, in the columns every
+    /// such row shares: "<rate> fps  <time> ms", the time with a decimal
+    /// under 100 ms.
+    fn rate_and_time(ms: f32) -> String {
+        let time = if ms < 99.95 { format!("{ms:.1}") } else { format!("{ms:.0}") };
+        format!("{:>3.0} fps {time:>6} ms", 1000.0 / ms.max(0.001))
+    }
+
+    fn gb(bytes: u64) -> f64 {
+        bytes as f64 / f64::from(1u32 << 30)
+    }
+
+    /// A size as the pools' rows give it: GB with a decimal from 1 GB on,
+    /// else MB.
+    fn size(bytes: u64) -> String {
+        if bytes >= 1 << 30 { format!("{:.1} GB", gb(bytes)) } else { format!("{} MB", bytes >> 20) }
+    }
+
+    /// A pool's colour, distinct from the others' on the panel's dark
+    /// ground.
+    fn colour(pool: Pool) -> [u8; 3] {
+        match pool {
+            Pool::Streamed => [86, 156, 255],
+            Pool::Textures => [255, 146, 72],
+            Pool::Copies => [96, 206, 124],
+            Pool::FedHeap => [236, 206, 76],
+            Pool::Geometry => [184, 124, 255],
+            Pool::RayTracing => [255, 98, 124],
+            Pool::Bind => [80, 214, 214],
+            Pool::FrameGen => [244, 124, 206],
+            Pool::Sharpen => [140, 232, 176],
+            Pool::Upload => [168, 196, 92],
+            Pool::ReadBack => [204, 164, 126],
+            Pool::Diagnostics => [164, 164, 196],
+            Pool::AliasPool => [226, 232, 120],
+        }
+    }
+
+    /// The rate frame generation presents at, in the head.
+    const GENERATED: [u8; 3] = [132, 204, 148];
+
+    /// The free space of the layer's heaps, what is under [`ROW_LEAST`]
+    /// together, and the card's memory no pool names.
+    const FREE: [u8; 3] = [112, 132, 162];
+    const OTHER: [u8; 3] = [136, 140, 150];
+    const UNNAMED: [u8; 3] = [84, 92, 110];
+
+    /// A pool with less than this on the card has no row of its own.
+    const ROW_LEAST: u64 = 64 << 20;
+
+    /// The card's memory by the layer's pools, under the `VRAM` row: a bar
+    /// of the pools and the free space of the layer's heaps stacked,
+    /// largest first, and the memory no pool names after them, on a scale
+    /// whose whole width is the larger of `budget` and `used` (or of what
+    /// the pools hold), with a mark at the budget; then, largest first, a
+    /// row for each of these of [`ROW_LEAST`] or more, its name in its
+    /// colour and its size, with a bar of its share of the same scale
+    /// under it; the smaller ones, whatever they are, in one row.
+    fn memory(rows: &mut Vec<Row>, budget: u64, used: u64) {
+        let a = crate::hostmem::now();
+        let mut parts: Vec<(&str, u64, [u8; 3])> =
+            a.largest(Place::Card).into_iter().map(|(p, bytes)| (p.name(), bytes, colour(p))).collect();
+        if a.free[Place::Card as usize] > 0 {
+            parts.push(("heaps' free space", a.free[Place::Card as usize], FREE));
+        }
+        parts.sort_by_key(|&(_, bytes, _)| std::cmp::Reverse(bytes));
+        let named = a.total(Place::Card);
+        let unnamed = used.saturating_sub(named);
+        let scale = budget.max(used).max(named).max(1);
+        let share = |bytes: u64| (u128::from(bytes) * u128::from(u16::MAX) / u128::from(scale)) as u16;
+        let meter = |parts: Vec<(u16, [u8; 3])>, mark: Option<u16>, thick: u8| Row {
+            band: Band::Meter { parts, mark, thick },
+            spans: Vec::new(),
+        };
+        let stacked = parts.iter().map(|&(_, bytes, c)| (share(bytes), c)).chain([(share(unnamed), UNNAMED)]).collect();
+        rows.push(meter(stacked, Some(share(budget)), 4));
+        if unnamed > 0 {
+            let at = parts.iter().position(|p| p.1 < unnamed).unwrap_or(parts.len());
+            parts.insert(at, ("named by no pool", unnamed, UNNAMED));
+        }
+        let small: u64 = parts.iter().filter(|p| p.1 < ROW_LEAST).map(|p| p.1).sum();
+        parts.retain(|p| p.1 >= ROW_LEAST);
+        if small > 0 {
+            parts.push(("the smaller ones", small, OTHER));
+        }
+        for (name, bytes, c) in parts {
+            // The remainder's name in the panel's dim tone: its colour is
+            // dimmer, as its bar's place is.
+            let tone = if c == UNNAMED { Tone::Dim } else { Tone::Rgb(c) };
+            let spans = vec![span(0, name, tone), right(COLUMNS, size(bytes), Tone::Text)];
+            rows.push(Row { band: Band::Plain, spans });
+            rows.push(meter(vec![(share(bytes), c)], None, 2));
+        }
+    }
+
+    impl Sampler {
+        fn panel(&self) -> Panel {
+            // The title's frames: the last second's rate, large, and its
+            // frame time; after the rate, in brackets, what the swap chain
+            // was given while frame generation runs.
+            let each = crate::dlssfg::generated_each();
+            let shown = match (self.presents.front(), self.presents.back()) {
+                (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
+                    Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
+                }
+                _ => None,
+            };
+            let (mut n, mut sum) = (0u32, 0.0f32);
+            for &ms in self.times.iter().rev() {
+                if sum >= RATE_OVER_MS {
+                    break;
+                }
+                (n, sum) = (n + 1, sum + ms);
+            }
+            let longest = self.times.iter().copied().fold(0.0f32, f32::max);
+            let compact = super::style().compact();
+            let columns = if compact { COMPACT_COLUMNS } else { COLUMNS };
+            let mut head = Vec::new();
+            if n > 0 {
+                let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
+                let mut after = rate.chars().count() as u16 * 2 + 1;
+                head.push(span(0, rate, Tone::Heading));
+                if let Some(shown) = shown {
+                    let shown = format!("({shown:.0})");
+                    let width = shown.chars().count() as u16;
+                    head.push(span(after, shown, Tone::Rgb(GENERATED)));
+                    after += width + 1;
+                }
+                head.push(span(after, "fps", Tone::Dim));
+                // Compact: the game's CPU share after the rate, as the full layout's CPU row has it.
+                if let (true, Some((game, _))) = (compact, self.cpu) {
+                    head.push(span(after + 4, "CPU", Tone::Dim));
+                    head.push(span(after + 8, format!("{game:.0}%"), Tone::Value));
+                }
+                head.push(right(columns, format!("{:.1} ms", sum / n as f32), Tone::Value));
+            } else {
+                head.push(span(0, "-", Tone::Dim));
+                head.push(span(3, "fps", Tone::Dim));
+            }
+            let mut rows = vec![Row { band: Band::Head, spans: head }];
+            if compact {
+                return Panel { columns, rows };
+            }
+            // The frames' times, a bar each, the top of the graph the
+            // longest (at least 33.3 ms, a frame at 30 fps); one more than
+            // half again as long as the median is a hitch.
+            let mut sorted: Vec<f32> = self.times.iter().copied().collect();
+            sorted.sort_by(f32::total_cmp);
+            let median = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
+            let top = longest.max(1000.0 / 30.0);
+            let bars = self
+                .times
+                .iter()
+                .map(|&ms| {
+                    let tone = if ms > 1.5 * median { Tone::Fixed } else { Tone::Rgb(super::super::EMBER) };
+                    ((ms / top * 255.0).clamp(0.0, 255.0) as u8, tone)
+                })
+                .collect();
+            rows.push(Row {
+                band: Band::Bars(bars),
+                spans: Vec::new(),
+            });
+            // The last minute's frames: the slowest hundredth and the
+            // slowest thousandth of them, each as the mean of those
+            // frames' times (at least one frame), and the longest.
+            let mut slowest: Vec<f32> = self.minute.iter().copied().collect();
+            slowest.sort_by(|a, b| b.total_cmp(a));
+            let low = |share: f32| {
+                let k = ((slowest.len() as f32 * share).ceil() as usize).max(1);
+                slowest[..k].iter().sum::<f32>() / k as f32
+            };
+            if slowest.len() >= LOWS_LEAST {
+                rows.push(line("1% low", rate_and_time(low(0.01)), Tone::Value));
+                rows.push(line("0.1% low", rate_and_time(low(0.001)), Tone::Value));
+                rows.push(line("longest", rate_and_time(slowest[0]), Tone::Dim));
+            } else {
+                for label in ["1% low", "0.1% low", "longest"] {
+                    rows.push(line(label, "-", Tone::Dim));
+                }
+            }
+            // The card's last second, from the frame line.
+            let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
+            if !busy.is_nan() {
+                rows.push(line("GPU", format!("{busy:.0}%  {copied:.0} MB/frame"), Tone::Value));
+            }
+            // Memory: the process's private memory in the PC's physical
+            // memory (`crate::host::private_resident`); the card's own memory in
+            // use, the target the layer aims to stay under
+            // (`crate::cardmem`) and the budget, then that memory by the
+            // layer's pools ([`memory`]); and the PC's memory shared with
+            // the card once it is used.
+            // The processor: the game's share of the whole CPU and the system's, then a bar of both (the
+            // game's in ember, the rest of the system's after it).
+            if let Some((game, all)) = self.cpu {
+                rows.push(line("CPU", format!("game {game:.0}%  all {all:.0}%"), Tone::Value));
+                let share = |p: f32| (p.clamp(0.0, 100.0) / 100.0 * f32::from(u16::MAX)) as u16;
+                let parts = vec![(share(game), super::super::EMBER), (share(all - game), OTHER)];
+                rows.push(Row { band: Band::Meter { parts, mark: None, thick: 4 }, spans: Vec::new() });
+            }
+            rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
+            if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
+                let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
+                let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
+                rows.push(line("VRAM", format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])), over(g[0])));
+                memory(&mut rows, g[0][0], g[0][1]);
+                if g[1][1] >= 1 << 29 {
+                    rows.push(line("shared", format!("{:.1} / {:.1} GB", gb(g[1][1]), gb(g[1][0])), over(g[1])));
+                }
+            }
+            // Host pipelines made and loaded so far; and, while any is being
+            // made, those being made now and those queued behind them (the
+            // queue's count holds both).
+            let [made, loaded, making, waiting] = crate::pipeline::host_counts();
+            rows.push(line("pipelines", format!("{}", made + loaded), Tone::Value));
+            if waiting > 0 {
+                rows.push(line("compiling", format!("{making} now, {} queued", waiting.saturating_sub(making)), Tone::Fixed));
+            }
+            Panel { columns: COLUMNS, rows }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(process: u64, idle: u64, kernel: u64, user: u64) -> CpuTimes {
+        CpuTimes { process, idle, kernel, user }
+    }
+
+    #[test]
+    fn cpu_shares_are_of_the_whole_processor() {
+        // 16 logical processors over 250 ms: 16 x 2.5M ticks of processor time.
+        let all = 16 * 2_500_000;
+        let before = at(1_000, 5_000, 7_000, 3_000);
+        // The game keeps one core busy; the system is idle for three quarters of it all.
+        let now = at(1_000 + 2_500_000, 5_000 + all * 3 / 4, 7_000 + all / 2, 3_000 + all / 2);
+        let (game, system) = cpu_percent(before, now).unwrap();
+        assert!((game - 6.25).abs() < 1e-3, "{game}");
+        assert!((system - 25.0).abs() < 1e-3, "{system}");
+        // Every core busy with the game alone: 100 and 100.
+        let full = at(before.process + all, before.idle, before.kernel + all / 4, before.user + all * 3 / 4);
+        assert_eq!(cpu_percent(before, full), Some((100.0, 100.0)));
+        // A reading that over-counts the process is held at 100.
+        let over = at(before.process + 2 * all, before.idle, before.kernel + all, before.user);
+        assert_eq!(cpu_percent(before, over).unwrap().0, 100.0);
+    }
+
+    #[test]
+    fn no_cpu_share_without_time_or_from_a_count_going_back() {
+        let t = at(10, 20, 30, 40);
+        assert_eq!(cpu_percent(t, t), None, "no time passed");
+        assert_eq!(cpu_percent(t, at(9, 20, 130, 40)), None, "the process's count went back");
+        assert_eq!(cpu_percent(t, at(10, 19, 130, 40)), None, "idle went back");
+        assert_eq!(cpu_percent(t, at(10, 20, 29, 140)), None, "kernel went back");
+        // Near the top of the 64-bit range (never reached: 58,000 years of ticks): still exact, no overflow.
+        let high = at(u64::MAX - 100, u64::MAX - 100, u64::MAX - 200, u64::MAX - 200);
+        assert_eq!(cpu_percent(high, at(u64::MAX - 50, u64::MAX - 100, u64::MAX - 100, u64::MAX - 100)), Some((25.0, 100.0)));
+        // A wrap past the top reads as going back: no figure, never a spike.
+        assert_eq!(cpu_percent(high, at(5, u64::MAX - 100, u64::MAX - 100, u64::MAX - 100)), None);
+    }
+
+    #[test]
+    fn the_processor_can_be_read() {
+        let (a, b) = (CpuTimes::now(), CpuTimes::now());
+        assert!(a.kernel > 0 && a.user > 0 && a.process > 0);
+        assert!(b.kernel >= a.kernel && b.process >= a.process);
+    }
+
+    #[test]
+    fn the_style_word_keeps_each_setting_apart() {
+        assert_eq!(Style::default().position(), 0);
+        assert_eq!(Style::default().size(), 1.0);
+        assert!(!Style::default().compact());
+        assert_eq!(Style::default().opacity(), 0.72);
+        ask_position(5);
+        ask_size(150);
+        ask_layout(true);
+        ask_background(true);
+        let s = style();
+        assert_eq!((s.position(), s.size(), s.compact(), s.opacity()), (5, 1.5, true, 1.0));
+        ask_size(500);
+        ask_position(9);
+        assert_eq!((style().size(), style().position()), (2.0, 5));
+        ask_size(10);
+        assert_eq!(style().size(), 0.75);
+        ask_position(0);
+        ask_size(100);
+        ask_layout(false);
+        ask_background(false);
+        assert_eq!(style(), Style::default());
+    }
+}
