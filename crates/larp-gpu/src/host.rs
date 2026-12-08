@@ -2249,6 +2249,9 @@ pub(crate) struct HostList {
     /// True when `away` may be non-empty, so `own_back` skips locking `away`
     /// on lists that never moved an owned texture.
     has_away: std::sync::atomic::AtomicBool,
+    /// Whether any barrier was recorded directly into `list7` since the last
+    /// reset (guards skipping untouched empty lists at `ExecuteCommandLists`).
+    has_barriers: std::sync::atomic::AtomicBool,
     /// True after the list has been opened for recording and not yet cleared
     /// by `clear()`, so `reset()` skips a redundant second `clear()` on lists
     /// already cleared in `release()`.
@@ -6311,6 +6314,7 @@ impl Host {
                 entries: Mutex::default(),
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
+                has_barriers: std::sync::atomic::AtomicBool::new(false),
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
@@ -8788,9 +8792,11 @@ impl Host {
         let mut marks = Vec::with_capacity(ends.len());
         let mut start = 0;
         for &end in ends {
-            crate::cardzones::sending(self, queue);
-            // SAFETY: closed lists and our queue.
-            unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            if end > start {
+                crate::cardzones::sending(self, queue);
+                // SAFETY: closed lists and our queue.
+                unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            }
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
             start = end;
@@ -9487,6 +9493,11 @@ impl Host {
             // allocator may have been reset since.
             if list.released() {
                 crate::allocators::skipped();
+            } else if list.untouched() && !list.has_barriers() && !crate::cardzones::times() {
+                // Skip completely empty command lists before ExecuteCommandLists
+                // (ported from gamingwithhomie #1230).
+                crate::allocators::skipped();
+                crate::hudless::submitted(list.take_hudless());
             } else {
                 #[cfg(feature = "diagnostics")]
                 if list.untouched() {
@@ -10338,6 +10349,7 @@ impl HostList {
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
+        self.has_barriers.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
@@ -10791,6 +10803,18 @@ impl HostList {
     /// As [`HostList::hudless`], taken.
     pub(crate) fn take_hudless(&self) -> u64 {
         self.hudless.swap(0, Ordering::Relaxed)
+    }
+
+    /// Marks that a barrier was recorded into `list7` since the last reset.
+    #[inline]
+    pub(crate) fn mark_barriers(&self) {
+        self.has_barriers.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a barrier was recorded into `list7` since the last reset.
+    #[inline]
+    pub(crate) fn has_barriers(&self) -> bool {
+        self.has_barriers.load(Ordering::Relaxed)
     }
 
     /// Whether nothing recorded since the list was opened does any work:
