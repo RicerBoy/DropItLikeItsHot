@@ -104,11 +104,14 @@ namespace Larp
                 List<string> takes = new List<string>(new string[] { "default" });
                 for (int n = 0; n < settings.Count; n++)
                 {
-                    Match m = Regex.Match(settings[n], "key: \"" + o.Ini + "\",.*?choices: (SWITCH|&\\[(.*?)\\]),\\s*when:", RegexOptions.Singleline);
+                    Match m = Regex.Match(settings[n], "key: \"" + o.Ini + "\",.*?choices: (SWITCH|&\\[(.*?)\\]|[A-Z_]+),\\s*when:", RegexOptions.Singleline);
                     if (!m.Success) continue;
+                    // A list of its own name (MOUSE_SENS): its const's.
+                    string named = m.Groups[1].Value != "SWITCH" && !m.Groups[1].Value.StartsWith("&")
+                        ? Regex.Match(settings[n], "const " + m.Groups[1].Value + ": &\\[Choice\\] =\\s*&\\[(.*?)\\];", RegexOptions.Singleline).Groups[1].Value : null;
                     if (takes.Count == 1 && n > 0) Console.WriteLine("note " + o.Key + ": settings.ini has " + o.Ini + " on " + branches[n - 1] + ", not in this tree yet");
                     if (m.Groups[1].Value == "SWITCH") takes.AddRange(new string[] { "off", "on" });
-                    foreach (Match c in Regex.Matches(m.Groups[2].Value, "c\\(\"([^\"]*)\"")) takes.Add(c.Groups[1].Value);
+                    foreach (Match c in Regex.Matches(named ?? m.Groups[2].Value, "c\\(\"([^\"]*)\"")) takes.Add(c.Groups[1].Value);
                 }
                 Same(o.Key + ": settings.ini has " + o.Ini, (takes.Count > 1).ToString(), "True");
                 // A row that Takes its own values (resolution's sizes) and its Custom need no entry.
@@ -121,6 +124,50 @@ namespace Larp
                 Same("resolution: larp takes " + v, (v == "auto" || v == "custom" || Settings.FitSize(v) == v).ToString(), "True");
             foreach (Match c in Regex.Matches(Regex.Match(settings[0], "key: \"resolution\",.*?when:", RegexOptions.Singleline).Value, @"c\(""(\d+x\d+)"""))
                 Same("resolution: larp's " + c.Groups[1].Value + " is a size as it is", Settings.FitSize(c.Groups[1].Value), c.Groups[1].Value);
+        }
+
+        // The Controls page's list: the built-in keymap with a controls.ini over it, as larp merges them.
+        static void KeyBindingsTests()
+        {
+            string keymap = KeyBindings.Default();
+            Same("key bindings: the keymap is built in", keymap.Contains("[foot]") && keymap.Contains("move_forward = W") ? "yes" : "no", "yes");
+            Func<List<string[]>, string, string, string> keys = (list, sec, action) =>
+            {
+                string[] r = list.Find(x => x[0] == sec && x[1] == action);
+                return r == null ? "(none)" : r[2] + " | " + r[3];
+            };
+            List<string[]> plain = KeyBindings.Merged(keymap, "", false);
+            Same("key bindings: the keymap's own", keys(plain, "foot", "melee"), "Mouse1, V | held");
+            Same("key bindings: a tap", keys(plain, "foot", "crouch"), "Ctrl, C | tap");
+            Same("key bindings: unbound", keys(plain, "vehicle", "lean_forward"), " | held");
+            // A line of the file wins; the key it binds leaves the keymap's actions in that section only.
+            List<string[]> mine = KeyBindings.Merged(keymap, "[foot]\nreload = Mouse4\njump = R | tap\n", false);
+            Same("key bindings: the file's line", keys(mine, "foot", "jump"), "R | tap");
+            Same("key bindings: its key leaves the section's others", keys(mine, "foot", "reload"), "Mouse4 | held");
+            Same("key bindings: other sections keep it", keys(mine, "general", "radio_menu"), "R | held");
+            // Lines before any section: [general], [foot] and [menu].
+            List<string[]> old = KeyBindings.Merged(keymap, "pause = P\n", false);
+            Same("key bindings: an old file's line", keys(old, "general", "pause") + " / " + keys(old, "menu", "back"), "P | held / Esc, Backspace, Mouse2 | held");
+            // melee_on_mouse1 = separate.
+            Same("key bindings: melee apart", keys(KeyBindings.Merged(keymap, "", true), "foot", "melee"), "V | held");
+            Same("key bindings: melee on F", keys(KeyBindings.Merged(keymap, "[foot]\nmelee = Mouse1\n", true), "foot", "melee"), "F | held");
+            string text = KeyBindings.Text(plain);
+            Same("key bindings: the list has every situation", (text.Contains("On foot  [foot]") && text.Contains("Menus and the map  [menu]") && text.Contains("Cycling  [bicycle]")).ToString(), "True");
+            // controls.ini where larp reads it: above bin\, else beside larp.exe, else the package's folder.
+            string root = Path.Combine(Path.GetTempPath(), "larp-keys-test-" + Guid.NewGuid().ToString("N"));
+            string bin = Path.Combine(root, "bin");
+            Directory.CreateDirectory(bin);
+            try
+            {
+                string larp = Path.Combine(bin, "larp.exe");
+                Same("controls.ini: none yet", KeyBindings.IniPath(larp), Path.Combine(root, "controls.ini"));
+                File.WriteAllText(Path.Combine(bin, "controls.ini"), "x");
+                Same("controls.ini: beside larp.exe", KeyBindings.IniPath(larp), Path.Combine(bin, "controls.ini"));
+                KeyBindings.Reset(Path.Combine(bin, "controls.ini"));
+                Same("controls.ini: reset keeps the old one", File.ReadAllText(Path.Combine(bin, "controls.ini.bak")), "x");
+                Same("controls.ini: reset writes the keymap", File.ReadAllText(Path.Combine(bin, "controls.ini")).Contains("[aircraft]").ToString(), "True");
+            }
+            finally { Directory.Delete(root, true); }
         }
 
         static int Main(string[] args)
@@ -179,8 +226,10 @@ namespace Larp
                 "LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=0 LARP_NO_VIGNETTE=1 LARP_REFLEX=boost LARP_RESOLUTION=1920x1080 LARP_SHARPEN_MODE=nis LARP_VIBRANCE=0");
             Same("env, the other rows changed", Env(Stored("gradient", "off", "overlay", "off", "flare", "off", "dof", "off", "hdr", "on", "mfg_unlocker", "on", "fg_backend", "streamline", "movies", "all", "prompts", "keys", "cvv", "on", "resolution", "3440x1440", "vignette", "on"), opts),
                 "LARP_CVV=1 LARP_FG_BACKEND=streamline LARP_HDR=1 LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=1 LARP_NO_DOF=1 LARP_NO_LENS_FLARE=1 LARP_NO_SCREEN_GRADIENT=1 LARP_NO_SCREEN_OVERLAY=1 LARP_PROMPTS=keys LARP_SHARPEN_MODE=nis LARP_SKIP_BINK=all LARP_VIBRANCE=0");
-            Same("env, the mouse rows", Env(Stored("mouse_mode", "stick", "mouse_sens", "2", "mouse_invert", "on", "vehicle_auto_center", "off"), opts),
-                "LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=0 LARP_MOUSE_INVERT_Y=1 LARP_MOUSE_MODE=stick LARP_MOUSE_SENS=2 LARP_NO_VIGNETTE=1 LARP_SHARPEN_MODE=nis LARP_VEHICLE_AUTO_CENTER=off LARP_VIBRANCE=0");
+            // The sensitivities are settings.ini's (the F10 menu changes them too), not variables.
+            Same("env, the mouse rows", Env(Stored("mouse_mode", "stick", "mouse_sens", "2", "aim_sens", "0.5", "mouse_invert", "on", "vehicle_auto_center", "off", "melee_on_mouse1", "separate", "native_input", "native"), opts),
+                "LARP_LUMASHARPEN=0 LARP_MELEE_ON_MOUSE1=separate LARP_MFG_UNLOCKER=0 LARP_MOUSE_INVERT_Y=1 LARP_MOUSE_MODE=stick LARP_NATIVE_INPUT=1 LARP_NO_VIGNETTE=1 LARP_SHARPEN_MODE=nis LARP_VEHICLE_AUTO_CENTER=off LARP_VIBRANCE=0");
+            KeyBindingsTests();
             // The names of Upscaler quality: the render sizes larp makes (dlss.rs render_size), also of a wide size.
             Same("quality names, 1440p", string.Join("|", Settings.QualityNames("2560x1440")), "DLAA 100% \u00B7 2560x1440|Ultra quality 77% \u00B7 1968x1104|Quality 67% \u00B7 1712x960|Balanced 58% \u00B7 1488x832|Performance 50% \u00B7 1280x720|Ultra performance 33% \u00B7 848x480");
             Same("quality names, 1080p", string.Join("|", Settings.QualityNames("1920x1080")), "DLAA 100% \u00B7 1920x1072|Ultra quality 77% \u00B7 1472x832|Quality 67% \u00B7 1280x720|Balanced 58% \u00B7 1120x624|Performance 50% \u00B7 960x544|Ultra performance 33% \u00B7 640x368");
@@ -235,7 +284,7 @@ namespace Larp
                 // No file yet: one is made with the rows.
                 Settings.Push(Stored("synced", "1", "upscaler", "fsr"), opts, ini);
                 Same("a new settings.ini", File.ReadAllText(ini).Replace("\r\n", "|"),
-                    "[picture]|frame_generator = default|vram_limit = off|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|texture_detail = full|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_rate = 60|frame_generation = off|upscaler_mode = performance|upscaler = fsr|resolution = 2560x1440|");
+                    "[picture]|frame_generator = default|vram_limit = off|vehicle_sensitivity = default|aim_sensitivity = default|mouse_sensitivity = default|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|texture_detail = full|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_rate = 60|frame_generation = off|upscaler_mode = performance|upscaler = fsr|resolution = 2560x1440|");
                 File.WriteAllText(ini, "; larp's settings\n[picture]\nupscaler = dlss-rr ; mine\nupscaler_mode = default\nframe_rate = 40\ngamma = 12\ntexture_detail = 0.25\n[untested]\nwater_quality = high\n");
                 Store s = Stored("synced", "1", "upscaler_mode", "quality", "fps", "60");
                 Settings.Pull(s, opts, ini);
@@ -243,7 +292,7 @@ namespace Larp
                 s.Set("framegen", "2x");
                 Settings.Push(s, opts, ini);
                 Same("pushed", File.ReadAllText(ini).Replace("\r\n", "|"),
-                    "; larp's settings|[picture]|frame_generator = default|vram_limit = off|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_generation = 2x|resolution = 2560x1440|upscaler = dlss-rr ; mine|upscaler_mode = quality|frame_rate = 40|gamma = 12|texture_detail = full|[untested]|water_quality = high|");
+                    "; larp's settings|[picture]|frame_generator = default|vram_limit = off|vehicle_sensitivity = default|aim_sensitivity = default|mouse_sensitivity = default|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_generation = 2x|resolution = 2560x1440|upscaler = dlss-rr ; mine|upscaler_mode = quality|frame_rate = 40|gamma = 12|texture_detail = full|[untested]|water_quality = high|");
                 DateTime written = File.GetLastWriteTimeUtc(ini);
                 Settings.Push(s, opts, ini);
                 Same("nothing changed, nothing written", File.GetLastWriteTimeUtc(ini).Ticks.ToString(), written.Ticks.ToString());
@@ -270,7 +319,7 @@ namespace Larp
                 Settings.Pull(s, opts, ini);
                 Settings.Push(s, opts, ini);
                 Same("an older launcher's choices", File.ReadAllText(ini).Replace("\r\n", "|"),
-                    "[picture]|frame_generator = dlss|vram_limit = off|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|texture_detail = 1 level down|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_generation = 3x|resolution = 2560x1440|upscaler = dlss|upscaler_mode = performance|frame_rate = 40|");
+                    "[picture]|frame_generator = dlss|vram_limit = off|vehicle_sensitivity = default|aim_sensitivity = default|mouse_sensitivity = default|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|texture_detail = 1 level down|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_generation = 3x|resolution = 2560x1440|upscaler = dlss|upscaler_mode = performance|frame_rate = 40|");
                 // From then on the file's (F10's) value comes in.
                 File.WriteAllText(ini, File.ReadAllText(ini).Replace("upscaler = dlss", "upscaler = off"));
                 Settings.Pull(s, opts, ini);

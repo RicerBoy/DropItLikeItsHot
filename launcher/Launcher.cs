@@ -591,22 +591,42 @@ namespace Larp
                 "The button pictures in the game's prompts, set at the start.")
                 { Env = "LARP_PROMPTS", Sets = new string[] { null, "xbox", "playstation", "keys" },
                   Notes = new string[] { "PlayStation with a DualSense or DS4, else Xbox.", null, null, "The keys and mouse buttons controls.ini binds." } });
-            list.Add(new Opt(Group.Controls, "mouse_mode", "Mouse look", "direct",
+            list.Add(new Opt(Group.Keyboard, "native_input", "Keys reach", "pad",
+                new string[] { "pad", "native" },
+                new string[] { "A stand-in pad", "The game (experimental)" },
+                "How keys and mouse buttons reach the game. A stand-in pad: they press a controller's buttons as controls.ini binds them (the tested way). The game: the game's own controls read the keys, as on a PC (Night6767's native-truekeys; larp makes its bindings from controls.ini, and what it cannot bind natively stays on the stand-in pad). Experimental: not yet tried in this build; switch back if a key stops working.")
+                { Env = "LARP_NATIVE_INPUT", Sets = new string[] { null, "1" } });
+            list.Add(new Opt(Group.Keyboard, "mouse_mode", "Mouse look", "direct",
                 new string[] { "direct", "stick" },
                 new string[] { "1:1 camera", "Right stick" },
-                "Keyboard and mouse: the mouse turns the camera 1:1 like a PC game (no dead zone, no acceleration; menus, the map and the weapon wheel keep the stick, as does holding Alt), or it moves the right stick everywhere as before 1.2. controls.ini's mouse_mode wins.")
+                "The mouse turns the camera 1:1 like a PC game (raw input: no Windows acceleration, no dead zone, no smoothing; menus, the map and the weapon wheel keep the stick, as does holding Alt), or it moves the right stick everywhere as before 1.2. controls.ini's mouse_mode wins.")
                 { Env = "LARP_MOUSE_MODE", Sets = new string[] { null, "stick" } });
-            list.Add(new Opt(Group.Controls, "mouse_sens", "Mouse sensitivity", "1",
-                new string[] { "0.25", "0.5", "0.75", "1", "1.25", "1.5", "2", "3" },
-                new string[] { "0.25", "0.5", "0.75", "1.0", "1.25", "1.5", "2.0", "3.0" },
-                "How far the camera turns for a mouse movement: 1.0 is 0.086 degrees a mouse count. controls.ini's sensitivity wins.")
-                { Env = "LARP_MOUSE_SENS", Sets = new string[] { "0.25", "0.5", "0.75", null, "1.25", "1.5", "2", "3" }, Kind = Kind.Slider });
-            list.Add(new Opt(Group.Controls, "mouse_invert", "Invert mouse Y", "off",
+            list.Add(new Opt(Group.Keyboard, "mouse_sens", "Look sensitivity", "default",
+                new string[] { "0.1", "0.25", "0.5", "0.75", "default", "1.25", "1.5", "2", "3" },
+                new string[] { "0.1", "0.25", "0.5", "0.75", "1.0", "1.25", "1.5", "2.0", "3.0" },
+                "How far the camera turns for a mouse movement: 1.0 is 0.086 degrees a mouse count; 0.1 or 0.25 for a mouse of very high DPI. The F10 menu's Controller page changes it in the game, at once. At 1.0 controls.ini's sensitivity is used." + f10)
+                { Ini = "mouse_sensitivity", Kind = Kind.Slider });
+            list.Add(new Opt(Group.Keyboard, "aim_sens", "Aiming sensitivity", "default",
+                new string[] { "0.1", "0.25", "0.5", "0.75", "default", "1.25", "1.5", "2", "3" },
+                new string[] { "0.1", "0.25", "0.5", "0.75", "1.0", "1.25", "1.5", "2.0", "3.0" },
+                "The look sensitivity times this while aiming on foot (the right mouse button held); a scope's zoom slows it further, as the game does. At 1.0 controls.ini's aim_sensitivity is used." + f10)
+                { Ini = "aim_sensitivity", Kind = Kind.Slider });
+            list.Add(new Opt(Group.Keyboard, "vehicle_sens", "Vehicle sensitivity", "default",
+                new string[] { "0.1", "0.25", "0.5", "0.75", "default", "1.25", "1.5", "2", "3" },
+                new string[] { "0.1", "0.25", "0.5", "0.75", "1.0", "1.25", "1.5", "2.0", "3.0" },
+                "The look sensitivity times this in a car, on a motorbike, a boat or a bicycle. Aircraft have their own in the F10 menu. At 1.0 controls.ini's vehicle_sensitivity is used." + f10)
+                { Ini = "vehicle_sensitivity", Kind = Kind.Slider });
+            list.Add(new Opt(Group.Keyboard, "mouse_invert", "Invert mouse Y", "off",
                 new string[] { "off", "on" },
                 new string[] { "Off", "On" },
-                "On: moving the mouse up looks down. controls.ini's invert_y wins.")
+                "On: moving the mouse up looks down. This row wins over controls.ini's invert_y.")
                 { Env = "LARP_MOUSE_INVERT_Y", Sets = new string[] { null, "1" } });
-            list.Add(new Opt(Group.Controls, "vehicle_auto_center", "Vehicle camera", "auto",
+            list.Add(new Opt(Group.Keyboard, "melee_on_mouse1", "Left click on foot", "with_shoot",
+                new string[] { "with_shoot", "separate" },
+                new string[] { "Shoot and melee", "Shoot only (melee on V)" },
+                "The built-in keymap binds the left mouse button to both shooting and melee on foot, so one click does both. Shoot only: the left button shoots and melee stays on the keymap's other melee key (V; F if controls.ini gives melee no other key). This row wins over controls.ini's melee_on_mouse1.")
+                { Env = "LARP_MELEE_ON_MOUSE1", Sets = new string[] { null, "separate" } });
+            list.Add(new Opt(Group.Keyboard, "vehicle_auto_center", "Vehicle camera", "auto",
                 new string[] { "auto", "off", "on" },
                 new string[] { "Centre after 1.5 s", "Stay where turned", "The game's" },
                 "In a vehicle with the 1:1 mouse: the camera stays where the mouse turned it and centres behind the vehicle once the mouse is still 1.5 s, stays there, or centres as the game does with a pad. controls.ini's vehicle_auto_center wins.")
@@ -996,7 +1016,7 @@ namespace Larp
             card = Page("Picture", "Ray-traced shadows, the game's own screen effects, its colour and brightness, and texture detail");
             Fit(card, Rows(card, Group.Picture, Inset).Bottom);
             card = Page("Controls", "Mouse and keyboard, and the button pictures in the game's prompts");
-            Fit(card, Rows(card, Group.Controls, Inset).Bottom);
+            ControlsCard(card);
 
             card = Page("Folders", "Where larp keeps its caches, the game's saves and your key bindings");
             cacheBox = PathRow(card, "Cache folder", Inset, Inset, InnerW, delegate { PickFolder("cache_dir", "A folder for larp's caches (translated shaders and pipelines: several GB). Cancel to go back to the default."); });
@@ -1143,8 +1163,93 @@ namespace Larp
         // A card as high as what it holds, down to `bottom`, and its inset under that.
         static void Fit(Card card, int bottom) { card.Height = bottom + Inset; }
 
-        // The rows of `group` on a page's card, from `y`.
-        OptionsPanel Rows(Card card, Group group, int y)
+        // The Controls page's card: its rows, then the section "Keyboard and mouse" (its rows, the key bindings
+        // and controls.ini). In a part that scrolls when it is taller than the room over the help card.
+        void ControlsCard(Card card)
+        {
+            const int Room = StatusTop - 8 - CardTop - 12 - HelpH;
+            Panel body = new Panel();
+            body.BackColor = Theme.Surface;
+            body.AutoScroll = true;
+            body.HandleCreated += delegate { Theme.DarkScroll(body); };
+            card.Controls.Add(body);
+            int y = Rows(body, Group.Controls, 0).Bottom + 20;
+            Label heading = Theme.Label("Keyboard and mouse", Theme.Strong, Theme.Text);
+            heading.Location = new Point(Inset, y);
+            body.Controls.Add(heading);
+            y = Rows(body, Group.Keyboard, y + 30).Bottom + OptionsPanel.RowPitch - OptionsPanel.RowHeight;
+            body.Controls.Add(Theme.RowLabel("Key bindings", Inset, y, 32));
+            int x = Inset + OptionsPanel.LabelWidth;
+            body.Controls.Add(Do(ref x, y, 120, "Show bindings", ShowBindings,
+                "The keys and mouse buttons of every situation (on foot, aiming, driving, flying, menus...): larp's built-in keymap with your controls.ini over it, as larp reads them. Read-only: change them in controls.ini."));
+            body.Controls.Add(Do(ref x, y, 140, "Open controls.ini", OpenControls,
+                "Opens the controls.ini larp reads in your text editor (made from the built-in keymap first if there is none). One line an action: action = keys | how, under its [situation]. Read at the game's start."));
+            body.Controls.Add(Do(ref x, y, 118, "Reset controls", ResetControls,
+                "Puts controls.ini back to the built-in keymap, after asking; the file it replaces is kept as controls.ini.bak beside it."));
+            int natural = y + 32;
+            card.Height = Math.Min(natural + 2 * Inset, Room);
+            // As wide as the card inside its border, so the rows and the scroll bar fit (no sideways scrolling).
+            body.SetBounds(1, Inset, RowsW - 2, card.Height - 2 * Inset);
+        }
+
+        string ControlsIni()
+        {
+            string larp = Settings.LarpExe();
+            if (larp == null) { status.Text = "larp.exe is not beside this launcher (nor in a bin folder beside it)."; return null; }
+            return KeyBindings.IniPath(larp);
+        }
+
+        void ShowBindings()
+        {
+            string path = ControlsIni();
+            if (path == null) return;
+            string user = File.Exists(path) ? File.ReadAllText(path) : "";
+            string text = KeyBindings.Text(KeyBindings.Merged(KeyBindings.Default(), user, Settings.Value(store, opts, "melee_on_mouse1") == "separate"));
+            using (Form f = new Form())
+            {
+                f.Text = "Key bindings - " + (File.Exists(path) ? path : "the built-in keymap (no controls.ini)");
+                f.StartPosition = FormStartPosition.CenterParent;
+                f.BackColor = Theme.Base;
+                f.ClientSize = new Size(Theme.S(640), Theme.S(520));
+                f.MinimizeBox = false;
+                f.ShowIcon = false;
+                TextBox box = new TextBox();
+                box.Multiline = true; box.ReadOnly = true; box.ScrollBars = ScrollBars.Vertical; box.WordWrap = false;
+                box.Font = Theme.Mono; box.BackColor = Theme.Surface; box.ForeColor = Theme.Text; box.BorderStyle = BorderStyle.None;
+                box.Dock = DockStyle.Fill;
+                box.Text = text;
+                box.HandleCreated += delegate { Theme.DarkScroll(box); };
+                f.Controls.Add(box);
+                f.Shown += delegate { box.SelectionStart = 0; box.SelectionLength = 0; };
+                f.ShowDialog(this);
+            }
+        }
+
+        void OpenControls()
+        {
+            string path = ControlsIni();
+            if (path == null) return;
+            try
+            {
+                if (!File.Exists(path)) KeyBindings.Reset(path);
+                Process.Start(path);
+                status.Text = "controls.ini: " + path + ". larp reads it at the game's start.";
+            }
+            catch (Exception e) { status.Text = "controls.ini could not be opened: " + e.Message; }
+        }
+
+        void ResetControls()
+        {
+            string path = ControlsIni();
+            if (path == null) return;
+            if (MessageBox.Show(this, "Put controls.ini back to larp's built-in keymap?\n\n" + path + "\n\nYour file is kept as controls.ini.bak.", "Reset controls", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                return;
+            try { KeyBindings.Reset(path); status.Text = "controls.ini is the built-in keymap again (your file: controls.ini.bak)."; }
+            catch (Exception e) { status.Text = "controls.ini could not be reset: " + e.Message; }
+        }
+
+        // The rows of `group` on a page's card (or a part of it), from `y`.
+        OptionsPanel Rows(Control card, Group group, int y)
         {
             // The render sizes on Upscaling follow the resolution on Display: every page is filled again.
             OptionsPanel rows = new OptionsPanel(store, help, InnerW, Settings.In(opts, group), delegate { Push(); Fill(); });

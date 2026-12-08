@@ -115,7 +115,7 @@ namespace Larp
     }
 
     // Where a row is shown: the page of the window's sidebar it is on.
-    enum Group { Game, Display, Upscaling, FrameGen, Picture, Controls, Advanced }
+    enum Group { Game, Display, Upscaling, FrameGen, Picture, Controls, Keyboard, Advanced }
 
     // A row's control: a drop-down list, the values side by side, or a slider over them.
     enum Kind { List, Segments, Slider }
