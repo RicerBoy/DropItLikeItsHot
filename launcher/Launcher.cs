@@ -1003,7 +1003,10 @@ namespace Larp
             dataBox = PathRow(card, "Data folder", Inset, Inset + 36, InnerW, delegate { PickFolder("data_dir", "The folder of the game's saves and settings (the F10 menu's too). Cancel to go back to the default."); });
             streamlineBox = PathRow(card, "Streamline folder", Inset, Inset + 72, InnerW, PickStreamline);
             bindingsBox = PathRow(card, "Mouse and keys", Inset, Inset + 108, InnerW, PickBindings);
-            Fit(card, Inset + 108 + OptionsPanel.RowHeight);
+            int carryX = Inset + OptionsPanel.LabelWidth;
+            card.Controls.Add(Do(ref carryX, Inset + 152, 260, "Bring over from an older version…", delegate { CarryOver.Pick(this, store, Carried); },
+                "After an update: your settings and saves (data\\), shaders (cache\\: moved on the same drive, so the first start is fast) and your controls.ini from the older larp-dilih folder. Nothing in the old folder is deleted; what is replaced here is kept as a .before-carry-over copy."));
+            Fit(card, Inset + 152 + 32);
 
             card = Page("Advanced", "Settings few players change, further switches, add-ons you own and the steps Play takes by itself");
             OptionsPanel advanced = Rows(card, Group.Advanced, Inset);
@@ -1103,6 +1106,7 @@ namespace Larp
             ShowPaths();
             Shown += delegate
             {
+                if (Settings.LarpExe() != null) CarryOver.FirstStart(this, store, Carried);
                 if (Settings.LarpExe() == null) status.Text = "larp.exe is not beside this launcher (nor in a bin folder beside it).";
                 else if (!File.Exists(store.Get("game_exe", ""))) PickGame();
                 string warning = Machine.Warning();
@@ -1323,6 +1327,9 @@ namespace Larp
                 ShowPaths();
             }
         }
+
+        // After a carry-over: the carried settings.ini into the rows, the folders, and what came over.
+        void Carried(string said) { Pull(); store.Save(); Fill(); ShowPaths(); status.Text = said; }
 
         void ShowGame()
         {
