@@ -284,7 +284,11 @@ fn act_on(s: &mut State, act: u32) {
 fn step(s: &State, o: usize, e: usize, by: usize) -> usize {
     let def = s.opts[o].def;
     let n = def.choices.len() + 1;
-    let nvidia = larp_gpu::vendor::nvidia_features();
+    let card = super::coherent::Card {
+        nvidia: larp_gpu::vendor::nvidia_features(),
+        dlss: larp_gpu::vendor::dlss_card(),
+        dlss_fg: larp_gpu::vendor::dlss_fg_card(),
+    };
     let upscaler_off = s
         .opts
         .iter()
@@ -292,7 +296,7 @@ fn step(s: &State, o: usize, e: usize, by: usize) -> usize {
     let mut at = e;
     for _ in 0..n {
         at = (at + by) % n;
-        if at == 0 || super::coherent::offered(def.key, def.choices[at - 1].value, nvidia, upscaler_off) {
+        if at == 0 || super::coherent::offered(def.key, def.choices[at - 1].value, card, upscaler_off) {
             return at;
         }
     }

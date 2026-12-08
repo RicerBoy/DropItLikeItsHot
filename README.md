@@ -543,7 +543,7 @@ Ported from cuddlyblanket/larp-frontier (70710131f, 9eda4bcbe, 3e28436d7, b5214a
 - **DLSS frame generation** (`LARP_FRAME_GENERATION=2x|3x|4x`, `LARP_FRAME_GENERATOR=dlss`) is larp's own through
   NGX by default: `nvngx_dlssg.dll` in the dlss folder, no Streamline folder needed; larp shows and paces the
   frames. RTX 40 gives 2x, RTX 50 up to 4x; a count the card does not give is held to what it gives, said once in the
-  log. `LARP_FG_BACKEND=streamline` uses NVIDIA Streamline instead (its files in `LARP_STREAMLINE_DIR` or a
+  log. RTX 20/30 and GTX cards get FSR frame generation instead (below, "What the card does not have"). `LARP_FG_BACKEND=streamline` uses NVIDIA Streamline instead (its files in `LARP_STREAMLINE_DIR` or a
   `streamline` folder beside larp.exe).
 - **The interface out of generated frames**: where the game draws its HUD into the presented picture, the picture
   just before that draw is copied and given to DLSS-G (`DLSSG.HUDLess`) and FSR (`hudless`), so the HUD is not
@@ -767,6 +767,13 @@ the title's own Low: the fastest setup that still looked right in the tests (N12
 - DLSS or DLSS Ray Reconstruction on a card without them (AMD, Intel, GeForce GTX): FSR.
 - DLSS or Skodar frame generation on a card that is not NVIDIA's: the automatic generator (FSR, or MVFG as
   chosen).
+- **Every NVIDIA card gets frame generation:** DLSS frame generation (larp's own or Skodar) needs an RTX 40/50 card.
+  On an RTX 20/30 card DLSS (and Ray Reconstruction) still upscales and FSR generates the frames; DLSS or Skodar
+  chosen there is FSR's, with one log line (`frame generation: DLSS frame generation needs an RTX 40/50 card; FSR
+  frame generation is used with DLSS upscaling`). On a GeForce GTX card FSR upscales and generates. larp asks
+  NVIDIA's NGX what the card runs; where NGX does not answer it goes by the card's PCI device id (RTX: Turing TU10x
+  and later, without the GTX 16 / MX chips TU116 and TU117; RTX 40/50: 0x2680-0x2FFF). The launcher's lists say
+  "RTX 40/50 only" or "RTX cards only" on such cards; `LARP_PRETEND_GPU=pascal` tries the GTX path on a newer card.
 - Reflex on a card without it: off. HDR with Windows' display in SDR: SDR. `LARP_VRS=1` without variable rate
   shading tier 2: off. `LARP_RT_POSITION_FETCH=1` where the runtime, shader model or RT tier lacks it: off.
 - The F10 menu does not offer what the card cannot run, nor frame generation with the upscaler off; the

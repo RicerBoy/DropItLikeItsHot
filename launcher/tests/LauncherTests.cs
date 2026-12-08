@@ -287,6 +287,30 @@ namespace Larp
             Same("coherent: FSR, no Ray Reconstruction", fixedRows("NVIDIA GeForce RTX 5080", Stored("upscaler", "fsr", "rr", "on")), "fsr,off,off,default");
             Same("coherent: what changed is said", Coherent.Fix(Stored("upscaler", "off", "framegen", "2x"), "NVIDIA GeForce RTX 5080"), "Frame generation needs DLSS or FSR upscaling: off.");
             Same("coherent: nothing to put right", Coherent.Fix(Stored("upscaler", "dlss", "framegen", "2x"), "NVIDIA GeForce RTX 4070"), "");
+            // Frame generation on every NVIDIA card (1.2.4): RTX 20/30 keep DLSS and Ray Reconstruction, their DLSS or
+            // Skodar generator is Automatic (FSR's there); GTX gets FSR for both; RTX 40/50 as chosen.
+            Same("coherent: RTX 30, Skodar", fixedRows("NVIDIA GeForce RTX 3080", Stored("upscaler", "dlss", "rr", "on", "framegen", "3x", "framegen_by", "skodar")), "dlss,on,3x,default");
+            Same("coherent: RTX 20, DLSS generator", fixedRows("NVIDIA GeForce RTX 2060", Stored("framegen", "2x", "framegen_by", "dlss")), "dlss,off,2x,default");
+            Same("coherent: RTX 30, what changed is said", Coherent.Fix(Stored("framegen", "2x", "framegen_by", "dlss"), "NVIDIA GeForce RTX 3060"),
+                "DLSS frame generation needs an RTX 40/50 card: the frame generator is Automatic (FSR frame generation with DLSS upscaling).");
+            Same("coherent: GTX 16, DLSS rows", fixedRows("NVIDIA GeForce GTX 1660 SUPER", Stored("upscaler", "dlss", "rr", "on", "framegen", "2x", "framegen_by", "skodar")), "fsr,off,2x,default");
+            Same("coherent: GTX, what changed is said", Coherent.Fix(Stored("framegen", "2x", "framegen_by", "dlss"), "NVIDIA GeForce GTX 1080 Ti"),
+                "DLSS needs an NVIDIA RTX card: AMD FSR upscales. DLSS frame generation needs an RTX 40/50 card: the frame generator is Automatic (FSR frame generation).");
+            Same("coherent: RTX 40, DLSS generator kept", fixedRows("NVIDIA GeForce RTX 4090", Stored("framegen", "2x", "framegen_by", "dlss")), "dlss,off,2x,dlss");
+            foreach (string c in new string[] { "NVIDIA GeForce RTX 4060 Laptop GPU", "NVIDIA GeForce RTX 5090", "NVIDIA RTX 4000 Ada Generation", "NVIDIA RTX PRO 6000 Blackwell Workstation Edition" })
+                Same("DLSS frame generation: " + c, Coherent.DlssFg(c).ToString(), "True");
+            foreach (string c in new string[] { "NVIDIA GeForce RTX 3090 Ti", "NVIDIA GeForce RTX 2080 Ti", "NVIDIA Quadro RTX 4000", "NVIDIA RTX A4000", "NVIDIA GeForce GTX 1650", "AMD Radeon RX 7900 XTX" })
+                Same("no DLSS frame generation: " + c, Coherent.DlssFg(c).ToString(), "False");
+            Func<string, string> notes = card =>
+            {
+                Opt[] o = Settings.Options();
+                Coherent.Notes(o, card);
+                Opt up = Array.Find(o, x => x.Key == "upscaler"), by = Array.Find(o, x => x.Key == "framegen_by");
+                return up.Notes[0] + " | " + by.Notes[0] + " | " + by.Notes[1] + " | " + by.Notes[5];
+            };
+            Same("notes: RTX 30", notes("NVIDIA GeForce RTX 3070"), "RTX cards. | FSR frame generation with DLSS upscaling. | RTX 40/50 only: this card gets FSR frame generation. | RTX 40/50 only: this card gets FSR frame generation.");
+            Same("notes: GTX", notes("NVIDIA GeForce GTX 1660 Ti"), "RTX cards only: this card gets AMD FSR. | FSR frame generation. | RTX 40/50 only: this card gets FSR frame generation. | RTX 40/50 only: this card gets FSR frame generation.");
+            Same("notes: RTX 50 as they were", notes("NVIDIA GeForce RTX 5080").Split('|')[1].Trim().StartsWith("RTX 40/50: Skodar").ToString(), "True");
 
             Opt[] opts = Settings.Options();
             Rows(opts, args.Length > 0 ? args[0] : ".");

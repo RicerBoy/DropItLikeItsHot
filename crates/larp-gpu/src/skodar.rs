@@ -156,19 +156,13 @@ macro_rules! once {
 /// Loads Streamline and asks for frame generation and Reflex, where it was
 /// chosen; before the host device is made. Fails soft: what is not there is
 /// logged and left off.
-/// An NVIDIA RTX 40 (Ada, AD10x) or RTX 50 (Blackwell, GB20x) card: PCI device ids 0x2680 to 0x2FFF
-/// (RTX 30, Ampere, ends below 0x2600), the cards DLSS frame generation runs on.
-fn ada_or_blackwell(vendor: u32, device: u32) -> bool {
-    vendor == 0x10de && (0x2680..=0x2fff).contains(&device)
-}
-
-/// Whether any adapter of the system is an RTX 40 or 50 card ([`ada_or_blackwell`]).
+/// Whether any adapter of the system is an RTX 40 or 50 card ([`crate::vendor::ada_or_blackwell`]).
 fn rtx_40_or_50() -> bool {
     // SAFETY: plain DXGI enumeration; the factory and adapters are released when dropped.
     unsafe {
         let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return false };
         (0..16u32).map_while(|i| factory.EnumAdapters1(i).ok()).any(|adapter| {
-            adapter.GetDesc1().is_ok_and(|d| ada_or_blackwell(d.VendorId, d.DeviceId))
+            adapter.GetDesc1().is_ok_and(|d| crate::vendor::ada_or_blackwell(d.VendorId, d.DeviceId))
         })
     }
 }
@@ -946,19 +940,4 @@ pub fn shown_each() -> u32 {
 pub(crate) fn generating() -> u32 {
     let given = given();
     if given.on { given.count.min(MOST.load(Relaxed)) } else { 0 }
-}
-
-#[cfg(test)]
-mod auto_tests {
-    use super::ada_or_blackwell;
-
-    #[test]
-    fn rtx_40_and_50_cards_are_recognised_and_others_not() {
-        assert!(ada_or_blackwell(0x10de, 0x2684)); // RTX 4090
-        assert!(ada_or_blackwell(0x10de, 0x2c02)); // RTX 5080
-        assert!(ada_or_blackwell(0x10de, 0x2f58)); // RTX 5070 Ti laptop
-        assert!(!ada_or_blackwell(0x10de, 0x2204)); // RTX 3090 (Ampere)
-        assert!(!ada_or_blackwell(0x10de, 0x2482)); // RTX 3070 Ti
-        assert!(!ada_or_blackwell(0x1002, 0x2c02)); // not NVIDIA
-    }
 }

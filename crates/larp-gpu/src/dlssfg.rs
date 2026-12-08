@@ -9,7 +9,9 @@
 //! layer's settings: at the start and from its menu), within what the
 //! generator offers ([`offered`]: DLSS up to three, FSR one); off until
 //! asked. Unless one is named, DLSS generates where NGX (or Streamline, when
-//! it is the backend) offers it, else FSR where AMD's runtime does. Either
+//! it is the backend) offers it, else FSR where AMD's runtime does; DLSS (or
+//! Skodar) named on an NVIDIA card without DLSS frame generation (RTX 20/30,
+//! GTX) is FSR's too ([`pick`]). Either
 //! generator works with either of the layer's upscalers: both answer the
 //! title's upscaler dispatch, which gives frame generation its inputs.
 //!
@@ -314,8 +316,33 @@ fn chosen() -> Generator {
         let why = format!("needs an NVIDIA card; this one is {}'s", crate::vendor::name(vendor));
         larp_core::sense::fixed("frame_generator", if asked == 1 { "dlss" } else { "skodar" }, &why, "automatic");
     }
+    let nvidia = vendor == crate::vendor::NVIDIA;
+    let fg_card = nvidia && crate::vendor::dlss_fg_card();
+    let generator = pick(asked, nvidia, skodar_ok, fg_card, can);
+    // Owner 2026-12-07: "add frame gen and dlss for every nvidia card for 1.2.4".
+    if matches!(asked, 1 | 5) && nvidia && generator == Generator::Fsr && !SAID_FSR_IN_PLACE.swap(true, Relaxed) {
+        let dlss = matches!(crate::dlss::upscaler(), crate::dlss::DLSS | crate::dlss::DLSS_RR);
+        let upscaling = if dlss { "DLSS" } else { "FSR" };
+        tracing::warn!(
+            "frame generation: DLSS frame generation needs an RTX 40/50 card; FSR frame generation is used with \
+             {upscaling} upscaling (frame_generator {} asked)",
+            if asked == 1 { "dlss" } else { "skodar" }
+        );
+    }
+    generator
+}
+
+/// [`chosen`] said that FSR's frame generation runs in place of DLSS's.
+static SAID_FSR_IN_PLACE: AtomicBool = AtomicBool::new(false);
+
+/// The generator for `asked` ([`ask_generator`]'s number) on a card that is NVIDIA's (`nvidia`), where
+/// NVIDIA's features may be tried (`skodar_ok`), and that runs DLSS frame generation (`fg_card`: an
+/// RTX 40/50 card, `crate::vendor::dlss_fg_card`), with what `can` generate. DLSS or Skodar named on
+/// an NVIDIA card without DLSS frame generation (RTX 20/30, GTX): FSR's where it can.
+fn pick(asked: u32, nvidia: bool, skodar_ok: bool, fg_card: bool, can: impl Fn(Generator) -> bool) -> Generator {
     match asked {
-        1 if vendor == crate::vendor::NVIDIA => Generator::Dlss,
+        1 | 5 if nvidia && !fg_card && can(Generator::Fsr) => Generator::Fsr,
+        1 if nvidia => Generator::Dlss,
         2 => Generator::Fsr,
         3 => Generator::Mvfg,
         4 => Generator::Ditto,
@@ -1150,6 +1177,30 @@ fn generators_by_their_settings_number() {
         assert_eq!(g.index() + 1, n);
     }
     assert_eq!(crate::mvfg::MOST, MOST_GENERATED);
+}
+
+#[cfg(test)]
+#[test]
+fn dlss_frame_generation_named_without_an_rtx_40_or_50_card_is_fsrs() {
+    use Generator::*;
+    let all = |_: Generator| true;
+    // NGX's DLSS frame generation is not there (RTX 20/30, GTX); FSR's is.
+    let no_dlss = |g: Generator| g != Dlss && g != Skodar;
+    // RTX 40/50: as named.
+    for (asked, g) in [(0, Dlss), (1, Dlss), (2, Fsr), (3, Mvfg), (5, Skodar)] {
+        assert_eq!(pick(asked, true, true, true, all), g, "RTX 40/50, {asked}");
+    }
+    // RTX 20/30 and GTX: DLSS and Skodar named, and Automatic, are FSR's; others as named.
+    for (asked, g) in [(0, Fsr), (1, Fsr), (2, Fsr), (3, Mvfg), (4, Ditto), (5, Fsr)] {
+        assert_eq!(pick(asked, true, true, false, no_dlss), g, "RTX 20/30, GTX, {asked}");
+    }
+    // Without FSR's runtime: as before (DLSS or Skodar, which say why they are not there).
+    let none = |_: Generator| false;
+    assert_eq!(pick(1, true, true, false, none), Dlss);
+    assert_eq!(pick(5, true, true, false, none), Skodar);
+    // AMD and Intel: unchanged.
+    assert_eq!(pick(1, false, false, false, no_dlss), Fsr);
+    assert_eq!(pick(5, false, false, false, no_dlss), Fsr);
 }
 
 #[cfg(test)]

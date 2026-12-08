@@ -543,7 +543,7 @@ namespace Larp
             list.Add(new Opt(Group.Upscaling, "upscaler", "Upscaler", "dlss",
                 new string[] { "dlss", "fsr", "dittosr", "off" },
                 new string[] { "NVIDIA DLSS", "AMD FSR", "DittoSR", "Off" },
-                "What upscales the picture: NVIDIA DLSS (RTX cards), AMD FSR (FSR 4 on the AMD cards that have it, else 3.1), or the game's own, which renders at two thirds of the output size. On AMD and Intel cards DLSS gives FSR. Ray Reconstruction is the row below." + f10)
+                "What upscales the picture: NVIDIA DLSS (RTX cards), AMD FSR (FSR 4 on the AMD cards that have it, else 3.1), or the game's own, which renders at two thirds of the output size. On GTX, AMD and Intel cards DLSS gives FSR. Ray Reconstruction is the row below." + f10)
                 { Ini = "upscaler", Notes = new string[] { "RTX cards.", "Any card. FSR 4 on the AMD cards that have it, else 3.1.", "Not shipped with larp: its dittosr folder beside larp.exe.", "The game's own upscaling, from two thirds of the size." } });
             // Owner 2026-12-06: Ray Reconstruction a row of its own under DLSS, with its model. settings.ini keeps
             // one key for both (upscaler = dlss-rr): Pull and Push turn it into these two rows and back.
@@ -737,8 +737,8 @@ namespace Larp
             list.Add(new Opt(Group.FrameGen, "framegen_by", "Frame generator", "default",
                 new string[] { "default", "dlss", "fsr", "mvfg", "ditto", "skodar" },
                 new string[] { "Automatic", "NVIDIA DLSS", "AMD FSR", "MVFG", "Ditto", "Skodar" },
-                "What generates the pictures of Frame generation. Either works with either upscaler; DLSS on an AMD or Intel card gives FSR's." + f10)
-                { Ini = "frame_generator", Notes = new string[] { "RTX 40/50: Skodar (DLSS frame generation through the Streamline files the package ships); other RTX: DLSS; else FSR.", "RTX 40 and 50 cards; 3x and 4x on RTX 50.", "Any card; 2x only.", "larp's own, from the game's motion vectors: any card, up to 4x.", null, "DLSS frame generation through NVIDIA Streamline, which shows and paces the frames. RTX 40 and 50 cards; Streamline's files in the streamline folder. Taken at the next start." } });
+                "What generates the pictures of Frame generation. Either works with either upscaler; DLSS or Skodar on a card without DLSS frame generation (RTX 20/30, GTX, AMD, Intel) gives FSR's." + f10)
+                { Ini = "frame_generator", Notes = new string[] { "RTX 40/50: Skodar (DLSS frame generation through the Streamline files the package ships); other cards: FSR.", "RTX 40 and 50 cards; 3x and 4x on RTX 50.", "Any card; 2x only.", "larp's own, from the game's motion vectors: any card, up to 4x.", null, "DLSS frame generation through NVIDIA Streamline, which shows and paces the frames. RTX 40 and 50 cards; Streamline's files in the streamline folder. Taken at the next start." } });
             list.Add(new Opt(Group.FrameGen, "fg_backend", "Frame gen. backend", "native",
                 new string[] { "native", "streamline" },
                 new string[] { "Native", "NVIDIA Streamline" },
@@ -1009,11 +1009,35 @@ namespace Larp
     // holds the same rules (crates\larp-hle\src\settings\coherent.rs, larp-gpu's fallbacks); here the rows show it.
     static class Coherent
     {
-        // A card named `card` (null: none found, left as chosen) runs DLSS, DLSS frame generation and Ray Reconstruction:
-        // an RTX card, as Recommended and Low-end tell it.
+        // A card named `card` (null: none found, left as chosen) runs DLSS and Ray Reconstruction: an RTX card, as
+        // Recommended and Low-end tell it.
         public static bool Dlss(string card)
         {
             return card == null || card.IndexOf("RTX", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        // ... and DLSS frame generation (DLSS, Skodar): an RTX 40/50 card, GeForce RTX 4050-5090 (laptops too) or a
+        // workstation "Ada" or "Blackwell" one; not Quadro RTX 4000-8000 (Turing) nor RTX A4000 (Ampere). larp.exe
+        // asks NVIDIA's NGX, else goes by the card's PCI id (larp-gpu vendor.rs); the launcher has the name only.
+        public static bool DlssFg(string card)
+        {
+            return card == null || Dlss(card) && System.Text.RegularExpressions.Regex.IsMatch(card, @"RTX\s*[45]0[5-9]0|\bAda\b|Blackwell");
+        }
+
+        // The open lists' notes for this card: what it cannot run says so, Automatic says what it gives.
+        public static void Notes(Opt[] opts, string card)
+        {
+            Opt up = Array.Find(opts, o => o.Key == "upscaler"), rr = Array.Find(opts, o => o.Key == "rr"), by = Array.Find(opts, o => o.Key == "framegen_by");
+            if (!Dlss(card))
+            {
+                up.Notes[Array.IndexOf(up.Values, "dlss")] = "RTX cards only: this card gets AMD FSR.";
+                rr.Notes[Array.IndexOf(rr.Values, "on")] = "RTX cards only.";
+            }
+            if (DlssFg(card)) return;
+            const string only = "RTX 40/50 only: this card gets FSR frame generation.";
+            by.Notes[Array.IndexOf(by.Values, "default")] = Dlss(card) ? "FSR frame generation with DLSS upscaling." : "FSR frame generation.";
+            by.Notes[Array.IndexOf(by.Values, "dlss")] = only;
+            by.Notes[Array.IndexOf(by.Values, "skodar")] = only;
         }
 
         // The rows put right in `s`; what changed, one sentence each ("" when nothing did).
@@ -1026,12 +1050,10 @@ namespace Larp
                 s.Set(key, to);
                 said.Add(why);
             };
-            if (!Dlss(card))
-            {
-                if (s.Get("upscaler", "dlss") == "dlss") set("upscaler", "fsr", "DLSS needs an NVIDIA RTX card: AMD FSR upscales.");
-                string by = s.Get("framegen_by", "");
-                if (by == "dlss" || by == "skodar") set("framegen_by", "default", "DLSS frame generation needs an NVIDIA RTX card: the frame generator is Automatic.");
-            }
+            if (!Dlss(card) && s.Get("upscaler", "dlss") == "dlss") set("upscaler", "fsr", "DLSS needs an NVIDIA RTX card: AMD FSR upscales.");
+            string by = s.Get("framegen_by", "");
+            if (!DlssFg(card) && (by == "dlss" || by == "skodar"))
+                set("framegen_by", "default", "DLSS frame generation needs an RTX 40/50 card: the frame generator is Automatic (FSR frame generation" + (s.Get("upscaler", "dlss") == "dlss" ? " with DLSS upscaling)." : ")."));
             if (s.Get("rr", "") == "on" && s.Get("upscaler", "dlss") != "dlss") set("rr", "off", "Ray Reconstruction works only with NVIDIA DLSS: off.");
             string framegen = s.Get("framegen", "off");
             if (s.Get("upscaler", "dlss") == "off" && framegen != "off") set("framegen", "off", "Frame generation needs DLSS or FSR upscaling: off.");
@@ -1082,6 +1104,8 @@ namespace Larp
             AutoScaleMode = AutoScaleMode.None;
             Pull();
             string set = Recommended.ApplyIfNew(store);
+            double gb;
+            Coherent.Notes(opts, Machine.Card(out gb));
 
             // ---- the sidebar: the mark and name, the pages, Play ----
             // Its text column is at 24: 12 to an entry, 12 into it (where the pages' icons are).
