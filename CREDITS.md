@@ -435,3 +435,9 @@ From cuddlyblanket/larp-frontier (github.com/cuddlyblanket/larp-frontier, GPL-3.
   (`cardmem::bound`).
 - 327d704 (the write-up's `kept_texture_cap.rs`): the kept-texture cap on cards of 12 GB or less, on by default, by
   cuddlyblanket after DelusionFix 1.6.0's cap (DelusionalWizard, community larp 1.2); merged with our `LARP_KEPT_MAX_MB`.
+
+GPU fixes for 1.2.5 (branch `fix/gpu-125`), read from each change's diff and ported by hand, one commit each:
+- larpcity/larp #1818 by setsumi-vrc (head 891281889, GPL-3.0-or-later; from victory-7900xtx 0c155d3): the 1x1
+  mid-grey stand-in for plain 2D texture views that wait for an upload or are unmade (`crates/larp-gpu/src/host/neutral.rs`,
+  `crates/larp-gpu/src/descriptor/host.rs` `neutral_for`), instead of null views that read
+  as green.

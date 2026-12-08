@@ -14,6 +14,8 @@
     (`LARP_MEM_TRIM_PCT=90` for the old point), and "Memory running low" needs 3 looks in a row (from DelusionFix).
     Its 10-minute log line now says what acted: what the texture cache's cap and the budget dropped, how often empty
     blocks were given back, and the trims.
+- **TV screens and textures no longer flash green while loading** (setsumi-vrc, larpcity #1818): a texture not
+  loaded yet shows plain grey instead.
 
 ## 1.2.4 (2026-12-07)
 - **Frame generation on every NVIDIA card:** RTX 20/30 get FSR frame generation with DLSS upscaling (and Ray
