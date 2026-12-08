@@ -12,6 +12,11 @@
 - **Keyboard: a leftover "Mouse and keys" (bindings.ini) path no longer turns off mouse look** (#231). When that file
   does not read (for example it is a controls.ini), larp says so in the log and uses controls.ini with 1:1 mouse look.
   The launcher clears a path whose file is gone, and the empty row now reads "(not set: controls.ini)".
+- **Keyboard: more keys from #231.** Enter and Backspace confirm and go back on the phone and keypads (controls.ini
+  `[general]` `pad_a = Enter`, `pad_b = Backspace`; they are the controller's A and B everywhere, so on foot
+  Enter also runs and Backspace is melee). Q switches between weapons and items in the weapon wheel
+  (`[tab_menu]` `switch_tab = Q`). `pad_*` and `dpad_*` lines (any controller button, the D-pad too) now work in
+  every section of controls.ini, `[general]` included.
 
 ## 1.2.4.1 (2026-12-08)
 - **Fixes a crash after about an hour on large graphics cards: video memory kept growing.** On a 24 GB card the

@@ -46,6 +46,8 @@ look_down =  | held
 look_left =  | held
 look_right =  | held
 mini_game = U | toggle
+pad_a = Enter | held
+pad_b = Backspace | held
 
 [foot]
 move_forward = W | held
@@ -114,6 +116,7 @@ info_page = Mouse3 | held
 category_prev = WheelDown | tap
 category_next = WheelUp | tap
 back = Backspace, Ctrl | held
+switch_tab = Q | held
 
 [aircraft]
 throttle_up = W | held

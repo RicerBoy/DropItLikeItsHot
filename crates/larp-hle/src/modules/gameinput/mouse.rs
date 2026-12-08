@@ -803,11 +803,12 @@ mod tests {
         use binds::Ctx;
         use larp_core::pad::PadControl as C;
         let of = |b: &Binds, ctx: Ctx, c: C| bound_keys_of(b, ctx).into_iter().find(|(k, _)| *k == c).map(|(_, v)| v);
-        // Each situation's own keys: A is Shift (run) on foot, Enter (select) in menus.
+        // Each situation's own keys: A is Shift (run) on foot, then [general]'s Enter; Enter
+        // (select) first in menus.
         let b = Binds::from_text("");
-        assert_eq!(of(&b, Ctx::Foot, C::A), Some(vec![0x10]));
+        assert_eq!(of(&b, Ctx::Foot, C::A), Some(vec![0x10, 0x0D]));
         assert_eq!(of(&b, Ctx::Menu, C::A), Some(vec![0x0D, 0x20, 0x01]));
-        assert_eq!(of(&b, Ctx::Vehicle, C::A), Some(vec![0x20]));
+        assert_eq!(of(&b, Ctx::Vehicle, C::A), Some(vec![0x20, 0x0D]));
         assert_eq!(of(&b, Ctx::Vehicle, C::RightTrigger), Some(vec![b'W']));
         assert_eq!(of(&b, Ctx::Foot, C::RightTrigger), Some(vec![0x01]));
         assert_eq!(of(&b, Ctx::Foot, C::X), Some(vec![0x20]));
@@ -818,7 +819,7 @@ mod tests {
         let b = Binds::from_text("melee = Mouse4
 shoot_key = Mouse5
 ");
-        assert_eq!(of(&b, Ctx::Foot, C::B), Some(vec![0x05, b'R']));
+        assert_eq!(of(&b, Ctx::Foot, C::B), Some(vec![0x05, b'R', 0x08]));
         assert_eq!(of(&b, Ctx::Foot, C::RightTrigger), Some(vec![0x06]));
         // One list a situation, in `Ctx`'s order.
         for (i, ctx) in CONTEXTS.iter().enumerate() {

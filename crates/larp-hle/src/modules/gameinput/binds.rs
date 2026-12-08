@@ -164,7 +164,9 @@ use Dir::{Down as Dn, Left as Lf, Right as Rt, Up};
 // "the game's actions", the pad input is that action's in ShirkNeko1/larp's
 // `keymap_default.tsv` (made from the title's own control data, build 1.0.2.1; its
 // Default scheme, whose D-pad, shoulders, triggers and vehicle buttons this layout
-// shares). "Assumed": no source yet. `pad_*` (in [general]) binds any pad input directly.
+// shares). "Assumed": no source yet. `pad_*` and `dpad_*` ([`RAW`]) bind any pad input
+// directly, in every section. [general]'s pad_a (Enter) and pad_b (Backspace) confirm and go
+// back on the phone and keypads, which are no situation of their own (#231).
 const GENERAL: &[Action] = &[
     a(&["pause", "menu", "start"], P(MENU)),
     a(&["map", "view"], P(VIEW)),
@@ -289,6 +291,8 @@ const TAB_MENU: &[Action] = &[
     a(&["category_prev"], LT),
     a(&["category_next"], RT),
     a(&["back"], P(B)),
+    // RB: weapons or items (#231: the wheel's prompt named Q, [foot]'s cover).
+    a(&["switch_tab"], P(RIGHT_SHOULDER)),
 ];
 const AIRCRAFT: &[Action] = &[
     // larp-frontier's flying layout: the move keys the throttle and yaw (X, B), the
@@ -493,6 +497,32 @@ fn native_key(k: Key) -> Option<String> {
         0x28 => "Down".into(),
         vk => format!("0x{vk:02X}"),
     })
+}
+
+/// Any pad input by its name, bindable in every section (#231); in a section that has no
+/// action of the name it joins the list only when the file binds it.
+const RAW: &[Action] = &[
+    a(&["pad_a"], P(A)),
+    a(&["pad_b"], P(B)),
+    a(&["pad_x"], P(X)),
+    a(&["pad_y"], P(Y)),
+    a(&["pad_lb"], P(LEFT_SHOULDER)),
+    a(&["pad_rb"], P(RIGHT_SHOULDER)),
+    a(&["pad_ls"], P(LEFT_STICK)),
+    a(&["pad_rs"], P(RIGHT_STICK)),
+    a(&["pad_view"], P(VIEW)),
+    a(&["pad_menu"], P(MENU)),
+    a(&["pad_lt"], LT),
+    a(&["pad_rt"], RT),
+    a(&["dpad_up"], P(UP)),
+    a(&["dpad_down"], P(DOWN)),
+    a(&["dpad_left"], P(LEFT)),
+    a(&["dpad_right"], P(RIGHT)),
+];
+
+/// [`RAW`]'s actions `ctx` has none of the name of.
+fn raw_extra(ctx: Ctx) -> impl Iterator<Item = &'static Action> {
+    RAW.iter().filter(move |r| !actions(ctx).iter().any(|a| a.names.contains(&r.names[0])))
 }
 
 fn actions(ctx: Ctx) -> &'static [Action] {
@@ -741,7 +771,7 @@ impl Binds {
                 .collect()
         };
         // Every line names an action of its section, or a setting.
-        let action_of = |c: Ctx, k: &str| actions(c).iter().any(|a| a.names.contains(&k));
+        let action_of = |c: Ctx, k: &str| actions(c).iter().chain(RAW).any(|a| a.names.contains(&k));
         for (s, k, _) in &user {
             let known = match s.as_str() {
                 "mouse" => true,
@@ -757,7 +787,8 @@ impl Binds {
             let mut table = Vec::new();
             // Keys the file binds in this section, which leave the defaults they had there.
             let mut taken: Vec<Key> = Vec::new();
-            for action in actions(ctx) {
+            let own = actions(ctx).len();
+            for (i, action) in actions(ctx).iter().chain(raw_extra(ctx)).enumerate() {
                 let mut read = |text: &String| {
                     let (keys, mode, bad) = parse_value(text);
                     problems.extend(
@@ -773,6 +804,9 @@ impl Binds {
                     default_mode = default_mode.or(m);
                 }
                 let values = value(&user, ctx, action.names);
+                if values.is_empty() && i >= own {
+                    continue;
+                }
                 if values.is_empty() {
                     table.push((
                         Bind { ctx, name: action.names[0], keys: default_keys, mode: default_mode.unwrap_or(Mode::Held), out: action.out },
@@ -1126,7 +1160,7 @@ mod tests {
             assert_eq!((got.keys, got.mode), (want, mode.unwrap_or(Mode::Held)), "[{s}] {key}");
             n += 1;
         }
-        assert_eq!(n, 166);
+        assert_eq!(n, 169);
         assert_eq!(keys(&b, Ctx::Aim, "scope_in"), vec![Key { vk: WHEEL_UP, with: 0x10 }]);
         assert_eq!(keys(&b, Ctx::Vehicle, "accelerate"), ks(&["W"]));
         assert_eq!(b.mouse_mode(Ctx::TabMenu), MouseMode::Point);
@@ -1292,6 +1326,20 @@ mod tests {
         // #230: Q at the petrol pump presses X, and the car's prompt for X names it.
         assert_eq!(out(Ctx::Vehicle, "refuel"), P(X));
         assert_eq!(b.keys_in(Ctx::Vehicle, P(X)), vec![b'Q']);
+        // #231: Q switches the wheel's tab (RB); Enter and Backspace are A and B everywhere.
+        assert_eq!(out(Ctx::TabMenu, "switch_tab"), P(RIGHT_SHOULDER));
+        assert_eq!(at(&b, &mut State::new(), Ctx::Foot, &["Enter"], Instant::now()).buttons, A);
+        assert_eq!(at(&b, &mut State::new(), Ctx::Foot, &["Backspace"], Instant::now()).buttons, B);
+        // pad_* and dpad_* read in every section, and only a bound one joins the list.
+        let (mine, problems) = Binds::parse("[bicycle]
+pad_rt = W
+[general]
+dpad_right = Right
+");
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(mine.list.len(), b.list.len() + 2);
+        assert_eq!(at(&mine, &mut State::new(), Ctx::Foot, &["Right"], Instant::now()).buttons, RIGHT);
+        assert_eq!(keys(&mine, Ctx::Bicycle, "pad_rt"), ks(&["W"]));
         assert_eq!(out(Ctx::TabMenu, "wear_other"), LT);
         assert_eq!((out(Ctx::TabMenu, "category_prev"), out(Ctx::TabMenu, "category_next")), (LT, RT));
         assert_eq!((out(Ctx::Parachute, "open"), out(Ctx::Parachute, "shoot")), (P(A), P(RIGHT_SHOULDER)));
