@@ -906,13 +906,16 @@ impl Binds {
         if world == Ctx::Foot && aiming() { Ctx::Aim } else { world }
     }
 
-    /// The plain keys bound to `out` (the prompts' key caps): [general] and [foot]
-    /// first, in the actions' order.
-    pub(super) fn keys_of(&self, out: Out) -> Vec<u8> {
+    /// The plain keys that press `out` in situation `ctx` (the prompts' key caps): its
+    /// sections first first, in the actions' order; a key an earlier section binds is not
+    /// a later one's.
+    pub(super) fn keys_in(&self, ctx: Ctx, out: Out) -> Vec<u8> {
+        let layers = ctx.layers();
         let mut keys = Vec::new();
-        for ctx in [Ctx::General, Ctx::Foot, Ctx::Vehicle, Ctx::Menu] {
-            for bind in self.list.iter().filter(|b| b.ctx == ctx && b.out == out) {
-                for k in bind.keys.iter().filter(|k| k.with == 0) {
+        for (i, &layer) in layers.iter().enumerate() {
+            let earlier = |k: &Key| self.list.iter().any(|o| layers[..i].contains(&o.ctx) && o.keys.contains(k));
+            for bind in self.list.iter().filter(|b| b.ctx == layer && b.out == out) {
+                for k in bind.keys.iter().filter(|k| k.with == 0 && !earlier(k)) {
                     if !keys.contains(&k.vk) {
                         keys.push(k.vk);
                     }
@@ -1291,7 +1294,7 @@ mod tests {
         let t = Instant::now();
         let mut s = State::new();
         assert_eq!(at(&b, &mut s, Ctx::Foot, &["X"], t).buttons, LEFT_SHOULDER);
-        assert_eq!(b.keys_of(P(LEFT_SHOULDER))[0], 0x09);
+        assert_eq!(b.keys_in(Ctx::Foot, P(LEFT_SHOULDER))[0], 0x09);
         // Ctrl in a car: duck (B); G: objective (D-pad Down); J: detonate (D-pad Right).
         assert_eq!(at(&b, &mut s, Ctx::Vehicle, &["Ctrl"], t + Duration::from_secs(3)).buttons, B);
         assert_eq!(at(&b, &mut s, Ctx::Foot, &["G"], t + Duration::from_secs(1)).buttons, DOWN);

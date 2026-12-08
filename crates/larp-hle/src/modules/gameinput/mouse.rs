@@ -310,16 +310,25 @@ fn load_config() -> &'static Binds {
     })
 }
 
+/// The situations in `binds::Ctx`'s order: a key-cap list each ([`bound_keys`]).
+const CONTEXTS: [binds::Ctx; 13] = {
+    use binds::Ctx::*;
+    [General, Foot, Aim, Vehicle, Phone, TabMenu, Aircraft, Bicycle, Swim, Parachute, Minigame, Menu, Unknown]
+};
+
 /// The keys and mouse buttons `controls.ini` (or the defaults) bind to each pad
-/// control, first choice first: what the key-cap prompts show
-/// (`larp_game::prompts::use_bound_keys`, after gamingwithhomie/larp's `bound_keys`).
-/// The right stick's directions are the mouse and are left out, so their prompts
-/// keep the stick's picture.
-pub(super) fn bound_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
-    bound_keys_of(load_config())
+/// control in each situation (`binds::Ctx as usize`), first choice first: what the
+/// key-cap prompts show (`larp_game::prompts::use_bound_keys`, after gamingwithhomie/larp's
+/// `bound_keys`); the poll tells the prompts the situation (`set_key_context`), unknown
+/// until it does. The right stick's directions are the mouse and are left out, so their
+/// prompts keep the stick's picture.
+pub(super) fn bound_keys() -> Vec<Vec<(larp_core::pad::PadControl, Vec<u8>)>> {
+    let b = load_config();
+    larp_game::prompts::set_key_context(binds::Ctx::Unknown as usize);
+    CONTEXTS.iter().map(|&ctx| bound_keys_of(b, ctx)).collect()
 }
 
-fn bound_keys_of(b: &Binds) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+fn bound_keys_of(b: &Binds, ctx: binds::Ctx) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     use binds::{Dir, Out};
     use larp_core::pad::PadControl as C;
     let buttons = [
@@ -338,14 +347,15 @@ fn bound_keys_of(b: &Binds) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         (C::LeftStick, LEFT_STICK),
         (C::RightStick, RIGHT_STICK),
     ];
-    let mut all: Vec<_> = buttons.iter().map(|&(c, bit)| (c, b.keys_of(Out::Buttons(bit)))).collect();
+    let keys = |out| b.keys_in(ctx, out);
+    let mut all: Vec<_> = buttons.iter().map(|&(c, bit)| (c, keys(Out::Buttons(bit)))).collect();
     all.extend([
-        (C::LeftTrigger, b.keys_of(Out::LeftTrigger)),
-        (C::RightTrigger, b.keys_of(Out::RightTrigger)),
-        (C::LeftStickUp, b.keys_of(Out::LeftStick(Dir::Up))),
-        (C::LeftStickDown, b.keys_of(Out::LeftStick(Dir::Down))),
-        (C::LeftStickLeft, b.keys_of(Out::LeftStick(Dir::Left))),
-        (C::LeftStickRight, b.keys_of(Out::LeftStick(Dir::Right))),
+        (C::LeftTrigger, keys(Out::LeftTrigger)),
+        (C::RightTrigger, keys(Out::RightTrigger)),
+        (C::LeftStickUp, keys(Out::LeftStick(Dir::Up))),
+        (C::LeftStickDown, keys(Out::LeftStick(Dir::Down))),
+        (C::LeftStickLeft, keys(Out::LeftStick(Dir::Left))),
+        (C::LeftStickRight, keys(Out::LeftStick(Dir::Right))),
     ]);
     all
 }
@@ -726,6 +736,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let ctx = state.ctx(cfg.context(world_context(), held));
         LOOK_KIND.store(sens_kind(ctx), Ordering::Relaxed);
+        // The key caps of prompts loaded from now on are this situation's.
+        larp_game::prompts::set_key_context(ctx as usize);
         MOUSE_IS_STICK.store(cfg.mouse_mode(ctx) != binds::MouseMode::Camera, Ordering::Relaxed);
         state.step(cfg, ctx, held, notch, std::time::Instant::now())
     };
@@ -787,20 +799,30 @@ mod tests {
 
     #[test]
     fn prompts_show_the_bound_keys() {
+        use binds::Ctx;
         use larp_core::pad::PadControl as C;
-        let of = |b: &Binds, c: C| bound_keys_of(b).into_iter().find(|(k, _)| *k == c).map(|(_, v)| v);
-        // [general] and [foot] first, then [vehicle] and [menu].
+        let of = |b: &Binds, ctx: Ctx, c: C| bound_keys_of(b, ctx).into_iter().find(|(k, _)| *k == c).map(|(_, v)| v);
+        // Each situation's own keys: A is Shift (run) on foot, Enter (select) in menus.
         let b = Binds::from_text("");
-        assert_eq!(of(&b, C::RightTrigger), Some(vec![0x01, b'W', b'C']));
-        assert_eq!(of(&b, C::LeftShoulder), Some(vec![0x09, b'X', b'Q', 0x05]));
-        assert_eq!(of(&b, C::X), Some(vec![0x20, b'X']));
-        assert_eq!(of(&b, C::LeftStickUp), Some(vec![b'W']));
+        assert_eq!(of(&b, Ctx::Foot, C::A), Some(vec![0x10]));
+        assert_eq!(of(&b, Ctx::Menu, C::A), Some(vec![0x0D, 0x20, 0x01]));
+        assert_eq!(of(&b, Ctx::Vehicle, C::A), Some(vec![0x20]));
+        assert_eq!(of(&b, Ctx::Vehicle, C::RightTrigger), Some(vec![b'W']));
+        assert_eq!(of(&b, Ctx::Foot, C::RightTrigger), Some(vec![0x01]));
+        assert_eq!(of(&b, Ctx::Foot, C::X), Some(vec![0x20]));
+        assert_eq!(of(&b, Ctx::Foot, C::LeftShoulder), Some(vec![0x09, b'X']));
+        assert_eq!(of(&b, Ctx::Foot, C::LeftStickUp), Some(vec![b'W']));
+        // Unknown: on foot, then the menus' keys foot leaves free (Space jumps, Mouse1 shoots).
+        assert_eq!(of(&b, Ctx::Unknown, C::A), Some(vec![0x10, 0x0D]));
         let b = Binds::from_text("melee = Mouse4
 shoot_key = Mouse5
 ");
-        assert_eq!(of(&b, C::B), Some(vec![0x05, b'R', b'V', b'L', 0x11, 0x1B, 0x08, 0x02]));
-        assert_eq!(of(&b, C::LeftShoulder), Some(vec![0x09, b'X', b'Q', 0x05]));
-        assert_eq!(of(&b, C::RightTrigger), Some(vec![0x06, b'W', b'C']));
+        assert_eq!(of(&b, Ctx::Foot, C::B), Some(vec![0x05, b'R']));
+        assert_eq!(of(&b, Ctx::Foot, C::RightTrigger), Some(vec![0x06]));
+        // One list a situation, in `Ctx`'s order.
+        for (i, ctx) in CONTEXTS.iter().enumerate() {
+            assert_eq!(*ctx as usize, i);
+        }
     }
 
     #[test]

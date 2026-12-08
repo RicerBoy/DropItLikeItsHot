@@ -4,6 +4,9 @@
 - **Launcher: Skodar and DLSS frame generation are no longer forced back to FSR on RTX 20/30 cards with the MFG
   Unlocker on.** The game asks NVIDIA's driver, which says yes with the unlocker, and still falls back to FSR frame
   generation by itself when it says no. Before, the launcher reset the choice to Automatic by the card's name.
+- **Keyboard: button prompts name the key of the situation you are in.** A prompt showed one key for every
+  situation (on-foot keys first), so it could say Shift in a menu where Enter is the key, or Space at a petrol pump in
+  a car. Now on foot, in a car, in menus, the weapon wheel and so on each show their own keys.
 
 ## 1.2.4.1 (2026-12-08)
 - **Fixes a crash after about an hour on large graphics cards: video memory kept growing.** On a 24 GB card the

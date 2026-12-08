@@ -51,14 +51,14 @@ mod sdl;
 mod stats;
 mod taps;
 
-/// The keys the key-cap prompts show for each pad control: Darner's
-/// `bindings.ini`'s where it has the keyboard (`LARP_MNK_BINDINGS`; the first
-/// key bound to each control, the sprint key for running; larp-frontier),
-/// else `controls.ini`'s (or its defaults); `None` with pads only
-/// (`LARP_CONTROLS=pad`).
-pub fn prompt_keys() -> Option<Vec<(larp_core::pad::PadControl, Vec<u8>)>> {
+/// The keys the key-cap prompts show for each pad control, a list a situation:
+/// Darner's `bindings.ini`'s where it has the keyboard (`LARP_MNK_BINDINGS`; one
+/// list, the first key bound to each control, the sprint key for running;
+/// larp-frontier), else `controls.ini`'s (or its defaults) for each of its
+/// situations; `None` with pads only (`LARP_CONTROLS=pad`).
+pub fn prompt_keys() -> Option<Vec<Vec<(larp_core::pad::PadControl, Vec<u8>)>>> {
     if std::env::var_os("LARP_MNK_BINDINGS").is_some() {
-        return mnk::prompt_keys();
+        return mnk::prompt_keys().map(|keys| vec![keys]);
     }
     (mouse::controls_mode() != mouse::ControlsMode::Pad).then(mouse::bound_keys)
 }
