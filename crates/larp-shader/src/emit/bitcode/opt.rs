@@ -1260,23 +1260,11 @@ impl Module {
         })
     }
 
-    /// Whether the program holds a store to a texture or an atomic.
-    fn stores_to_textures(&self) -> bool {
-        self.blocks.iter().flat_map(|blk| &blk.body).any(|&i| {
-            let Op::Call(f, _) = &self.insts[i as usize].op else {
-                return false;
-            };
-            let name = self.funcs[*f as usize].name.as_str();
-            let name = name.strip_prefix("dx.op.").unwrap_or(name);
-            name.starts_with("textureStore") || name.starts_with("atomic")
-        })
-    }
-
-    /// [`FIXED`]: whether `i` reads a buffer or derivative-free texture the program cannot
-    /// change: any buffer read where the program stores to no buffer (`every_buf`), any
-    /// explicit-LOD/derivative-free texture read where it stores to no texture (`every_tex`),
-    /// else a read of one of the host's own tables, which no view of the title's lies in.
-    fn fixed_read(&self, i: u32, every_buf: bool, every_tex: bool) -> bool {
+    /// [`FIXED`]: whether `i` reads a buffer the program cannot change:
+    /// any buffer read where the program stores to none (`every`), else a
+    /// read of one of the host's own tables, which no view of the title's
+    /// lies in.
+    fn fixed_read(&self, i: u32, every: bool) -> bool {
         let call = |v: V, name: &str| -> Option<&[V]> {
             let V::Inst(a) = v else { return None };
             let Op::Call(f, args) = &self.insts[a as usize].op else {
@@ -1289,19 +1277,10 @@ impl Module {
         };
         let name = self.funcs[*f as usize].name.as_str();
         let name = name.strip_prefix("dx.op.").unwrap_or(name);
-        if every_tex
-            && (name.starts_with("textureLoad")
-                || name.starts_with("sampleLevel")
-                || name.starts_with("sampleGrad")
-                || name.starts_with("sampleCmpLevelZero")
-                || name.starts_with("textureGather"))
-        {
-            return true;
-        }
         if !(name.starts_with("rawBufferLoad") || name.starts_with("bufferLoad")) {
             return false;
         }
-        if every_buf {
+        if every {
             return true;
         }
         // The handle's binding: (first, last, space, class), class 0 an SRV.
@@ -1387,7 +1366,7 @@ impl Module {
         }
         let effects = self.effects();
         let tree = self.dominator_tree();
-        let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), !self.stores_to_textures()));
+        let fixed = (passes & FIXED != 0).then(|| !self.stores_to_buffers());
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -1527,7 +1506,7 @@ impl Module {
                 let class = self.class(&effects, i);
                 let unchanging = match class {
                     Effect::Pure => passes & REUSE != 0,
-                    Effect::Reads => fixed.is_some_and(|(every_buf, every_tex)| self.fixed_read(i, every_buf, every_tex)),
+                    Effect::Reads => fixed.is_some_and(|every| self.fixed_read(i, every)),
                     _ => false,
                 };
                 if unchanging && let Some(key) = self.key(i) {
