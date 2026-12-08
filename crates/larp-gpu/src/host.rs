@@ -6790,7 +6790,7 @@ impl Host {
                         run: &mut [usize],
                         local: &mut [u64; 2 * COPY_CLASSES]| unsafe {
             if opt {
-                if run.len() > 2 {
+                if run.len() > 1 {
                     run.sort_unstable_by_key(|&i| {
                         let c = &copies[i];
                         (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at)
