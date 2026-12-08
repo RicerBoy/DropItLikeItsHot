@@ -250,6 +250,8 @@ DLSS frame generation (`crates/larp-gpu/src/dlssfg.rs`, `dlss.rs`, `streamline.r
 - Skodar: the Skodar frame generator (`crates/larp-gpu/src/skodar.rs`, DLSS frame generation through NVIDIA
   Streamline; larp-dilih 1.2.2 Skodar build), after Darner's Streamline driver; `skodar/abi.rs` taken from
   Darner (TrustNo1/Darner, GPL-3.0-or-later).
+- Skodar: the store's result calls in `crates/larp-hle/src/modules/xstore.rs` (slots 0x110, 0x120, 0x190, 0x1b0,
+  0x260) and their test, from the larp-dilih 1.2.2 Skodar build.
 - cnf-extras public package (7 Dec), GPL-3.0-or-later; authors as stated in the package (additions to CNF's larp,
   source drop 67a25de, which is larp-base e2095cb27 here). Ported, each behind the package's own switch and off by
   default: `LARP_HEAP_AHEAD` (`crates/larp-gpu/src/heaps.rs`), `LARP_COPY_SLABS` and `LARP_ONE_MAKER`
