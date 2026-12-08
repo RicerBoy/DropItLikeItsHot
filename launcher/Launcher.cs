@@ -1080,7 +1080,7 @@ namespace Larp
                 rr.Notes[Array.IndexOf(rr.Values, "on")] = "RTX cards only.";
             }
             if (DlssFg(card)) return;
-            const string only = "RTX 40/50 only: this card gets FSR frame generation.";
+            const string only = "RTX 40/50, or this card with the MFG Unlocker on (the game asks NVIDIA's driver); else FSR frame generation.";
             by.Notes[Array.IndexOf(by.Values, "default")] = Dlss(card) ? "FSR frame generation with DLSS upscaling." : "FSR frame generation.";
             by.Notes[Array.IndexOf(by.Values, "dlss")] = only;
             by.Notes[Array.IndexOf(by.Values, "skodar")] = only;
@@ -1098,7 +1098,9 @@ namespace Larp
             };
             if (!Dlss(card) && s.Get("upscaler", "dlss") == "dlss") set("upscaler", "fsr", "DLSS needs an NVIDIA RTX card: AMD FSR upscales.");
             string by = s.Get("framegen_by", "");
-            if (!DlssFg(card) && (by == "dlss" || by == "skodar"))
+            // With the MFG Unlocker on, an RTX 20/30 card may run DLSS frame generation: larp.exe asks NVIDIA's driver
+            // (NGX) and falls back to FSR's itself when it says no, so the choice is left as it is.
+            if (!DlssFg(card) && s.Get("mfg_unlocker", "off") != "on" && (by == "dlss" || by == "skodar"))
                 set("framegen_by", "default", "DLSS frame generation needs an RTX 40/50 card: the frame generator is Automatic (FSR frame generation" + (s.Get("upscaler", "dlss") == "dlss" ? " with DLSS upscaling)." : ")."));
             if (s.Get("rr", "") == "on" && s.Get("upscaler", "dlss") != "dlss") set("rr", "off", "Ray Reconstruction works only with NVIDIA DLSS: off.");
             string framegen = s.Get("framegen", "off");

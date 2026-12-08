@@ -297,6 +297,9 @@ namespace Larp
             Same("coherent: GTX, what changed is said", Coherent.Fix(Stored("framegen", "2x", "framegen_by", "dlss"), "NVIDIA GeForce GTX 1080 Ti"),
                 "DLSS needs an NVIDIA RTX card: AMD FSR upscales. DLSS frame generation needs an RTX 40/50 card: the frame generator is Automatic (FSR frame generation).");
             Same("coherent: RTX 40, DLSS generator kept", fixedRows("NVIDIA GeForce RTX 4090", Stored("framegen", "2x", "framegen_by", "dlss")), "dlss,off,2x,dlss");
+            // MFG Unlocker on: an RTX 30 keeps Skodar / DLSS frame generation (larp.exe asks the driver; FSR if it says no).
+            Same("coherent: RTX 30 + MFG Unlocker, Skodar kept", Coherent.Fix(Stored("framegen", "2x", "framegen_by", "skodar", "mfg_unlocker", "on"), "NVIDIA GeForce RTX 3090"), "");
+            Same("coherent: RTX 30 + MFG Unlocker off, back to Automatic", fixedRows("NVIDIA GeForce RTX 3090", Stored("framegen", "2x", "framegen_by", "skodar", "mfg_unlocker", "off")), "dlss,off,2x,default");
             foreach (string c in new string[] { "NVIDIA GeForce RTX 4060 Laptop GPU", "NVIDIA GeForce RTX 5090", "NVIDIA RTX 4000 Ada Generation", "NVIDIA RTX PRO 6000 Blackwell Workstation Edition" })
                 Same("DLSS frame generation: " + c, Coherent.DlssFg(c).ToString(), "True");
             foreach (string c in new string[] { "NVIDIA GeForce RTX 3090 Ti", "NVIDIA GeForce RTX 2080 Ti", "NVIDIA Quadro RTX 4000", "NVIDIA RTX A4000", "NVIDIA GeForce GTX 1650", "AMD Radeon RX 7900 XTX" })
@@ -308,8 +311,9 @@ namespace Larp
                 Opt up = Array.Find(o, x => x.Key == "upscaler"), by = Array.Find(o, x => x.Key == "framegen_by");
                 return up.Notes[0] + " | " + by.Notes[0] + " | " + by.Notes[1] + " | " + by.Notes[5];
             };
-            Same("notes: RTX 30", notes("NVIDIA GeForce RTX 3070"), "RTX cards. | FSR frame generation with DLSS upscaling. | RTX 40/50 only: this card gets FSR frame generation. | RTX 40/50 only: this card gets FSR frame generation.");
-            Same("notes: GTX", notes("NVIDIA GeForce GTX 1660 Ti"), "RTX cards only: this card gets AMD FSR. | FSR frame generation. | RTX 40/50 only: this card gets FSR frame generation. | RTX 40/50 only: this card gets FSR frame generation.");
+            const string fgOnly = "RTX 40/50, or this card with the MFG Unlocker on (the game asks NVIDIA's driver); else FSR frame generation.";
+            Same("notes: RTX 30", notes("NVIDIA GeForce RTX 3070"), "RTX cards. | FSR frame generation with DLSS upscaling. | " + fgOnly + " | " + fgOnly);
+            Same("notes: GTX", notes("NVIDIA GeForce GTX 1660 Ti"), "RTX cards only: this card gets AMD FSR. | FSR frame generation. | " + fgOnly + " | " + fgOnly);
             Same("notes: RTX 50 as they were", notes("NVIDIA GeForce RTX 5080").Split('|')[1].Trim().StartsWith("RTX 40/50: Skodar").ToString(), "True");
 
             Opt[] opts = Settings.Options();

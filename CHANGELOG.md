@@ -1,5 +1,10 @@
 ﻿# larp-dilih changelog
 
+## 1.2.4.2 (unreleased)
+- **Launcher: Skodar and DLSS frame generation are no longer forced back to FSR on RTX 20/30 cards with the MFG
+  Unlocker on.** The game asks NVIDIA's driver, which says yes with the unlocker, and still falls back to FSR frame
+  generation by itself when it says no. Before, the launcher reset the choice to Automatic by the card's name.
+
 ## 1.2.4.1 (2026-12-08)
 - **Fixes a crash after about an hour on large graphics cards: video memory kept growing.** On a 24 GB card the
   memory used went from 14 GB to over 20 GB in 40 minutes and the game crashed (device removed) after 100 minutes.
