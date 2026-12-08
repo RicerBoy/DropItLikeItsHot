@@ -6528,6 +6528,18 @@ impl Host {
                     }
                 } else {
                     for q in queued {
+                        // Coalesce consecutive contiguous arena uploads into a single CopyBufferRegion
+                        // (ported from gamingwithhomie #1602).
+                        if let Some(prev) = copies.last_mut()
+                            && matches!(prev.class, CopyClass::Heap)
+                            && prev.to.as_raw() == buffer.as_raw()
+                            && prev.from.as_raw() == q.buffer.as_raw()
+                            && prev.offset + prev.len == q.offset
+                            && prev.at + prev.len == q.at
+                        {
+                            prev.len += q.len;
+                            continue;
+                        }
                         copies.push(CopyRef {
                             class: CopyClass::Heap,
                             to: buffer,
@@ -9639,29 +9651,21 @@ impl Host {
             sendprep::sent(queue, fence, runs);
             let back = declared_writes(runs);
             let closed = closed_ranges(runs);
-            let backs: Vec<(usize, usize)> = runs
-                .iter()
-                .flat_map(|l| {
-                    l.deferred()
-                        .backs
-                        .iter()
-                        .filter(|&&(_, _, [row, rows, _])| row > 0 && rows > 0)
-                        .map(|&(_, at, [row, rows, pitch])| {
-                            let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
-                            (at, at.saturating_add(span))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect();
-            // Each write counts from the signal behind its list's group.
-            let writes = runs
-                .iter()
-                .zip(&groups_of)
-                .flat_map(|(l, &group)| {
-                    let mark = marks.get(group).copied().unwrap_or(fence);
-                    l.deferred().writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)).collect::<Vec<_>>()
-                })
-                .collect();
+            let mut backs: Vec<(usize, usize)> = Vec::new();
+            let mut writes = Vec::new();
+            for (l, &group) in runs.iter().zip(&groups_of) {
+                let mark = marks.get(group).copied().unwrap_or(fence);
+                let deferred = l.deferred();
+                for &(_, at, [row, rows, pitch]) in &deferred.backs {
+                    if row > 0 && rows > 0 {
+                        let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
+                        backs.push((at, at.saturating_add(span)));
+                    }
+                }
+                for &(at, what, bytes) in &deferred.writes {
+                    writes.push((at, what, bytes, mark));
+                }
+            }
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]

@@ -81,6 +81,13 @@ static FINALS: RwLock<BTreeMap<usize, Arc<Final>>> = RwLock::new(BTreeMap::new()
 /// The lowest start and highest end any final range had (never narrowed):
 /// most ranges asked about lie outside, and are answered without a lock.
 static SPAN: [AtomicUsize; 2] = [AtomicUsize::new(usize::MAX), AtomicUsize::new(0)];
+/// Per-class address bounds (never narrowed) so `in_class` and `end_origin`
+/// skip the RwLock when the queried address lies outside that class's range
+/// (inspired by gamingwithhomie #1566).
+static CLASS_SPAN: [[AtomicUsize; 2]; 2] = [
+    [AtomicUsize::new(usize::MAX), AtomicUsize::new(0)],
+    [AtomicUsize::new(usize::MAX), AtomicUsize::new(0)],
+];
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn finals() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, Arc<Final>>> {
@@ -97,6 +104,13 @@ pub(crate) fn touches(from: usize, to: usize) -> bool {
     from < to && from < SPAN[1].load(Relaxed) && to > SPAN[0].load(Relaxed)
 }
 
+/// Whether `[from, to)` may share a byte with a final range of `class`. No lock.
+#[inline]
+fn touches_class(class: Class, from: usize, to: usize) -> bool {
+    let span = &CLASS_SPAN[class as usize];
+    from < to && from < span[1].load(Relaxed) && to > span[0].load(Relaxed)
+}
+
 /// The final ranges sharing a byte with `[from, to)`, in address order.
 fn overlapping(map: &BTreeMap<usize, Arc<Final>>, from: usize, to: usize) -> Vec<Arc<Final>> {
     // Ranges do not overlap, so their ends rise with their starts.
@@ -106,9 +120,21 @@ fn overlapping(map: &BTreeMap<usize, Arc<Final>>, from: usize, to: usize) -> Vec
     v
 }
 
+/// Whether any final range in `map` shares a byte with `[from, to)`. Zero allocation.
+#[inline]
+fn has_overlapping(map: &BTreeMap<usize, Arc<Final>>, from: usize, to: usize) -> bool {
+    map.range(..to).next_back().is_some_and(|(_, f)| f.end > from)
+}
+
 /// Whether the byte at `at` lies in a final range of `class`.
 pub(crate) fn in_class(class: Class, at: usize) -> bool {
-    touches(at, at + 1) && overlapping(&finals(), at, at + 1).iter().any(|f| f.class == class)
+    if !touches_class(class, at, at.saturating_add(1)) {
+        return false;
+    }
+    finals()
+        .range(..=at)
+        .next_back()
+        .is_some_and(|(_, f)| f.end > at && f.class == class)
 }
 
 /// The final ranges sharing a byte with `[from, to)`, in address order
@@ -181,19 +207,27 @@ pub(crate) fn end(from: usize, to: usize, why: Ended) {
     if !touches(from, to) {
         return;
     }
-    let over = overlapping(&finals(), from, to);
-    if over.is_empty() {
-        return;
-    }
-    // A lock of the title's is open and its pointer not yet back with the
-    // title: the last moment the range's bytes are as its event left them.
     #[cfg(feature = "diagnostics")]
-    if matches!(why, Ended::LockOpened) {
-        for f in &over {
-            check::again(f, "the next lock");
+    {
+        let over = overlapping(&finals(), from, to);
+        if over.is_empty() {
+            return;
+        }
+        // A lock of the title's is open and its pointer not yet back with the
+        // title: the last moment the range's bytes are as its event left them.
+        if matches!(why, Ended::LockOpened) {
+            for f in &over {
+                check::again(f, "the next lock");
+            }
+        }
+        drop(over);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        if !has_overlapping(&finals(), from, to) {
+            return;
         }
     }
-    drop(over);
     end_in(&mut finals_mut(), from, to, why);
 }
 
@@ -201,20 +235,18 @@ pub(crate) fn end(from: usize, to: usize, why: Ended) {
 /// on in address order (a buffer's: they lie in its allocation, which
 /// starts at its origin and holds no other buffer's).
 pub(crate) fn end_origin(class: Class, origin: usize, why: Ended) {
-    if !touches(origin, usize::MAX) {
+    if !touches_class(class, origin, usize::MAX) {
         return;
     }
-    let mine = |map: &BTreeMap<usize, Arc<Final>>| -> Vec<usize> {
-        map.range(origin..)
-            .take_while(|(_, f)| f.class == class && f.origin == origin)
-            .map(|(&start, _)| start)
-            .collect()
-    };
-    if mine(&*finals()).is_empty() {
+    if !finals().range(origin..).next().is_some_and(|(_, f)| f.class == class && f.origin == origin) {
         return;
     }
     let mut map = finals_mut();
-    let starts = mine(&*map);
+    let starts: Vec<usize> = map
+        .range(origin..)
+        .take_while(|(_, f)| f.class == class && f.origin == origin)
+        .map(|(&start, _)| start)
+        .collect();
     let gone: Vec<Arc<Final>> = starts.iter().filter_map(|s| map.remove(s)).collect();
     drop(map);
     gone_for(&gone, why);
@@ -251,6 +283,9 @@ pub(crate) fn make(class: Class, start: usize, end: usize, origin: usize, how: &
     );
     SPAN[0].fetch_min(start, Relaxed);
     SPAN[1].fetch_max(end, Relaxed);
+    let cspan = &CLASS_SPAN[class as usize];
+    cspan[0].fetch_min(start, Relaxed);
+    cspan[1].fetch_max(end, Relaxed);
     generation
 }
 

@@ -536,7 +536,48 @@ unsafe impl Send for Op {}
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+    let mut q = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    let before = q.len();
+    q.extend(ops);
+    let added = q.len() > before;
+    drop(q);
+    if added {
+        crate::texevents::wake_prelude();
+    }
+}
+
+/// Every unsettled [`Hosted`] currently queued in [`OPS`], left in place for
+/// the drain's [`take`]. Used by the texture thread's prelude to pre-create
+/// D3D12 resources off the submit thread.
+pub(crate) fn queued_hosted() -> Vec<Arc<Hosted>> {
+    let ops = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    if ops.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for op in ops.iter() {
+        match op {
+            Op::Upload { into, .. } => {
+                if !into.is_settled() {
+                    out.push(Arc::clone(into));
+                }
+            }
+            Op::Copy { from, into, .. } => {
+                if !from.is_settled() {
+                    out.push(Arc::clone(from));
+                }
+                if !into.is_settled() {
+                    out.push(Arc::clone(into));
+                }
+            }
+            Op::Shows { hosted, .. } => {
+                if !hosted.is_settled() {
+                    out.push(Arc::clone(hosted));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// What waits for the submission about to start, in order.

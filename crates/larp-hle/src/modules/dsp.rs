@@ -105,6 +105,10 @@ pub struct Stream {
 
 /// CPU convolution of mono 1024-frame blocks with a partitioned
 /// frequency-domain impulse response.
+///
+/// Uses a 1024-point real-FFT (one N/2 complex transform + Hermitian
+/// pack/unpack per direction, ported from gamingwithhomie #1824) and
+/// split real/imaginary partition arrays with runtime AVX2+FMA dispatch.
 pub mod conv {
     use std::sync::OnceLock;
 
@@ -113,73 +117,203 @@ pub mod conv {
     /// The transform's size, and the floats in one impulse response
     /// partition (bins 0..1024, interleaved re/im).
     const N: usize = 2 * BLOCK;
+    /// Half-size complex FFT length used for the N-point real FFT.
+    const M: usize = BLOCK;
     /// The first word of a trailing partition that is not response.
     const MARKER: u32 = 0xFFFF_ACE1;
 
     type C = (f32, f32);
 
-    struct Fft {
-        /// `(cos, sin)` of 2πk/N for k in 0..N/2.
-        twiddles: Vec<C>,
-        reversed: Vec<u32>,
+    struct RealFft {
+        /// `(cos, sin)` of 2πk/M for k in 0..M/2 (for the M-point complex FFT).
+        fft_twiddles: Vec<C>,
+        /// Bit-reversal permutation for M = 1024.
+        reversed: Vec<u16>,
+        /// `(cos, sin)` of 2πk/N for k in 0..M/2 + 1 (for real pack/unpack).
+        real_twiddles: Vec<C>,
     }
 
-    fn fft() -> &'static Fft {
-        static FFT: OnceLock<Fft> = OnceLock::new();
+    fn real_fft() -> &'static RealFft {
+        static FFT: OnceLock<RealFft> = OnceLock::new();
         FFT.get_or_init(|| {
-            let bits = N.trailing_zeros();
-            Fft {
-                twiddles: (0..N / 2)
+            let bits = M.trailing_zeros();
+            RealFft {
+                fft_twiddles: (0..M / 2)
+                    .map(|k| {
+                        let a = 2.0 * std::f64::consts::PI * k as f64 / M as f64;
+                        (a.cos() as f32, a.sin() as f32)
+                    })
+                    .collect(),
+                reversed: (0..M as u32)
+                    .map(|i| (i.reverse_bits() >> (32 - bits)) as u16)
+                    .collect(),
+                real_twiddles: (0..=M / 2)
                     .map(|k| {
                         let a = 2.0 * std::f64::consts::PI * k as f64 / N as f64;
                         (a.cos() as f32, a.sin() as f32)
                     })
                     .collect(),
-                reversed: (0..N as u32).map(|i| i.reverse_bits() >> (32 - bits)).collect(),
             }
         })
     }
 
-    impl Fft {
-        /// In place, unnormalized: forward with e^(-2πi kn/N), inverse
-        /// with e^(+2πi kn/N).
-        fn run(&self, buf: &mut [C], inverse: bool) {
-            for i in 0..N {
+    impl RealFft {
+        /// In-place M-point complex FFT, unnormalized.
+        #[inline]
+        fn run_complex<const INVERSE: bool>(&self, buf: &mut [C; M]) {
+            for i in 0..M {
                 let j = self.reversed[i] as usize;
                 if i < j {
                     buf.swap(i, j);
                 }
             }
             let mut len = 2;
-            while len <= N {
+            while len <= M {
                 let half = len / 2;
-                let step = N / len;
-                for start in (0..N).step_by(len) {
+                let step = M / len;
+                let mut start = 0;
+                while start < M {
                     for j in 0..half {
-                        let (c, s) = self.twiddles[j * step];
-                        let (wr, wi) = if inverse { (c, s) } else { (c, -s) };
+                        let (c, s) = self.fft_twiddles[j * step];
+                        let (wr, wi) = if INVERSE { (c, s) } else { (c, -s) };
                         let (br, bi) = buf[start + j + half];
-                        let t = (br * wr - bi * wi, br * wi + bi * wr);
-                        let a = buf[start + j];
-                        buf[start + j] = (a.0 + t.0, a.1 + t.1);
-                        buf[start + j + half] = (a.0 - t.0, a.1 - t.1);
+                        let tr = br * wr - bi * wi;
+                        let ti = br * wi + bi * wr;
+                        let (ar, ai) = buf[start + j];
+                        buf[start + j] = (ar + tr, ai + ti);
+                        buf[start + j + half] = (ar - tr, ai - ti);
                     }
+                    start += len;
                 }
                 len *= 2;
             }
         }
+
+        fn forward_zero_padded(
+            &self,
+            input: &[f32; BLOCK],
+            work: &mut [C; M],
+            out_re: &mut [f32; BLOCK],
+            out_im: &mut [f32; BLOCK],
+        ) {
+            for i in 0..BLOCK / 2 {
+                work[i] = (input[2 * i], input[2 * i + 1]);
+            }
+            work[BLOCK / 2..].fill((0.0, 0.0));
+            self.run_complex::<false>(work);
+
+            out_re[0] = work[0].0 + work[0].1;
+            out_im[0] = 0.0;
+            out_re[M / 2] = work[M / 2].0;
+            out_im[M / 2] = -work[M / 2].1;
+
+            for k in 1..M / 2 {
+                let (ar, ai) = work[k];
+                let (br, bi) = work[M - k];
+                let er = 0.5 * (ar + br);
+                let ei = 0.5 * (ai - bi);
+                let or = 0.5 * (ai + bi);
+                let oi = 0.5 * (br - ar);
+                let (c, s) = self.real_twiddles[k];
+                let tr = or * c + oi * s;
+                let ti = oi * c - or * s;
+                out_re[k] = er + tr;
+                out_im[k] = ei + ti;
+                out_re[M - k] = er - tr;
+                out_im[M - k] = ti - ei;
+            }
+        }
+
+        fn inverse_hermitian(
+            &self,
+            acc_re: &[f32; BLOCK],
+            acc_im: &[f32; BLOCK],
+            work: &mut [C; M],
+        ) {
+            work[0] = (acc_re[0], acc_re[0]);
+            work[M / 2] = (2.0 * acc_re[M / 2], -2.0 * acc_im[M / 2]);
+
+            for k in 1..M / 2 {
+                let (yr, yi) = (acc_re[k], acc_im[k]);
+                let (zr, zi) = (acc_re[M - k], acc_im[M - k]);
+                let er = yr + zr;
+                let ei = yi - zi;
+                let dr = yr - zr;
+                let di = yi + zi;
+                let (c, s) = self.real_twiddles[k];
+                let or = dr * c - di * s;
+                let oi = dr * s + di * c;
+                work[k] = (er - oi, ei + or);
+                work[M - k] = (er + oi, or - ei);
+            }
+            self.run_complex::<true>(work);
+        }
+    }
+
+    #[inline]
+    fn mac_partition_scalar(
+        x_re: &[f32; BLOCK],
+        x_im: &[f32; BLOCK],
+        h_re: &[f32; BLOCK],
+        h_im: &[f32; BLOCK],
+        acc_re: &mut [f32; BLOCK],
+        acc_im: &mut [f32; BLOCK],
+    ) {
+        for b in 0..BLOCK {
+            let xr = x_re[b];
+            let xi = x_im[b];
+            let hr = h_re[b];
+            let hi = h_im[b];
+            acc_re[b] += xr * hr - xi * hi;
+            acc_im[b] += xr * hi + xi * hr;
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn mac_partition_avx2(
+        x_re: &[f32; BLOCK],
+        x_im: &[f32; BLOCK],
+        h_re: &[f32; BLOCK],
+        h_im: &[f32; BLOCK],
+        acc_re: &mut [f32; BLOCK],
+        acc_im: &mut [f32; BLOCK],
+    ) {
+        for b in 0..BLOCK {
+            let xr = x_re[b];
+            let xi = x_im[b];
+            let hr = h_re[b];
+            let hi = h_im[b];
+            acc_re[b] = xr.mul_add(hr, (-xi).mul_add(hi, acc_re[b]));
+            acc_im[b] = xr.mul_add(hi, xi.mul_add(hr, acc_im[b]));
+        }
+    }
+
+    #[inline]
+    fn has_avx2_fma() -> bool {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            static DETECTED: OnceLock<bool> = OnceLock::new();
+            *DETECTED.get_or_init(|| {
+                std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+            })
+        }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            false
+        }
     }
 
     pub struct Convolver {
-        /// The response's partitions, `N` floats each.
-        ir: Vec<f32>,
-        /// The last `partitions` input spectra (bins 0..1024, interleaved),
-        /// the newest at `pos`.
-        ring: Vec<f32>,
+        ir_re: Vec<[f32; BLOCK]>,
+        ir_im: Vec<[f32; BLOCK]>,
+        ring_re: Vec<[f32; BLOCK]>,
+        ring_im: Vec<[f32; BLOCK]>,
         pos: usize,
         partitions: usize,
-        work: Vec<C>,
-        acc: Vec<C>,
+        work: Box<[C; M]>,
+        acc_re: Box<[f32; BLOCK]>,
+        acc_im: Box<[f32; BLOCK]>,
     }
 
     impl Convolver {
@@ -190,13 +324,28 @@ pub mod conv {
             if partitions > 0 && ir[(partitions - 1) * N].to_bits() == MARKER {
                 partitions -= 1;
             }
-            (partitions > 0).then(|| Self {
-                ir: ir[..partitions * N].to_vec(),
-                ring: vec![0.0; partitions * N],
+            if partitions == 0 {
+                return None;
+            }
+            let mut ir_re = vec![[0.0f32; BLOCK]; partitions];
+            let mut ir_im = vec![[0.0f32; BLOCK]; partitions];
+            for p in 0..partitions {
+                let src = &ir[p * N..][..N];
+                for b in 0..BLOCK {
+                    ir_re[p][b] = src[2 * b];
+                    ir_im[p][b] = src[2 * b + 1];
+                }
+            }
+            Some(Self {
+                ir_re,
+                ir_im,
+                ring_re: vec![[0.0f32; BLOCK]; partitions],
+                ring_im: vec![[0.0f32; BLOCK]; partitions],
                 pos: 0,
                 partitions,
-                work: vec![(0.0, 0.0); N],
-                acc: vec![(0.0, 0.0); BLOCK],
+                work: Box::new([(0.0, 0.0); M]),
+                acc_re: Box::new([0.0; BLOCK]),
+                acc_im: Box::new([0.0; BLOCK]),
             })
         }
 
@@ -207,47 +356,91 @@ pub mod conv {
         /// One block: `output` is the convolution's newest 1024 samples,
         /// scaled by the gain ramping from `gains[0]` to `gains[1]`.
         pub fn process(&mut self, input: &[f32; BLOCK], gains: [f32; 2], output: &mut [f32]) {
-            let fft = fft();
-            let work = &mut self.work;
-            for (w, &x) in work[..BLOCK].iter_mut().zip(input) {
-                *w = (x, 0.0);
-            }
-            work[BLOCK..].fill((0.0, 0.0));
-            fft.run(work, false);
-            let slot = &mut self.ring[self.pos * N..][..N];
-            for (b, &(re, im)) in work[..BLOCK].iter().enumerate() {
-                slot[2 * b] = re;
-                slot[2 * b + 1] = im;
-            }
+            let fft = real_fft();
+            fft.forward_zero_padded(
+                input,
+                &mut self.work,
+                &mut self.ring_re[self.pos],
+                &mut self.ring_im[self.pos],
+            );
 
-            self.acc.fill((0.0, 0.0));
-            for k in 0..self.partitions {
-                let t = (self.pos + self.partitions - k) % self.partitions;
-                let x = &self.ring[t * N..][..N];
-                let h = &self.ir[k * N..][..N];
-                for (b, acc) in self.acc.iter_mut().enumerate() {
-                    let (xr, xi) = (x[2 * b], x[2 * b + 1]);
-                    let (hr, hi) = (h[2 * b], h[2 * b + 1]);
-                    acc.0 += xr * hr - xi * hi;
-                    acc.1 += xr * hi + xi * hr;
+            let acc_re = &mut *self.acc_re;
+            let acc_im = &mut *self.acc_im;
+            acc_re.fill(0.0);
+            acc_im.fill(0.0);
+
+            let use_avx2 = has_avx2_fma();
+            let mut k = 0;
+            for t in (0..=self.pos).rev() {
+                if use_avx2 {
+                    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                    // SAFETY: runtime-checked `avx2` and `fma` via `has_avx2_fma()`.
+                    unsafe {
+                        mac_partition_avx2(
+                            &self.ring_re[t],
+                            &self.ring_im[t],
+                            &self.ir_re[k],
+                            &self.ir_im[k],
+                            acc_re,
+                            acc_im,
+                        );
+                    }
+                } else {
+                    mac_partition_scalar(
+                        &self.ring_re[t],
+                        &self.ring_im[t],
+                        &self.ir_re[k],
+                        &self.ir_im[k],
+                        acc_re,
+                        acc_im,
+                    );
                 }
+                k += 1;
+            }
+            for t in (self.pos + 1..self.partitions).rev() {
+                if use_avx2 {
+                    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                    // SAFETY: runtime-checked `avx2` and `fma` via `has_avx2_fma()`.
+                    unsafe {
+                        mac_partition_avx2(
+                            &self.ring_re[t],
+                            &self.ring_im[t],
+                            &self.ir_re[k],
+                            &self.ir_im[k],
+                            acc_re,
+                            acc_im,
+                        );
+                    }
+                } else {
+                    mac_partition_scalar(
+                        &self.ring_re[t],
+                        &self.ring_im[t],
+                        &self.ir_re[k],
+                        &self.ir_im[k],
+                        acc_re,
+                        acc_im,
+                    );
+                }
+                k += 1;
             }
 
-            work[..BLOCK].copy_from_slice(&self.acc);
-            work[BLOCK] = (0.0, 0.0);
-            for b in 1..BLOCK {
-                let (re, im) = self.acc[b];
-                work[N - b] = (re, -im);
-            }
-            fft.run(work, true);
+            fft.inverse_hermitian(acc_re, acc_im, &mut self.work);
 
             let scale = 2.0 / N as f32;
             let [g0, g1] = gains;
-            for (i, out) in output[..BLOCK].iter_mut().enumerate() {
-                let g = g0 + (g1 - g0) * i as f32 / BLOCK as f32;
-                *out = work[BLOCK + i].0 * scale * g;
+            let dg = (g1 - g0) / BLOCK as f32;
+            let out = &mut output[..BLOCK];
+            for j in 0..BLOCK / 2 {
+                let (even, odd) = self.work[M / 2 + j];
+                let i0 = 2 * j;
+                let i1 = i0 + 1;
+                out[i0] = even * scale * (g0 + dg * i0 as f32);
+                out[i1] = odd * scale * (g0 + dg * i1 as f32);
             }
-            self.pos = (self.pos + 1) % self.partitions;
+            self.pos += 1;
+            if self.pos == self.partitions {
+                self.pos = 0;
+            }
         }
     }
 }

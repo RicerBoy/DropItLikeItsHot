@@ -271,6 +271,24 @@ impl Object {
 static OBJECTS: RwLock<BTreeMap<usize, Arc<Object>>> = RwLock::new(BTreeMap::new());
 /// Whether any object was registered (asked first by the hot paths).
 static ANY: AtomicBool = AtomicBool::new(false);
+/// Lock-free address bounds `[min_start, max_end)` of registered objects
+/// (never narrowed, inspired by gamingwithhomie #1537) so hot lookups outside
+/// the range skip the RwLock completely.
+static BOUNDS: [std::sync::atomic::AtomicUsize; 2] = [
+    std::sync::atomic::AtomicUsize::new(usize::MAX),
+    std::sync::atomic::AtomicUsize::new(0),
+];
+
+#[inline]
+fn record_bounds(start: usize, end: usize) {
+    BOUNDS[0].fetch_min(start, Relaxed);
+    BOUNDS[1].fetch_max(end, Relaxed);
+}
+
+#[inline]
+fn may_touch(start: usize, end: usize) -> bool {
+    ANY.load(Relaxed) && start < end && start < BOUNDS[1].load(Relaxed) && end > BOUNDS[0].load(Relaxed)
+}
 
 fn objects() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, Arc<Object>>> {
     OBJECTS.read().unwrap_or_else(|e| e.into_inner())
@@ -342,6 +360,7 @@ pub(crate) fn created(object: &Arc<Object>) -> Vec<Arc<Object>> {
             .collect();
         let stale: Vec<Arc<Object>> = over.into_iter().filter_map(|s| map.remove(&s)).collect();
         map.insert(object.start, object.clone());
+        record_bounds(object.start, object.start.saturating_add(object.len));
         ANY.store(true, Relaxed);
         stale
     };
@@ -374,7 +393,8 @@ pub(crate) fn allocated_over(start: usize, len: usize) -> Vec<Arc<Object>> {
 /// Whether a registered object, in the class or not, shares a byte with
 /// `[start, start + len)`.
 pub(crate) fn meets(start: usize, len: usize) -> bool {
-    ANY.load(Relaxed) && meeting(&objects(), start, start.saturating_add(len.max(1))).next().is_some()
+    let end = start.saturating_add(len.max(1));
+    may_touch(start, end) && meeting(&objects(), start, end).next().is_some()
 }
 
 /// The title's creation of `object` on borrowed memory returned true: it is
@@ -388,6 +408,7 @@ pub(crate) fn created_borrowed(object: &Arc<Object>) -> bool {
             return false;
         }
         map.insert(object.start, object.clone());
+        record_bounds(object.start, object.start.saturating_add(object.len));
         ANY.store(true, Relaxed);
     }
     add(BORROWED_IN + object.heap as usize, 1);
@@ -407,7 +428,10 @@ pub(crate) fn borrowed_out(why: Out) {
 /// buffer owned): out of the registry (returned). An object on borrowed
 /// memory there stays (its own release is [`released_borrowed`]).
 pub(crate) fn released(start: usize) -> Option<Arc<Object>> {
-    if !ANY.load(Relaxed) {
+    if !may_touch(start, start.saturating_add(1)) {
+        return None;
+    }
+    if objects().get(&start).is_none_or(|o| o.borrowed) {
         return None;
     }
     let mut map = objects_mut();
@@ -424,7 +448,10 @@ pub(crate) fn released(start: usize) -> Option<Arc<Object>> {
 /// the object on borrowed memory there, if any, out of the registry
 /// (returned).
 pub(crate) fn released_borrowed(start: usize) -> Option<Arc<Object>> {
-    if !ANY.load(Relaxed) {
+    if !may_touch(start, start.saturating_add(1)) {
+        return None;
+    }
+    if !objects().get(&start).is_some_and(|o| o.borrowed) {
         return None;
     }
     let mut map = objects_mut();
@@ -439,7 +466,7 @@ pub(crate) fn released_borrowed(start: usize) -> Option<Arc<Object>> {
 
 /// The object at `start`, in the class or not.
 pub(crate) fn at(start: usize) -> Option<Arc<Object>> {
-    if !ANY.load(Relaxed) {
+    if !may_touch(start, start.saturating_add(1)) {
         return None;
     }
     objects().get(&start).cloned()
@@ -447,7 +474,7 @@ pub(crate) fn at(start: usize) -> Option<Arc<Object>> {
 
 /// The object holding `address`, in the class or not.
 pub(crate) fn holding(address: usize) -> Option<Arc<Object>> {
-    if !ANY.load(Relaxed) {
+    if !may_touch(address, address.saturating_add(1)) {
         return None;
     }
     let map = objects();
@@ -456,17 +483,25 @@ pub(crate) fn holding(address: usize) -> Option<Arc<Object>> {
 
 /// Whether all of `[at, at + len)` lies in one object of the class.
 pub(crate) fn in_one(at: usize, len: usize) -> bool {
-    holding(at).is_some_and(|o| o.in_class() && at + len.max(1) <= o.start + o.len)
+    let end = at.saturating_add(len.max(1));
+    if !may_touch(at, end) {
+        return false;
+    }
+    let map = objects();
+    map.range(..=at)
+        .next_back()
+        .is_some_and(|(_, o)| o.in_class() && end <= o.start + o.len)
 }
 
 /// The objects of the class sharing a byte with `[at, at + len)` leave it
 /// for `why`.
 pub(crate) fn leave_over(at: usize, len: usize, why: Leave) {
-    if !ANY.load(Relaxed) || len == 0 {
+    let end = at.saturating_add(len);
+    if len == 0 || !may_touch(at, end) {
         return;
     }
     let hit: Vec<Arc<Object>> =
-        meeting(&objects(), at, at.saturating_add(len)).filter(|o| o.in_class()).cloned().collect();
+        meeting(&objects(), at, end).filter(|o| o.in_class()).cloned().collect();
     for o in hit {
         o.leave(why);
     }

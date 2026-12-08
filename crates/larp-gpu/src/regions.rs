@@ -207,10 +207,78 @@ fn meeting(map: &BTreeMap<usize, (usize, Owner)>, at: usize, end: usize) -> impl
 /// allocated from (`crate::wcheap`).
 const WC_HEAP: (u32, u64, u32) = (0x2000_3000, 0x283, 0x2404);
 
+/// Lock-free append-only mirror for small reservation lists (`WC_HEAPS`,
+/// `COHERENT`, `COMMITTED`) so hot per-read checks (`in_committed_heap`,
+/// `in_wc_heap`, `in_coherent`) never contend on an `RwLock` across the
+/// recording and submit threads (inspired by gamingwithhomie #1526).
+const FAST_RANGES_CAP: usize = 32;
+
+struct FastRanges {
+    /// Number of valid entries in `entries`, or `FAST_RANGES_CAP + 1` if overflowed.
+    len: std::sync::atomic::AtomicUsize,
+    entries: [[std::sync::atomic::AtomicUsize; 2]; FAST_RANGES_CAP],
+}
+
+impl FastRanges {
+    const fn new() -> Self {
+        Self {
+            len: std::sync::atomic::AtomicUsize::new(0),
+            entries: [const { [std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)] }; FAST_RANGES_CAP],
+        }
+    }
+
+    /// Called under the corresponding `RwLock::write()` guard.
+    fn push(&self, base: usize, len: usize) {
+        let n = self.len.load(Relaxed);
+        if n < FAST_RANGES_CAP {
+            self.entries[n][0].store(base, Relaxed);
+            self.entries[n][1].store(base.saturating_add(len), Relaxed);
+            self.len.store(n + 1, std::sync::atomic::Ordering::Release);
+        } else if n == FAST_RANGES_CAP {
+            self.len.store(FAST_RANGES_CAP + 1, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Returns `Some(result)` if answered lock-free, or `None` on overflow.
+    #[inline]
+    fn contains(&self, at: usize, end: usize) -> Option<bool> {
+        let n = self.len.load(std::sync::atomic::Ordering::Acquire);
+        if n > FAST_RANGES_CAP {
+            return None;
+        }
+        for i in 0..n {
+            let base = self.entries[i][0].load(Relaxed);
+            let limit = self.entries[i][1].load(Relaxed);
+            if base <= at && end <= limit {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+
+    /// Returns `Some(result)` if answered lock-free, or `None` on overflow.
+    #[inline]
+    fn overlaps(&self, at: usize, end: usize) -> Option<bool> {
+        let n = self.len.load(std::sync::atomic::Ordering::Acquire);
+        if n > FAST_RANGES_CAP {
+            return None;
+        }
+        for i in 0..n {
+            let base = self.entries[i][0].load(Relaxed);
+            let limit = self.entries[i][1].load(Relaxed);
+            if base < end && at < limit {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+}
+
 /// The write-combined heap's reservations.
 static WC_HEAPS: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
 /// Whether [`WC_HEAPS`] holds any range.
 static ANY_WC_HEAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WC_HEAPS_FAST: FastRanges = FastRanges::new();
 
 /// Whether all of `[at, at + len)` lies in the write-combined heap's
 /// reservation; a `len` of 0 asks about the byte at `at`.
@@ -219,6 +287,9 @@ pub(crate) fn in_wc_heap(at: usize, len: usize) -> bool {
         return false;
     }
     let end = at.saturating_add(len.max(1));
+    if let Some(hit) = WC_HEAPS_FAST.contains(at, end) {
+        return hit;
+    }
     WC_HEAPS
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -232,6 +303,9 @@ pub(crate) fn meets_wc_heap(at: usize, len: usize) -> bool {
         return false;
     }
     let end = at.saturating_add(len.max(1));
+    if let Some(hit) = WC_HEAPS_FAST.overlaps(at, end) {
+        return hit;
+    }
     WC_HEAPS
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -273,6 +347,7 @@ fn wc_heap(base: usize, len: usize, kind: u32, flags: u64, protect: u32) {
         return;
     }
     heaps.push((base, len));
+    WC_HEAPS_FAST.push(base, len);
     ANY_WC_HEAP.store(true, Relaxed);
     tracing::debug!(
         base = format_args!("{base:#x}"),
@@ -291,6 +366,7 @@ const GPU_COHERENT: u32 = 0x2_0000;
 static COHERENT: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
 /// Whether [`COHERENT`] holds any range.
 static ANY_COHERENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static COHERENT_FAST: FastRanges = FastRanges::new();
 
 /// Whether all of `[at, at + len)` lies in one reservation labelled GPU
 /// coherent; a `len` of 0 asks about the byte at `at`.
@@ -299,6 +375,9 @@ pub(crate) fn in_coherent(at: usize, len: usize) -> bool {
         return false;
     }
     let end = at.saturating_add(len.max(1));
+    if let Some(hit) = COHERENT_FAST.contains(at, end) {
+        return hit;
+    }
     COHERENT
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -317,6 +396,7 @@ fn coherent(base: usize, len: usize, protect: u32) {
         return;
     }
     all.push((base, len));
+    COHERENT_FAST.push(base, len);
     ANY_COHERENT.store(true, Relaxed);
 }
 
@@ -332,6 +412,7 @@ fn coherent(base: usize, len: usize, protect: u32) {
 static COMMITTED: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
 /// Whether [`COMMITTED`] holds any range.
 static ANY_COMMITTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static COMMITTED_FAST: FastRanges = FastRanges::new();
 
 /// Whether all of `[at, at + len)` lies in one of the title's heaps
 /// committed at their reservation; a `len` of 0 asks about the byte at
@@ -341,6 +422,9 @@ pub(crate) fn in_committed_heap(at: usize, len: usize) -> bool {
         return false;
     }
     let end = at.saturating_add(len.max(1));
+    if let Some(hit) = COMMITTED_FAST.contains(at, end) {
+        return hit;
+    }
     COMMITTED
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -363,6 +447,7 @@ fn committed_heap(base: usize, len: usize, kind: u32, flags: u64, protect: u32) 
         return;
     }
     all.push((base, len));
+    COMMITTED_FAST.push(base, len);
     ANY_COMMITTED.store(true, Relaxed);
 }
 

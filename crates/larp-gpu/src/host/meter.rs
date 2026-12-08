@@ -399,6 +399,7 @@ impl Meter {
             crate::copyslab::report(); // `LARP_COPY_SLABS`, `LARP_ONE_MAKER`
             crate::heaps::ahead_report(); // `LARP_HEAP_AHEAD`
             crate::posfetch::report(frames);
+            crate::rtbuilds::report(frames);
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }

@@ -487,7 +487,7 @@ static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// ([`Maker`]), and those the host had no memory for; those made with
 /// another description than the one their footprints were worked out from
 /// (must be 0).
-static MADE_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static MADE_BY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static NOT_MADE: AtomicU64 = AtomicU64::new(0);
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 
@@ -501,6 +501,8 @@ pub(crate) enum Maker {
     Drain = 1,
     /// A bind or a copy that makes a slot showing it.
     Slot = 2,
+    /// The texture thread's prelude sweep ahead of the drain.
+    Prelude = 3,
 }
 
 impl Hosted {
@@ -613,6 +615,11 @@ impl Hosted {
     /// The texture if it was made.
     pub(crate) fn made(&self) -> Option<&ID3D12Resource> {
         self.made.get()?.as_ref().map(|(texture, _)| texture)
+    }
+
+    /// Whether creation has already been attempted (succeeded or failed).
+    pub(crate) fn is_settled(&self) -> bool {
+        self.made.get().is_some()
     }
 
     /// Its bytes on the card, if it was made.
@@ -957,16 +964,55 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
-fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
+enum TextureWork {
+    Late(Arc<Late>),
+    Prelude,
+}
+
+static PRELUDE_QUEUED: AtomicBool = AtomicBool::new(false);
+
+/// Pre-creates D3D12 host textures for queued uploads and mip ops off the
+/// submit thread so drains find them ready (CPU ladder Step 6 Fix #3).
+fn run_prelude() {
+    let mut pending: Vec<Arc<Hosted>> = Vec::new();
+    {
+        let q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(q) = q.as_ref() {
+            for p in &q.uploads {
+                if !p.late.hosted.is_settled() {
+                    pending.push(Arc::clone(&p.late.hosted));
+                }
+            }
+        }
+    }
+    pending.extend(crate::mips::queued_hosted());
+    for hosted in pending {
+        if !hosted.is_settled() {
+            let _ = hosted.texture(Maker::Prelude);
+        }
+    }
+}
+
+fn texture_thread() -> &'static Option<Mutex<std::sync::mpsc::Sender<TextureWork>>> {
+    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<TextureWork>>>> = OnceLock::new();
+    THREAD.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::channel::<TextureWork>();
         let work = move || {
             crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
+            loop {
+                match receive.recv_timeout(std::time::Duration::from_millis(1)) {
+                    Ok(TextureWork::Late(late)) => {
+                        read_late(&late, false);
+                    }
+                    Ok(TextureWork::Prelude) => {
+                        PRELUDE_QUEUED.store(false, std::sync::atomic::Ordering::Release);
+                        run_prelude();
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        run_prelude();
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             }
         };
         match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
@@ -976,9 +1022,27 @@ fn send_late(late: &Arc<Late>) {
                 None
             }
         }
-    });
-    if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+    })
+}
+
+/// Wakes the texture thread to pre-create queued mip/upload host textures off
+/// the submit thread.
+pub(crate) fn wake_prelude() {
+    if PRELUDE_QUEUED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    if let Some(send) = texture_thread() {
+        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(TextureWork::Prelude);
+    } else {
+        PRELUDE_QUEUED.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Hands `late` to the texture thread, started at the first one. Without
+/// the thread the drain reads it.
+fn send_late(late: &Arc<Late>) {
+    if let Some(send) = texture_thread() {
+        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(TextureWork::Late(late.clone()));
     }
 }
 
@@ -4470,7 +4534,6 @@ pub(crate) fn report(frames: f64) {
         per(FREED_WRITTEN),
         per(FREED_BINDS),
     );
-    let three = |a: &[AtomicU64; 3]| format!("{}/{}/{}", a[0].load(Relaxed), a[1].load(Relaxed), a[2].load(Relaxed));
     let kinds = |a: &[AtomicU64; 4]| a.iter().map(|n| n.load(Relaxed).to_string()).collect::<Vec<_>>().join("/");
     let by_size = ALIVE_BY
         .iter()
@@ -4485,7 +4548,7 @@ pub(crate) fn report(frames: f64) {
          KiB/1/4 MiB/more: {by_size}), {waiting} uploads waiting ({mb_waiting:.1} MB); since \
          the start host textures made by new address/other levels/another texture/a mip handle {}, retired {}; made \
          by who needed them \
-         first, the texture thread/a drain/a bind or copy making a slot {}, the host had no memory for {}, made with \
+         first, the texture thread/a drain/a bind or copy making a slot/the prelude {}, the host had no memory for {}, made with \
          another description than their footprints' {} (expected 0)",
         per(RELEASES),
         per(UNMAPS),
@@ -4498,7 +4561,7 @@ pub(crate) fn report(frames: f64) {
         ALIVE[1].load(Relaxed) as f64 / 1e6,
         kinds(&MADE),
         kinds(&RETIRED),
-        three(&MADE_BY),
+        kinds(&MADE_BY),
         NOT_MADE.load(Relaxed),
         MADE_UNLIKE.load(Relaxed),
     );

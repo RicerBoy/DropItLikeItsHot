@@ -1965,8 +1965,9 @@ impl Sent {
         }
     }
 
-    /// Sets the constants `values`, the whole of root parameter `param`,
-    /// unless the list has them there.
+    /// Sets the constants `values`, limiting the D3D12 call to the changed
+    /// word range when the parameter already holds constants of the same size
+    /// (ported from gamingwithhomie #1065).
     ///
     /// # Safety
     /// An open list with the root signature of `param` set; `values` covers
@@ -1974,21 +1975,42 @@ impl Sent {
     unsafe fn constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
         use crate::tablefill::{N, add};
         let had = self.at(compute, param);
-        if had.kind == Arg::Constants as u8 && had.words == values {
-            add(N::RootConstantsSame, 1);
-            return;
-        }
-        had.kind = Arg::Constants as u8;
-        had.words.clear();
-        had.words.extend_from_slice(values);
+        let (first, count) = if had.kind == Arg::Constants as u8 && had.words.len() == values.len() {
+            let Some(first) = had.words.iter().zip(values).position(|(a, b)| a != b) else {
+                add(N::RootConstantsSame, 1);
+                return;
+            };
+            let last = had.words[first..]
+                .iter()
+                .zip(&values[first..])
+                .rposition(|(a, b)| a != b)
+                .map_or(first, |rel| first + rel);
+            had.words[first..=last].copy_from_slice(&values[first..=last]);
+            (first, last - first + 1)
+        } else {
+            had.kind = Arg::Constants as u8;
+            had.words.clear();
+            had.words.extend_from_slice(values);
+            (0, values.len())
+        };
         add(N::RootConstants, 1);
-        let (l, count) = (&list.list, values.len() as u32);
-        // SAFETY: the caller's.
+        let l = &list.list;
+        // SAFETY: the caller's; `first..first + count` lies within `values`.
         unsafe {
             if compute {
-                l.SetComputeRoot32BitConstants(param, count, values.as_ptr().cast(), 0);
+                l.SetComputeRoot32BitConstants(
+                    param,
+                    count as u32,
+                    values.as_ptr().add(first).cast(),
+                    first as u32,
+                );
             } else {
-                l.SetGraphicsRoot32BitConstants(param, count, values.as_ptr().cast(), 0);
+                l.SetGraphicsRoot32BitConstants(
+                    param,
+                    count as u32,
+                    values.as_ptr().add(first).cast(),
+                    first as u32,
+                );
             }
         }
     }

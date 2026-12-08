@@ -1661,17 +1661,27 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     if crate::cardzones::times() {
         lie(&queued);
     }
-    let copies: Vec<CopyUp> = queued
-        .iter()
-        .map(|q| CopyUp {
+    // Coalesce consecutive contiguous copies sharing the same upload buffer
+    // into a single CopyBufferRegion (ported from gamingwithhomie #1602).
+    let mut copies: Vec<CopyUp> = Vec::with_capacity(queued.len());
+    for q in &queued {
+        if let Some(prev) = copies.last_mut()
+            && prev.from == q.buffer
+            && prev.offset + prev.len == q.offset
+            && prev.at + prev.len == q.at
+        {
+            prev.len += q.len;
+            continue;
+        }
+        copies.push(CopyUp {
             class: CopyClass::Heap,
             to: buffer.clone(),
             from: q.buffer.clone(),
             offset: q.offset,
             at: q.at,
             len: q.len,
-        })
-        .collect();
+        });
+    }
     host.copy_send(number, &copies);
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
