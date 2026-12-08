@@ -1,6 +1,6 @@
 ﻿# larp-dilih changelog
 
-## 1.2.4 (not released yet)
+## 1.2.4 (2026-12-07)
 - **Frame generation on every NVIDIA card:** RTX 20/30 get FSR frame generation with DLSS upscaling (and Ray
   Reconstruction); GTX cards get FSR upscaling and frame generation. DLSS or Skodar frame generation chosen on a card
   that cannot run it (it needs an RTX 40/50) now gives FSR frame generation instead of none, in the game, the F10 menu
