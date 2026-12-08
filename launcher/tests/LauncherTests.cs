@@ -312,8 +312,8 @@ namespace Larp
                 "LARP_MEMORY_LINE=0|LARP_DRIVER_CACHE_PRESSURE_MB=0|LARP_CACHE_DIR=C:\\My Games\\x|reflex=boost");
             Same("env, further switches", Env(Stored("extra", "reflex=boost\n# no\nLARP_RESOLUTION = 1920x1080"), opts),
                 "LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=0 LARP_NO_VIGNETTE=1 LARP_REFLEX=boost LARP_RESOLUTION=1920x1080 LARP_SHARPEN_MODE=nis LARP_VIBRANCE=0");
-            Same("env, the other rows changed", Env(Stored("gradient", "off", "overlay", "off", "flare", "off", "dof", "off", "hdr", "on", "mfg_unlocker", "on", "fg_backend", "streamline", "movies", "all", "prompts", "keys", "cvv", "on", "resolution", "3440x1440", "vignette", "on"), opts),
-                "LARP_CVV=1 LARP_FG_BACKEND=streamline LARP_HDR=1 LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=1 LARP_NO_DOF=1 LARP_NO_LENS_FLARE=1 LARP_NO_SCREEN_GRADIENT=1 LARP_NO_SCREEN_OVERLAY=1 LARP_PROMPTS=keys LARP_SHARPEN_MODE=nis LARP_SKIP_BINK=all LARP_VIBRANCE=0");
+            Same("env, the other rows changed", Env(Stored("gradient", "off", "overlay", "off", "flare", "off", "dof", "off", "hdr", "on", "mfg_unlocker", "on", "fg_backend", "streamline", "movies", "all", "prompts", "keys", "resolution", "3440x1440", "vignette", "on"), opts),
+                "LARP_FG_BACKEND=streamline LARP_HDR=1 LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=1 LARP_NO_DOF=1 LARP_NO_LENS_FLARE=1 LARP_NO_SCREEN_GRADIENT=1 LARP_NO_SCREEN_OVERLAY=1 LARP_PROMPTS=keys LARP_SHARPEN_MODE=nis LARP_SKIP_BINK=all LARP_VIBRANCE=0");
             // The sensitivities are settings.ini's (the F10 menu changes them too), not variables.
             Same("env, the mouse rows", Env(Stored("mouse_mode", "stick", "mouse_sens", "2", "aim_sens", "0.5", "mouse_invert", "on", "vehicle_auto_center", "off", "melee_on_mouse1", "with_shoot", "native_input", "native"), opts),
                 "LARP_LUMASHARPEN=0 LARP_MELEE_ON_MOUSE1=with_shoot LARP_MFG_UNLOCKER=0 LARP_MOUSE_INVERT_Y=1 LARP_MOUSE_MODE=stick LARP_NATIVE_INPUT=1 LARP_NO_VIGNETTE=1 LARP_SHARPEN_MODE=nis LARP_VEHICLE_AUTO_CENTER=off LARP_VIBRANCE=0");

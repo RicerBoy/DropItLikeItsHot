@@ -66,6 +66,12 @@ pub const BREAKING: &[Breaking] = &[
         breaks: "the game on AMD cards: amdxc64 crashes compiling the breakable-glass prepass",
         evidence: "c4d9f9c4f (gamingwithhomie dfb445b01)",
     },
+    Breaking {
+        name: "LARP_CVV",
+        bad: &[],
+        breaks: "speed: NVIDIA CPU-visible VRAM is slower than Windows' GPU upload heaps (23.3 against 25.5 fps on an RTX 5080)",
+        evidence: "PERF-CM runs, 2026-12-03; removed as an option in 1.2.4 (owner)",
+    },
     // Not in 1.2.4 (perf/shader-overhead, d39461caf); here so they are held back the day they land.
     Breaking {
         name: "LARP_SHIFT_CLAMP",

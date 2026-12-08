@@ -1,6 +1,8 @@
 # larp-dilih changelog
 
 ## 1.2.4 (not released yet)
+- **NVIDIA CVV is no longer an option** (launcher, F10): it measured slower than Windows' GPU upload heaps (23.3 against
+  25.5 fps). `LARP_CVV` now needs `LARP_DEV=1`.
 - **Launcher: bring over from an older version**: unzip an update into a new folder and start its launcher; it
   offers to bring over the older folder's settings and saves (`data\`, copied), shaders (`cache\`, moved on the same
   drive, else copied with a progress bar) and your own `controls.ini`. Also on the Folders page. What it replaces is

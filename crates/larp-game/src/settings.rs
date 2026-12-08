@@ -703,16 +703,6 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_MOUSE_SENS_AIRCRAFT"),
     },
     Setting {
-        key: "nvapi_cvv",
-        page: Page::Picture,
-        label: "NVAPI CPU-Visible VRAM (CVV)",
-        about: "Opt-in NVIDIA NVAPI CPU-visible VRAM for NVIDIA GPUs with Resizable BAR / expanded BAR1 (> 256 MiB) when D3D12 GPU_UPLOAD is unavailable (e.g. RTX 20 Turing or Windows 10 / pre-24H2 RTX 30/40/50). Off by default; takes effect on next start.",
-        target: Target::NvapiCvv,
-        choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Start("host GPU upload buffers are chosen once at device startup"),
-        env: Some("LARP_CVV"),
-    },
-    Setting {
         key: "exit_game",
         page: Page::Picture,
         label: "Exit Game in the pause menu",

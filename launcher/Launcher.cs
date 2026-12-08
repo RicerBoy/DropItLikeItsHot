@@ -635,10 +635,6 @@ namespace Larp
                 new string[] { "off", "90%", "80%", "70%", "60%", "50%" },
                 new string[] { "Off", "90% of the card", "80% of the card", "70% of the card", "60% of the card", "50% of the card" },
                 "Keeps larp under a share of the card's own memory (its kept textures and pools), leaving room for OBS, a browser or a second program. Off: the budget Windows gives. The game's settings.ini keeps it, so the F10 menu shows and changes the same.") { Ini = "vram_limit" });
-            list.Add(new Opt(Group.Advanced, "cvv", "NVIDIA CVV", "off",
-                new string[] { "off", "on" },
-                new string[] { "Off", "On" },
-                "NVIDIA CPU-visible VRAM, for cards with Resizable BAR where Windows offers no GPU upload heaps (RTX 20; Windows 10 or before 24H2): larp maps card memory for the processor through NVAPI. Does nothing where those heaps are there or BAR1 is 256 MB.") { Env = "LARP_CVV", Sets = new string[] { null, "1" } });
             list.Add(new Opt(Group.FrameGen, "framegen_by", "Frame generator", "default",
                 new string[] { "default", "dlss", "fsr", "mvfg", "ditto", "skodar" },
                 new string[] { "Automatic", "NVIDIA DLSS", "AMD FSR", "MVFG", "Ditto", "Skodar" },

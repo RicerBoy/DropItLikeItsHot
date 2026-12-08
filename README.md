@@ -61,7 +61,7 @@ and starts `larp.exe run "<exe>" --console <console> --execute -- -skipToIIS`
 The main window has Play and what players change (resolution, display mode,
 HDR, upscaler and its quality, frame generation, frame rate cap, console,
 first person, the picture options and the game's screen effects); Advanced has
-the rest (HUD placement and scale, the performance panel's position and size, intro, movies, button prompts, NVIDIA CVV,
+the rest (HUD placement and scale, the performance panel's position and size, intro, movies, button prompts,
 frame generator, DLSS sharpener, priority, precompile, log, further switches,
 the cache, data and Streamline folders, the mouse and keyboard bindings, the
 precompile, shader heap and low-end buttons). A row is a list (its open list
@@ -422,7 +422,7 @@ firmware. `LARP_NO_ADVISOR=1` silences it. From cuddlyblanket/larp-frontier's `a
 
 ## NVIDIA CPU-visible VRAM
 
-`LARP_CVV=1` (launcher: NVIDIA CVV; by feng): where Windows offers no GPU upload
+`LARP_CVV=1` (developers only, with `LARP_DEV=1`; by feng; measured slower than GPU upload heaps, so no longer a launcher or F10 option): where Windows offers no GPU upload
 heaps (RTX 20; Windows 10 or before 24H2 on RTX 30/40/50), larp maps card memory
 for the processor through NVAPI's CPU-visible video memory, on a discrete NVIDIA
 card whose BAR1 is over 256 MB (Resizable BAR). Off by default; then `nvapi64.dll`
