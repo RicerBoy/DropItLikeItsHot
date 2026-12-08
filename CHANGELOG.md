@@ -1,6 +1,11 @@
 # larp-dilih changelog
 
 ## 1.2.4 (not released yet)
+- **NVIDIA: black, grey or flickering objects fixed.** Cars, signs, faces, terrain and trees that turned black or grey
+  or flashed on NVIDIA cards, more and more the longer you played, now keep their look. The driver handed some pixel
+  programs an older draw's values; larp now reads those values in a way the driver cannot get wrong (one extra read
+  per program, NVIDIA only). Shaders are translated once more on the first start. `LARP_NV_USER_ZERO=0` turns it off
+  for comparing. Ported from larpcity/larp#2811 by cafeoh, tests by PoPoGH (#3112).
 - **Heap ahead on by default** (`LARP_HEAP_AHEAD`, `0` turns it off): the next buffer heap is made on a worker
   before a pool runs out, not on a game thread at that moment. On the porch bench it won both interleaved pairs:
   33.3 against 31.7 fps on average, and about half the long frames (1.1 against 2.3 a minute).
