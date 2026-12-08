@@ -1348,7 +1348,7 @@ mod tests {
         ] {
             assert!(text.contains(line), "{line:?} not in\n{text}");
         }
-        // One line an action: F interacts on foot and gets in and out of vehicles.
+        // One line an action: E (and F) interacts on foot and gets in and out of vehicles.
         assert_eq!(text.matches("INPUT_ENTER =").count(), 1);
         // What is native the stand-in pad no longer presses; the rest it still does.
         assert!(keys(&b, Ctx::Foot, "jump").is_empty());
