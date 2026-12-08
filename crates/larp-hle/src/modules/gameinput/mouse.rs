@@ -62,7 +62,14 @@ static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 /// The window raw input was last registered for.
 static RAW_WINDOW: AtomicUsize = AtomicUsize::new(0);
-static SENS_BITS: AtomicU32 = AtomicU32::new(0);
+/// The mouse look's sensitivities as controls.ini gives them (`f32` bits): [look] the base
+/// (`sensitivity`, `LARP_MOUSE_SENS` over it), then the multipliers over it for aiming, vehicles
+/// (bicycles too) and aircraft (`aim_sensitivity`, `vehicle_sensitivity`, `aircraft_sensitivity`).
+static INI_SENS: [AtomicU32; 4] = [const { AtomicU32::new(0x3f80_0000) }; 4];
+/// The same from the settings file (the F10 menu's and the launcher's rows), which win; NaN: none.
+static SET_SENS: [AtomicU32; 4] = [const { AtomicU32::new(f32::NAN.to_bits()) }; 4];
+/// Which of them the situation of the last poll takes ([`sens_kind`]).
+static LOOK_KIND: AtomicUsize = AtomicUsize::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static WHEEL_INVERT: AtomicBool = AtomicBool::new(false);
 
@@ -137,6 +144,62 @@ fn release_buttons_let_go() {
     }
 }
 
+/// Sensitivity `i` (0 look, 1 aim, 2 vehicle, 3 aircraft): the settings file's, else controls.ini's.
+fn sens(i: usize) -> f32 {
+    let _ = load_config();
+    let set = f32::from_bits(SET_SENS[i].load(Ordering::Relaxed));
+    if set.is_finite() { set } else { f32::from_bits(INI_SENS[i].load(Ordering::Relaxed)) }
+}
+
+/// The sensitivity a situation's mouse look takes over the base: 1 aiming, 2 a vehicle or
+/// bicycle, 3 an aircraft, else 0 (the base alone).
+fn sens_kind(ctx: binds::Ctx) -> usize {
+    use binds::Ctx;
+    match ctx {
+        Ctx::Aim => 1,
+        Ctx::Vehicle | Ctx::Bicycle => 2,
+        Ctx::Aircraft => 3,
+        _ => 0,
+    }
+}
+
+/// The multiplier of the situation's own sensitivity (`crate::mouselook` turns the look by it):
+/// 1 on foot and wherever the keyboard and mouse of controls.ini are not in use.
+pub(crate) fn look_scale() -> f32 {
+    match LOOK_KIND.load(Ordering::Relaxed) {
+        0 => 1.0,
+        k => sens(k),
+    }
+}
+
+/// A mouse look sensitivity from the settings file (the F10 menu's look, aim, vehicle and
+/// aircraft rows, at once): `None` gives controls.ini's back. The look's base goes to the
+/// title's look hook only for controls.ini's keyboard and mouse (`bindings.ini` has its own).
+pub(crate) fn set_mouse_sens(kind: larp_game::settings::MouseSens, value: Option<f32>) {
+    use larp_game::settings::MouseSens;
+    let i = match kind {
+        MouseSens::Look => 0,
+        MouseSens::Aim => 1,
+        MouseSens::Vehicle => 2,
+        MouseSens::Aircraft => 3,
+    };
+    let v = value.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(f32::NAN);
+    SET_SENS[i].store(v.to_bits(), Ordering::Relaxed);
+    if i == 0 && mnk_enabled() && std::env::var_os("LARP_MNK_BINDINGS").is_none() {
+        crate::mouselook::set_sensitivity(crate::mouselook::DEFAULT_SENS * sens(0));
+    }
+}
+
+/// The native keyboard and mouse's bindings file made from controls.ini ([`native_bindings_text`]).
+static NATIVE_TEXT: OnceLock<String> = OnceLock::new();
+
+/// The native keyboard and mouse's bindings made from controls.ini (`crate::native::bindings_path`);
+/// `None` unless native input is on without `LARP_NATIVE_BINDINGS`.
+pub(crate) fn native_bindings_text() -> Option<String> {
+    let _ = load_config();
+    NATIVE_TEXT.get().cloned()
+}
+
 /// `controls.ini`'s `key = value` lines, read once with the bindings.
 static INI: OnceLock<HashMap<String, String>> = OnceLock::new();
 
@@ -166,7 +229,7 @@ pub(crate) fn direct_aim() -> Option<super::mnk::AimSettings> {
     }
     Some(super::mnk::AimSettings {
         native: true,
-        sensitivity: Some(crate::mouselook::DEFAULT_SENS * f32::from_bits(SENS_BITS.load(Ordering::Relaxed))),
+        sensitivity: Some(crate::mouselook::DEFAULT_SENS * sens(0)),
         invert_y: INVERT_Y.load(Ordering::Relaxed),
         menus: false,
     })
@@ -223,10 +286,25 @@ fn load_config() -> &'static Binds {
             || env("LARP_WHEEL_SCROLL_INVERT").is_ok_and(|v| v.trim() == "1"),
             |v| truthy(v),
         );
-        SENS_BITS.store(sens.to_bits(), Ordering::Relaxed);
+        INI_SENS[0].store(sens.to_bits(), Ordering::Relaxed);
+        for (i, name) in [(1, "aim_sensitivity"), (2, "vehicle_sensitivity"), (3, "aircraft_sensitivity")] {
+            let v = custom.get(name).and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && (0.05..=10.0).contains(v));
+            INI_SENS[i].store(v.unwrap_or(1.0).to_bits(), Ordering::Relaxed);
+        }
         INVERT_Y.store(invert_y, Ordering::Relaxed);
         WHEEL_INVERT.store(wheel_inv, Ordering::Relaxed);
-        let binds = Binds::from_text(&text);
+        let mut binds = Binds::from_text(&text);
+        // The launcher's row (the variable) over controls.ini, as the mouse rows.
+        let melee = env("LARP_MELEE_ON_MOUSE1").ok().or_else(|| custom.get("melee_on_mouse1").cloned());
+        if binds::melee_separate(melee.as_deref()) {
+            binds.separate_melee();
+            tracing::info!("controls.ini: melee_on_mouse1 = separate: Mouse1 shoots alone on foot");
+        }
+        // Native keyboard and mouse with no bindings file of the user's: one made from these
+        // bindings, which then leave the stand-in pad.
+        if crate::native::enabled() && std::env::var_os("LARP_NATIVE_BINDINGS").is_none() {
+            let _ = NATIVE_TEXT.set(binds.take_native());
+        }
         let _ = INI.set(custom);
         binds
     })
@@ -277,10 +355,10 @@ fn bound_keys_of(b: &Binds) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
 static MOUSE_IS_STICK: AtomicBool = AtomicBool::new(false);
 
 /// The situation the title is in, as far as it can be read (`binds::Ctx`): its menus,
-/// pause and map; the weapon wheel; driving or flying (`crate::vehicle::seat_kind`);
-/// else on foot. Not told apart: the phone, a bicycle (driving), swimming and a
-/// parachute (on foot). Without the look hook (another build, `mouse_mode = stick`):
-/// unknown, on foot with the menus' keys.
+/// pause and map; the weapon wheel; driving, flying or cycling (`crate::vehicle::seat_kind`);
+/// else on foot. Not told apart (no signal for them in our code or the forks'): the phone,
+/// swimming and a parachute (on foot). Without the look hook (another build,
+/// `mouse_mode = stick`): unknown, on foot with the menus' keys.
 fn world_context() -> binds::Ctx {
     use binds::Ctx;
     static SAID: std::sync::Once = std::sync::Once::new();
@@ -292,7 +370,7 @@ fn world_context() -> binds::Ctx {
     }
     SAID.call_once(|| {
         tracing::info!(
-            "controls.ini: situations read: menus and map, weapon wheel, driving, flying, on foot, aiming (RMB); not told apart: phone ([foot]), bicycle ([vehicle]), swimming and parachute ([foot]); [minigame] by its mini_game key"
+            "controls.ini: situations read: menus and map, weapon wheel, driving, flying, cycling, on foot, aiming (RMB); not told apart: phone, swimming and parachute ([foot]); [minigame] by its mini_game key"
         )
     });
     if crate::mouselook::menu_or_paused().is_some() {
@@ -300,9 +378,11 @@ fn world_context() -> binds::Ctx {
     } else if crate::mouselook::radial_wheel_active() {
         Ctx::TabMenu
     } else {
+        use crate::vehicle::Seat;
         match crate::vehicle::seat_kind() {
-            Some(true) => Ctx::Aircraft,
-            Some(false) => Ctx::Vehicle,
+            Some(Seat::Aircraft) => Ctx::Aircraft,
+            Some(Seat::Bicycle) => Ctx::Bicycle,
+            Some(Seat::Vehicle) => Ctx::Vehicle,
             None => Ctx::Foot,
         }
     }
@@ -320,7 +400,7 @@ fn mouse_bit(vk: u8) -> Option<u32> {
     }
 }
 
-pub(super) fn mouse_captured() -> bool {
+pub(crate) fn mouse_captured() -> bool {
     CAPTURED.load(Ordering::Relaxed)
 }
 
@@ -509,8 +589,14 @@ pub(super) fn handle_window_message(
         wm::WM_MBUTTONUP => _ = MOUSE_BUTTONS.fetch_and(!MB_MIDDLE, Ordering::Relaxed),
         wm::WM_XBUTTONDOWN => button_down(x_bit()),
         wm::WM_XBUTTONUP => _ = MOUSE_BUTTONS.fetch_and(!x_bit(), Ordering::Relaxed),
+        wm::WM_MOUSEWHEEL if crate::native::enabled() && !CAPTURED.load(Ordering::Relaxed) => {
+            crate::native::on_wheel(i32::from((wparam >> 16) as u16 as i16));
+        }
         wm::WM_MOUSEWHEEL if CAPTURED.load(Ordering::Relaxed) => {
             let delta = i32::from((wparam >> 16) as u16 as i16);
+            if crate::native::enabled() {
+                crate::native::on_wheel(delta);
+            }
             let signed = if WHEEL_INVERT.load(Ordering::Relaxed) {
                 -delta
             } else {
@@ -541,6 +627,9 @@ pub(super) fn handle_window_message(
                 if raw.header.dwType == RIM_TYPEMOUSE {
                     // SAFETY: a mouse's input.
                     let m = unsafe { &raw.data.mouse };
+                    if (m.usFlags & 1) == 0 && crate::native::enabled() {
+                        crate::native::on_raw_motion(m.lLastX, m.lLastY, true);
+                    }
                     // Relative motion only: the title's look takes it 1:1 where it can
                     // (Alt held keeps it on the stick, for mini-games that read the stick).
                     if (m.usFlags & 1) == 0
@@ -556,6 +645,48 @@ pub(super) fn handle_window_message(
     }
     false
 }
+
+/// A notch is `WHEEL_DELTA` (120) of the wheel; a high-resolution wheel sends parts of one.
+const WHEEL_NOTCH: i32 = 120;
+/// Presses from notches that came together at most: a free-spinning wheel does not press for
+/// seconds after.
+const WHEEL_QUEUED: i32 = 3;
+/// A notch every this long at most (µs): a notch holds its pad input 100 ms (`binds`), and
+/// the title must see it let go before the next.
+const WHEEL_GAP_US: u64 = 150_000;
+
+/// The wheel's travel into notches, one a press: parts of a notch add up, notches that come
+/// together (a fast spin, a poll that took long) wait their turn instead of merging into one.
+#[derive(Debug, Default)]
+struct WheelSteps {
+    rest: i32,
+    queued: i32,
+    next_at: u64,
+}
+
+impl WheelSteps {
+    /// The wheel's travel `delta` since the last poll at `now` (µs): the notch pressed now
+    /// (1 up, -1 down, 0 none).
+    fn step(&mut self, delta: i32, now: u64) -> i32 {
+        self.rest += delta;
+        let whole = self.rest / WHEEL_NOTCH;
+        self.rest -= whole * WHEEL_NOTCH;
+        // Turned the other way: what waited is dropped.
+        if whole != 0 && self.queued != 0 && whole.signum() != self.queued.signum() {
+            self.queued = 0;
+        }
+        self.queued = (self.queued + whole).clamp(-WHEEL_QUEUED, WHEEL_QUEUED);
+        if self.queued == 0 || now < self.next_at {
+            return 0;
+        }
+        let dir = self.queued.signum();
+        self.queued -= dir;
+        self.next_at = now + WHEEL_GAP_US;
+        dir
+    }
+}
+
+static WHEEL_STEPS: std::sync::Mutex<WheelSteps> = std::sync::Mutex::new(WheelSteps { rest: 0, queued: 0, next_at: 0 });
 
 /// Alt is held: the mouse is the right stick meanwhile (after gamingwithhomie/larp 449414335's
 /// `right_stick_mouse`, by greedtv92: lock picking, car jacking, fishing).
@@ -575,7 +706,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else {
         0
     };
-    let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
+    let wheel = WHEEL_STEPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .step(WHEEL_ACCUM.swap(0, Ordering::Relaxed), super::now());
     // Shift, Ctrl and Alt also by side (0xA0..0xA5), as devices report them.
     let sides = |vk: u8| match vk {
         0x10 => [0x10, 0xA0, 0xA1],
@@ -591,13 +725,14 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let pressed = {
         let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let ctx = state.ctx(cfg.context(world_context(), held));
+        LOOK_KIND.store(sens_kind(ctx), Ordering::Relaxed);
         MOUSE_IS_STICK.store(cfg.mouse_mode(ctx) != binds::MouseMode::Camera, Ordering::Relaxed);
         state.step(cfg, ctx, held, notch, std::time::Instant::now())
     };
 
     let dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
     let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
-    let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed)).max(0.05);
+    let sens = (sens(0) * look_scale()).max(0.05);
     // Raw mouse counts per poll to [-1, 1] stick deflection.
     let scale = 0.045 * sens * cfg.stick_speed;
     let mut rx = (dx * scale).clamp(-1.0, 1.0);
@@ -616,7 +751,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         ry = pressed.right[1];
     }
 
-    PadState {
+    let pad = PadState {
         buttons: pressed.buttons,
         left_trigger: pressed.left_trigger,
         right_trigger: pressed.right_trigger,
@@ -624,7 +759,26 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         left_y: pressed.left[1],
         right_x: rx,
         right_y: ry,
+    };
+    if crate::native::enabled() { without_native(pad, crate::native::NATIVE_BUTTONS.load(Ordering::Relaxed)) } else { pad }
+}
+
+/// The stand-in pad leaves out what the native keyboard and mouse bind (`crate::native`'s
+/// `NATIVE_BUTTONS`: pad buttons, and its bits for the triggers and the left stick), so no key
+/// does a thing twice.
+fn without_native(mut pad: PadState, native: u32) -> PadState {
+    use crate::native::{NATIVE_LEFT_STICK, NATIVE_LT, NATIVE_RT};
+    pad.buttons &= !(native & 0xFFFF);
+    if native & NATIVE_LT != 0 {
+        pad.left_trigger = 0.0;
     }
+    if native & NATIVE_RT != 0 {
+        pad.right_trigger = 0.0;
+    }
+    if native & NATIVE_LEFT_STICK != 0 {
+        (pad.left_x, pad.left_y) = (0.0, 0.0);
+    }
+    pad
 }
 
 #[cfg(test)]
@@ -638,14 +792,14 @@ mod tests {
         // [general] and [foot] first, then [vehicle] and [menu].
         let b = Binds::from_text("");
         assert_eq!(of(&b, C::RightTrigger), Some(vec![0x01, b'W', b'C']));
-        assert_eq!(of(&b, C::LeftShoulder), Some(vec![0x09, b'R', b'Q', 0x05]));
+        assert_eq!(of(&b, C::LeftShoulder), Some(vec![0x09, b'X', b'Q', 0x05]));
         assert_eq!(of(&b, C::X), Some(vec![0x20, b'X']));
         assert_eq!(of(&b, C::LeftStickUp), Some(vec![b'W']));
         let b = Binds::from_text("melee = Mouse4
 shoot_key = Mouse5
 ");
-        assert_eq!(of(&b, C::B), Some(vec![0x05, b'R', b'V', 0x1B, 0x08, 0x02]));
-        assert_eq!(of(&b, C::LeftShoulder), Some(vec![0x09, b'R', b'Q', 0x05]));
+        assert_eq!(of(&b, C::B), Some(vec![0x05, b'R', b'V', b'L', 0x11, 0x1B, 0x08, 0x02]));
+        assert_eq!(of(&b, C::LeftShoulder), Some(vec![0x09, b'X', b'Q', 0x05]));
         assert_eq!(of(&b, C::RightTrigger), Some(vec![0x06, b'W', b'C']));
     }
 
@@ -682,6 +836,62 @@ shoot_key = Mouse5
         assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTLEFT as isize, true));
         assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCLIENT as isize, false));
         assert!(!should_hide_pad_cursor(wm::WM_MOUSEMOVE, wm::HTCLIENT as isize, true));
+    }
+
+    #[test]
+    fn the_stand_in_pad_leaves_out_what_is_native() {
+        use crate::native::{NATIVE_LEFT_STICK, NATIVE_RT};
+        let pad = PadState { buttons: A | X, left_trigger: 1.0, right_trigger: 1.0, left_x: 1.0, left_y: -1.0, right_x: 0.5, right_y: 0.0 };
+        let out = without_native(pad, X | NATIVE_RT | NATIVE_LEFT_STICK);
+        assert_eq!((out.buttons, out.left_trigger, out.right_trigger), (A, 1.0, 0.0));
+        assert_eq!((out.left_x, out.left_y, out.right_x), (0.0, 0.0, 0.5));
+        assert_eq!(without_native(pad, 0), pad);
+    }
+
+    #[test]
+    fn wheel_notches_one_a_press() {
+        let mut w = WheelSteps::default();
+        let ms = |n: u64| 1_000_000 + n * 1000;
+        // A notch presses at once.
+        assert_eq!(w.step(120, ms(0)), 1);
+        // A high-resolution wheel's parts add up to one.
+        assert_eq!(w.step(40, ms(200)), 0);
+        assert_eq!(w.step(40, ms(210)), 0);
+        assert_eq!(w.step(40, ms(220)), 1);
+        // Five notches in one poll: three presses (the rest dropped), 150 ms apart.
+        assert_eq!(w.step(600, ms(400)), 1);
+        assert_eq!(w.step(0, ms(450)), 0);
+        assert_eq!(w.step(0, ms(550)), 1);
+        assert_eq!(w.step(0, ms(700)), 1);
+        assert_eq!(w.step(0, ms(850)), 0);
+        // Turned the other way: what waited is dropped.
+        assert_eq!(w.step(360, ms(1100)), 1);
+        assert_eq!(w.step(-120, ms(1150)), 0);
+        assert_eq!(w.step(0, ms(1250)), -1);
+        assert_eq!(w.step(0, ms(1400)), 0);
+    }
+
+    #[test]
+    fn each_situation_takes_its_sensitivity() {
+        use binds::Ctx;
+        assert_eq!(sens_kind(Ctx::Foot), 0);
+        assert_eq!(sens_kind(Ctx::Menu), 0);
+        assert_eq!(sens_kind(Ctx::Aim), 1);
+        assert_eq!(sens_kind(Ctx::Vehicle), 2);
+        assert_eq!(sens_kind(Ctx::Bicycle), 2);
+        assert_eq!(sens_kind(Ctx::Aircraft), 3);
+        // The settings file's wins over controls.ini's; none gives it back.
+        let _ = load_config();
+        INI_SENS[1].store(0.5f32.to_bits(), Ordering::Relaxed);
+        assert_eq!(sens(1), 0.5);
+        set_mouse_sens(larp_game::settings::MouseSens::Aim, Some(1.5));
+        assert_eq!(sens(1), 1.5);
+        LOOK_KIND.store(1, Ordering::Relaxed);
+        assert_eq!(look_scale(), 1.5);
+        set_mouse_sens(larp_game::settings::MouseSens::Aim, None);
+        assert_eq!(look_scale(), 0.5);
+        LOOK_KIND.store(0, Ordering::Relaxed);
+        assert_eq!(look_scale(), 1.0);
     }
 
     #[test]

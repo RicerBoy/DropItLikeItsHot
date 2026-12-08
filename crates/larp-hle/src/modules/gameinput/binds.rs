@@ -159,22 +159,35 @@ const fn rs(d: Dir) -> Out {
 }
 use Dir::{Down as Dn, Left as Lf, Right as Rt, Up};
 
-// Pad inputs marked "assumed" are the usual Rockstar pad layout's (GTA V), not yet
-// seen in this game; `pad_*` (in [general]) binds any pad input directly.
+// The pad side follows the game's Classic control scheme (Settings > Controls), as
+// larp-frontier's classic.ini: run A, jump X, crouch L3, melee B. Where a comment names
+// "the game's actions", the pad input is that action's in ShirkNeko1/larp's
+// `keymap_default.tsv` (made from the title's own control data, build 1.0.2.1; its
+// Default scheme, whose D-pad, shoulders, triggers and vehicle buttons this layout
+// shares). "Assumed": no source yet. `pad_*` (in [general]) binds any pad input directly.
 const GENERAL: &[Action] = &[
     a(&["pause", "menu", "start"], P(MENU)),
     a(&["map", "view"], P(VIEW)),
-    a(&["holster"], Nothing),
     a(&["weapon_menu", "weapon_wheel"], P(LEFT_SHOULDER)),
+    // LB tapped holsters, held opens the wheel: larp-frontier's README, larpcity's
+    // Classic PC test; the game's actions VEH_ / PARACHUTE_TOGGLE_HOLSTER are LB.
+    // After the wheel, so LB's key-cap prompt stays Tab.
+    a(&["holster"], P(LEFT_SHOULDER)),
     // Tapped: the phone; held: its waink (the same pad button).
     a(&["phone"], P(UP)),
     a(&["waink"], P(UP)),
-    a(&["objective"], Nothing),
+    // D-pad Down tapped, held the partner menu (larp-frontier's README; the game's
+    // MAINTAIN_RADAR_MODE).
+    a(&["objective"], P(DOWN)),
+    // No pad input known (none in the game's actions or the forks'): presses nothing.
     a(&["quick_nav"], Nothing),
-    a(&["radio"], P(LEFT)),               // assumed: D-pad Left
-    a(&["radio_menu"], P(LEFT_SHOULDER)), // assumed: LB held
-    a(&["detonate"], P(LEFT)),            // assumed: D-pad Left
-    a(&["partner_menu"], P(DOWN)),        // assumed: D-pad Down held
+    // The game's ON_FOOT_RADIO_ON_OFF, VEH_RADIO_ON_OFF and VEH_OPEN_VEHICLE_MENU:
+    // D-pad Left (larpcity's radio / vehicle menu key, #1207 by Kadir Ates).
+    a(&["radio"], P(LEFT)),
+    a(&["radio_menu"], P(LEFT)),
+    // The game's DETONATE: D-pad Right (larp-frontier's README too).
+    a(&["detonate"], P(RIGHT)),
+    a(&["partner_menu"], P(DOWN)),
     a(&["look_behind"], P(RIGHT_STICK)),
     a(&["focus"], P(LEFT_STICK | RIGHT_STICK)),
     a(&["look_up", "rs_up"], rs(Up)),
@@ -212,14 +225,16 @@ const FOOT: &[Action] = &[
     a(&["cover"], P(RIGHT_SHOULDER)),
     // Older names, from before sections.
     a(&["horn"], P(LEFT_STICK)),
-    a(&["headlights"], P(RIGHT)),
+    a(&["headlights"], P(B)),
 ];
 const AIM: &[Action] = &[
-    a(&["scope_in"], P(UP)),                    // assumed: D-pad Up
-    a(&["scope_out"], P(DOWN)),                 // assumed: D-pad Down
-    a(&["target_left"], rs(Lf)),                // assumed: a right-stick flick
-    a(&["target_right"], rs(Rt)),               // assumed
-    a(&["switch_shoulder"], P(RIGHT_SHOULDER)), // assumed
+    // The game's SNIPER_ZOOM_IN / _OUT_SECONDARY (modeape's LARP_SCROLL_SCOPE_ZOOM too).
+    a(&["scope_in"], P(UP)),
+    a(&["scope_out"], P(DOWN)),
+    a(&["target_left"], rs(Lf)),  // assumed: a right-stick flick
+    a(&["target_right"], rs(Rt)), // assumed
+    // The game's SWITCH_SHOULDER: D-pad Left (RB, before, is cover).
+    a(&["switch_shoulder"], P(LEFT)),
 ];
 const VEHICLE: &[Action] = &[
     a(&["accelerate"], RT),
@@ -229,14 +244,16 @@ const VEHICLE: &[Action] = &[
     a(&["lean_forward"], ls(Up)),
     a(&["lean_back"], ls(Dn)),
     a(&["handbrake"], P(A)),
-    a(&["horn"], P(LEFT_STICK)), // assumed: L3
+    a(&["horn"], P(LEFT_STICK)), // the game's VEH_HORN
     a(&["enter_exit"], P(Y)),
     // GTA VI's vehicle layout: fire RB (larp-frontier's and Darner's vehicle keys).
     a(&["shoot"], P(RIGHT_SHOULDER)),
     a(&["melee"], P(B)),
     a(&["look_behind"], P(RIGHT_STICK)),
-    a(&["headlights"], P(RIGHT)), // assumed: D-pad Right
-    a(&["duck"], Nothing),
+    // B tapped: the game's VEH_HEADLIGHT_NEXT, held VEH_DUCK. Night6767's native-truekeys
+    // found in play that VEH_HEADLIGHT (D-pad Right) does not switch the headlights.
+    a(&["headlights"], P(B)),
+    a(&["duck"], P(B)),
 ];
 const PHONE: &[Action] = &[
     a(&["close"], P(B)),
@@ -256,14 +273,18 @@ const TAB_MENU: &[Action] = &[
     a(&["select"], P(A)),
     a(&["use_first"], P(X)),
     a(&["use_second"], P(Y)),
-    a(&["wear_other"], Nothing),
+    // Assumed: LT, what the game's PC layout gives the right mouse button in the wheel
+    // (HUD_QUICK_SELECT_PREV_ITEM).
+    a(&["wear_other"], LT),
     a(&["up"], P(UP)),
     a(&["down"], P(DOWN)),
     a(&["prev_page"], P(LEFT)),
     a(&["next_page"], P(RIGHT)),
     a(&["info_page"], P(RIGHT_STICK)),
-    a(&["category_prev"], P(LEFT)),  // assumed
-    a(&["category_next"], P(RIGHT)), // assumed
+    // The game's RADIAL_MENU_SLOT_NAV_PREV / _NEXT (LT / RT), which its PC layout puts
+    // on the mouse wheel.
+    a(&["category_prev"], LT),
+    a(&["category_next"], RT),
     a(&["back"], P(B)),
 ];
 const AIRCRAFT: &[Action] = &[
@@ -277,7 +298,8 @@ const AIRCRAFT: &[Action] = &[
     a(&["pitch_up"], ls(Dn)),
     a(&["roll_left"], ls(Lf)),
     a(&["roll_right"], ls(Rt)),
-    a(&["undercarriage"], P(LEFT_STICK)), // assumed: L3
+    // L3: larpcity's flight_gear (#1458 by Kadir Ates, after upstream PRs #482 / #794).
+    a(&["undercarriage"], P(LEFT_STICK)),
     a(&["exit"], P(Y)),
     a(&["shoot"], P(RIGHT_SHOULDER)),
     a(&["look_behind"], P(RIGHT_STICK)),
@@ -290,7 +312,7 @@ const BICYCLE: &[Action] = &[
     a(&["lean_forward"], ls(Up)),
     a(&["lean_back"], ls(Dn)),
     a(&["sprint"], P(A)),
-    a(&["bunnyhop"], P(X)),
+    a(&["bunnyhop"], P(X)), // assumed (the game's Default scheme: B)
     a(&["bell"], P(LEFT_STICK)),
     a(&["dismount"], P(Y)),
     a(&["shoot"], P(RIGHT_SHOULDER)),
@@ -315,11 +337,12 @@ const PARACHUTE: &[Action] = &[
     a(&["turn_back"], ls(Dn)),
     a(&["turn_left"], ls(Lf)),
     a(&["turn_right"], ls(Rt)),
-    a(&["open"], P(X)),
+    // The game's PARACHUTE_DEPLOY, _DETACH, _BRAKE_LEFT / _RIGHT and _ATTACK.
+    a(&["open"], P(A)),
     a(&["detach"], P(Y)),
-    a(&["brake_left"], P(LEFT_SHOULDER)),
-    a(&["brake_right"], P(RIGHT_SHOULDER)),
-    a(&["shoot"], RT),
+    a(&["brake_left"], LT),
+    a(&["brake_right"], RT),
+    a(&["shoot"], P(RIGHT_SHOULDER)),
     a(&["look_behind"], P(RIGHT_STICK)),
 ];
 const MINIGAME: &[Action] = &[
@@ -370,6 +393,105 @@ const MENU_KEYS: &[Action] = &[
     a(&["menu"], P(MENU)),
 ];
 
+/// What a binding is to the native keyboard and mouse (`crate::native_input`, Night6767's
+/// native-truekeys, `LARP_NATIVE_INPUT=1`), in its bindings file's words: a pad line (the keys
+/// added wherever the game reads that pad input: the movement keys and the mouse's triggers), or
+/// the game's actions by name (`clear`: the pad line's keys taken off them first, as
+/// native-truekeys' own file does for the actions on the triggers).
+enum Native {
+    Pad(&'static str),
+    Act(&'static [&'static str]),
+    Clear(&'static [&'static str]),
+}
+
+/// The keymap's actions the native keyboard and mouse take over (names and layout from
+/// native-truekeys' `native-bindings.ini`, which its author tested in play on this build); the
+/// rest (tap, long and toggle keys among them: crouch and rest, holster, the radio, menus,
+/// minigames) stay the stand-in pad's.
+const NATIVE: &[(Ctx, &str, Native)] = {
+    use Ctx::*;
+    use Native::{Act, Clear, Pad};
+    &[
+        (Foot, "move_forward", Pad("MoveUp")),
+        (Foot, "move_back", Pad("MoveDown")),
+        (Foot, "move_left", Pad("MoveLeft")),
+        (Foot, "move_right", Pad("MoveRight")),
+        (Foot, "shoot", Pad("RT")),
+        (Foot, "aim", Pad("LT")),
+        (Foot, "jump", Act(&["INPUT_JUMP"])),
+        (Foot, "run", Act(&["INPUT_SPRINT"])),
+        (Foot, "interact", Act(&["INPUT_ENTER"])),
+        (Foot, "reload", Act(&["INPUT_RELOAD"])),
+        (Foot, "cover", Act(&["INPUT_COVER"])),
+        (Foot, "melee", Act(&["INPUT_MELEE_ATTACK", "INPUT_MELEE_ATTACK_LIGHT", "INPUT_MELEE_ATTACK_HEAVY"])),
+        (General, "look_behind", Act(&["INPUT_LOOK_BEHIND"])),
+        (General, "map", Act(&["INPUT_MAP"])),
+        (General, "phone", Act(&["INPUT_PHONE"])),
+        (General, "waink", Act(&["INPUT_PHONE"])),
+        (General, "weapon_menu", Act(&["INPUT_OPEN_WHEEL_MENU"])),
+        (General, "detonate", Act(&["INPUT_DETONATE"])),
+        (Aim, "switch_shoulder", Act(&["INPUT_SWITCH_SHOULDER"])),
+        (Vehicle, "accelerate", Clear(&["INPUT_VEH_ACCELERATE", "INPUT_VEH_CAR_ACCELERATE", "INPUT_VEH_BOAT_ACCELERATE"])),
+        (Vehicle, "brake", Clear(&["INPUT_VEH_BRAKE", "INPUT_VEH_CAR_BRAKE", "INPUT_VEH_BOAT_BRAKE"])),
+        (Vehicle, "shoot", Clear(&["INPUT_VEH_ATTACK", "INPUT_VEH_CAR_ATTACK"])),
+        (Vehicle, "handbrake", Act(&["INPUT_VEH_HANDBRAKE"])),
+        (Vehicle, "horn", Act(&["INPUT_VEH_HORN"])),
+        (Vehicle, "headlights", Act(&["INPUT_VEH_HEADLIGHT_NEXT"])),
+        (Vehicle, "duck", Act(&["INPUT_VEH_DUCK"])),
+        (Vehicle, "enter_exit", Act(&["INPUT_ENTER"])),
+        (Aircraft, "throttle_up", Clear(&["INPUT_VEH_FLY_THROTTLE_UP", "INPUT_VEH_PLANE_THROTTLE_UP"])),
+        (Aircraft, "throttle_down", Clear(&["INPUT_VEH_FLY_THROTTLE_DOWN", "INPUT_VEH_PLANE_THROTTLE_DOWN"])),
+        (Aircraft, "yaw_left", Clear(&["INPUT_VEH_FLY_YAW_LEFT", "INPUT_VEH_PLANE_YAW_LEFT"])),
+        (Aircraft, "yaw_right", Clear(&["INPUT_VEH_FLY_YAW_RIGHT", "INPUT_VEH_PLANE_YAW_RIGHT"])),
+        (Aircraft, "shoot", Clear(&["INPUT_VEH_FLY_ATTACK", "INPUT_VEH_PLANE_ATTACK"])),
+        (Parachute, "open", Act(&["INPUT_PARACHUTE_DEPLOY"])),
+        (Parachute, "detach", Clear(&["INPUT_PARACHUTE_DETACH"])),
+        (Parachute, "brake_left", Clear(&["INPUT_PARACHUTE_BRAKE_LEFT"])),
+        (Parachute, "brake_right", Clear(&["INPUT_PARACHUTE_BRAKE_RIGHT"])),
+        (Swim, "dive", Clear(&["INPUT_DIVE"])),
+        (Bicycle, "pedal", Clear(&["INPUT_VEH_PUSHBIKE_PEDAL_ALT"])),
+        (Bicycle, "brake", Clear(&["INPUT_VEH_PUSHBIKE_FRONT_BRAKE"])),
+    ]
+};
+
+/// The aircraft's pitch and roll as the native file's per-action stick axes (plus: stick
+/// down / right, minus: up / left), from [aircraft]'s pitch and roll keys.
+const NATIVE_AXES: &[(&str, &str, &[&str])] = &[
+    ("pitch_up", "pitch_down", &["VEH_FLY_PITCH_UD", "VEH_FLY_PITCH_UP_ONLY", "VEH_FLY_PITCH_DOWN_ONLY", "VEH_PLANE_PITCH_UD", "VEH_PLANE_PITCH_UP_ONLY", "VEH_PLANE_PITCH_DOWN_ONLY"]),
+    ("roll_right", "roll_left", &["VEH_FLY_ROLL_LR", "VEH_FLY_ROLL_LEFT_ONLY", "VEH_FLY_ROLL_RIGHT_ONLY", "VEH_PLANE_ROLL_LR", "VEH_PLANE_ROLL_LEFT_ONLY", "VEH_PLANE_ROLL_RIGHT_ONLY"]),
+];
+
+/// A key as the native bindings file names it; `None` for a combination (it has none).
+fn native_key(k: Key) -> Option<String> {
+    if k.with != 0 {
+        return None;
+    }
+    Some(match k.vk {
+        b'A'..=b'Z' | b'0'..=b'9' => (k.vk as char).to_string(),
+        0x60..=0x69 => format!("Numpad{}", k.vk - 0x60),
+        0x01 => "Mouse1".into(),
+        0x02 => "Mouse2".into(),
+        0x04 => "Mouse3".into(),
+        0x05 => "Mouse4".into(),
+        0x06 => "Mouse5".into(),
+        WHEEL_UP => "WheelUp".into(),
+        WHEEL_DOWN => "WheelDown".into(),
+        0x08 => "Backspace".into(),
+        0x09 => "Tab".into(),
+        0x0D => "Enter".into(),
+        0x10 => "Shift".into(),
+        0x11 => "Ctrl".into(),
+        0x12 => "Alt".into(),
+        0x1B => "Esc".into(),
+        0x20 => "Space".into(),
+        0x25 => "Left".into(),
+        0x26 => "Up".into(),
+        0x27 => "Right".into(),
+        0x28 => "Down".into(),
+        vk => format!("0x{vk:02X}"),
+    })
+}
+
 fn actions(ctx: Ctx) -> &'static [Action] {
     match ctx {
         Ctx::General => GENERAL,
@@ -399,6 +521,8 @@ pub(super) struct Key {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Bind {
     pub(super) ctx: Ctx,
+    /// The action's name in the file (its first).
+    pub(super) name: &'static str,
     pub(super) keys: Vec<Key>,
     pub(super) mode: Mode,
     pub(super) out: Out,
@@ -567,7 +691,24 @@ const SETTINGS: &[&str] = &[
     "stick_speed",
     "vehicle_auto_center",
     "keyboard_driving",
+    "melee_on_mouse1",
+    "aim_sensitivity",
+    "vehicle_sensitivity",
+    "aircraft_sensitivity",
 ];
+
+/// `melee_on_mouse1` (`LARP_MELEE_ON_MOUSE1`): `separate` (true) or `with_shoot`, the
+/// default (the owner's keymap: a left click on foot is melee and shoot together).
+pub(super) fn melee_separate(value: Option<&str>) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("separate") => true,
+        None | Some("" | "with_shoot") => false,
+        Some(other) => {
+            tracing::warn!("controls.ini: melee_on_mouse1 = {other}: not with_shoot or separate; with_shoot");
+            false
+        }
+    }
+}
 
 impl Binds {
     /// The keymap's bindings, with `controls.ini`'s text `custom` over them (`""`:
@@ -629,7 +770,10 @@ impl Binds {
                 }
                 let values = value(&user, ctx, action.names);
                 if values.is_empty() {
-                    table.push((Bind { ctx, keys: default_keys, mode: default_mode.unwrap_or(Mode::Held), out: action.out }, false));
+                    table.push((
+                        Bind { ctx, name: action.names[0], keys: default_keys, mode: default_mode.unwrap_or(Mode::Held), out: action.out },
+                        false,
+                    ));
                     continue;
                 }
                 let mut keys: Vec<Key> = Vec::new();
@@ -648,7 +792,7 @@ impl Binds {
                 if matches!(action.out, LT | RT) && !keys.iter().any(|k| is_mouse(k.vk)) {
                     keys.extend(default_keys.into_iter().filter(|k| is_mouse(k.vk)));
                 }
-                table.push((Bind { ctx, keys, mode: mode.or(default_mode).unwrap_or(Mode::Held), out: action.out }, true));
+                table.push((Bind { ctx, name: action.names[0], keys, mode: mode.or(default_mode).unwrap_or(Mode::Held), out: action.out }, true));
             }
             for (mut bind, from_file) in table {
                 if !from_file {
@@ -680,6 +824,68 @@ impl Binds {
             mouse.insert(ctx, mode);
         }
         (Binds { list, long: Duration::from_millis(long), mouse, stick_speed }, problems)
+    }
+
+    /// `melee_on_mouse1 = separate`: [foot]'s melee lets Mouse1 go (left to shoot), on its
+    /// other keys (the keymap's V), or on F if it had no other.
+    pub(super) fn separate_melee(&mut self) {
+        let mouse1 = Key { vk: 0x01, with: 0 };
+        for b in self.list.iter_mut().filter(|b| b.ctx == Ctx::Foot && b.name == "melee") {
+            b.keys.retain(|k| *k != mouse1);
+            if b.keys.is_empty() {
+                b.keys.push(Key { vk: b'F', with: 0 });
+            }
+        }
+    }
+
+    /// The native keyboard and mouse's bindings file for these bindings ([`NATIVE`]), and the
+    /// bindings taken over left without keys here (the stand-in pad no longer presses them).
+    pub(super) fn take_native(&mut self) -> String {
+        let names = |keys: &[Key]| keys.iter().filter_map(|&k| native_key(k)).collect::<Vec<_>>();
+        let mut out = String::from(
+            "# Made by larp from controls.ini for the native keyboard and mouse (LARP_NATIVE_INPUT=1).\n\
+             # Set LARP_NATIVE_BINDINGS to a file of your own to use that instead.\n",
+        );
+        // The game's actions in the table's order, each with its keys (several bindings may name one).
+        let mut acts: Vec<(&str, bool, Vec<String>)> = Vec::new();
+        for (ctx, name, native) in NATIVE {
+            let Some(b) = self.list.iter_mut().find(|b| b.ctx == *ctx && b.name == *name) else { continue };
+            let keys = names(&b.keys);
+            if keys.is_empty() {
+                continue;
+            }
+            match native {
+                Native::Pad(pad) => {
+                    // The stick's lines take one key each.
+                    let keys = if pad.starts_with("Move") { &keys[..1] } else { &keys[..] };
+                    out.push_str(&format!("{pad} = {}\n", keys.join(", ")));
+                }
+                Native::Act(inputs) | Native::Clear(inputs) => {
+                    let clear = matches!(native, Native::Clear(_));
+                    for input in *inputs {
+                        match acts.iter_mut().find(|a| a.0 == *input) {
+                            Some(a) => a.2.extend(keys.iter().filter(|k| !a.2.contains(k)).cloned().collect::<Vec<_>>()),
+                            None => acts.push((input, clear, keys.clone())),
+                        }
+                    }
+                }
+            }
+            b.keys.retain(|k| native_key(*k).is_none());
+        }
+        for (input, clear, keys) in acts {
+            out.push_str(&format!("{input} = {}{}\n", if clear { "none, " } else { "" }, keys.join(", ")));
+        }
+        for (plus, minus, inputs) in NATIVE_AXES {
+            let first = |name: &str| self.list.iter().find(|b| b.ctx == Ctx::Aircraft && b.name == name).and_then(|b| b.keys.first().copied()).and_then(native_key);
+            let (Some(p), Some(m)) = (first(plus), first(minus)) else { continue };
+            for input in *inputs {
+                out.push_str(&format!("Axis INPUT_{input} = {p}, {m}\n"));
+            }
+            for b in self.list.iter_mut().filter(|b| b.ctx == Ctx::Aircraft && (b.name == *plus || b.name == *minus)) {
+                b.keys.clear();
+            }
+        }
+        out
     }
 
     /// What the mouse does in `ctx` (camera where not said; [foot]'s while aiming
@@ -871,8 +1077,7 @@ mod tests {
     }
 
     fn bind(b: &Binds, ctx: Ctx, name: &str) -> Bind {
-        let i = actions(ctx).iter().position(|a| a.names[0] == name).unwrap();
-        b.list.iter().filter(|x| x.ctx == ctx).nth(i).unwrap().clone()
+        b.list.iter().find(|x| x.ctx == ctx && x.name == name).unwrap().clone()
     }
 
     fn keys(b: &Binds, ctx: Ctx, name: &str) -> Vec<Key> {
@@ -957,7 +1162,8 @@ mod tests {
         let p = at(&b, &mut s, Ctx::Vehicle, &["W"], t);
         assert_eq!((p.left, p.right_trigger), ([0.0, 0.0], 1.0));
         assert_eq!(at(&b, &mut s, Ctx::Foot, &["R"], t).buttons, B);
-        assert_eq!(at(&b, &mut s, Ctx::Vehicle, &["R"], t).buttons, LEFT_SHOULDER);
+        // R driving: the radio / vehicle menu (D-pad Left).
+        assert_eq!(at(&b, &mut s, Ctx::Vehicle, &["R"], t).buttons, LEFT);
         // Mouse1: fire (RB) driving.
         assert_eq!(at(&b, &mut s, Ctx::Vehicle, &["Mouse1"], t).buttons, RIGHT_SHOULDER);
         // Menus: Esc goes back, Enter selects.
@@ -1061,5 +1267,95 @@ mod tests {
         assert_eq!((p.left, p.right, p.left_trigger, p.right_trigger), ([1.0, 1.0], [-1.0, 0.0], 1.0, 0.0));
         // J was detonate's: no longer.
         assert_eq!(keys(&b, Ctx::General, "detonate"), Vec::<Key>::new());
+    }
+
+    /// The pad inputs fixed in 1.2.4 against the game's actions (see the tables' comments).
+    #[test]
+    fn checked_pad_inputs() {
+        let b = binds("");
+        let out = |ctx: Ctx, name: &str| bind(&b, ctx, name).out;
+        assert_eq!(out(Ctx::General, "holster"), P(LEFT_SHOULDER));
+        assert_eq!(out(Ctx::General, "objective"), P(DOWN));
+        assert_eq!(out(Ctx::General, "quick_nav"), Nothing);
+        assert_eq!(out(Ctx::General, "radio_menu"), P(LEFT));
+        assert_eq!(out(Ctx::General, "detonate"), P(RIGHT));
+        assert_eq!(out(Ctx::Aim, "switch_shoulder"), P(LEFT));
+        assert_eq!(out(Ctx::Vehicle, "duck"), P(B));
+        assert_eq!(out(Ctx::Vehicle, "headlights"), P(B));
+        assert_eq!(out(Ctx::TabMenu, "wear_other"), LT);
+        assert_eq!((out(Ctx::TabMenu, "category_prev"), out(Ctx::TabMenu, "category_next")), (LT, RT));
+        assert_eq!((out(Ctx::Parachute, "open"), out(Ctx::Parachute, "shoot")), (P(A), P(RIGHT_SHOULDER)));
+        assert_eq!((out(Ctx::Parachute, "brake_left"), out(Ctx::Parachute, "brake_right")), (LT, RT));
+        // X taps LB (holster); Tab held is LB too, and stays LB's first key cap.
+        let t = Instant::now();
+        let mut s = State::new();
+        assert_eq!(at(&b, &mut s, Ctx::Foot, &["X"], t).buttons, LEFT_SHOULDER);
+        assert_eq!(b.keys_of(P(LEFT_SHOULDER))[0], 0x09);
+        // Ctrl in a car: duck (B); G: objective (D-pad Down); J: detonate (D-pad Right).
+        assert_eq!(at(&b, &mut s, Ctx::Vehicle, &["Ctrl"], t + Duration::from_secs(3)).buttons, B);
+        assert_eq!(at(&b, &mut s, Ctx::Foot, &["G"], t + Duration::from_secs(1)).buttons, DOWN);
+        assert_eq!(at(&b, &mut s, Ctx::Foot, &["J"], t + Duration::from_secs(2)).buttons, RIGHT);
+        // Every action presses something but quick_nav.
+        let none: Vec<&str> = b.list.iter().filter(|x| x.out == Nothing).map(|x| x.name).collect();
+        assert_eq!(none, ["quick_nav"]);
+    }
+
+    #[test]
+    fn melee_on_mouse1() {
+        assert!(!melee_separate(None));
+        assert!(!melee_separate(Some(" With_Shoot ")));
+        assert!(melee_separate(Some("separate")));
+        assert!(!melee_separate(Some("sometimes")));
+        // The owner's keymap: a left click on foot is melee (B) and shoot (RT) together.
+        let mut b = binds("");
+        let t = Instant::now();
+        let p = at(&b, &mut State::new(), Ctx::Foot, &["Mouse1"], t);
+        assert_eq!((p.buttons & B, p.right_trigger), (B, 1.0));
+        // Separate: Mouse1 shoots alone, V is melee.
+        b.separate_melee();
+        assert_eq!(keys(&b, Ctx::Foot, "melee"), ks(&["V"]));
+        let p = at(&b, &mut State::new(), Ctx::Foot, &["Mouse1"], t);
+        assert_eq!((p.buttons & B, p.right_trigger), (0, 1.0));
+        // A file whose melee is Mouse1 alone: melee goes to F.
+        let mut b = binds("[foot]\nmelee = Mouse1\n");
+        b.separate_melee();
+        assert_eq!(keys(&b, Ctx::Foot, "melee"), ks(&["F"]));
+        // Other sections keep theirs.
+        assert_eq!(keys(&b, Ctx::Vehicle, "melee"), ks(&["V"]));
+    }
+
+    #[test]
+    fn native_bindings_from_the_keymap() {
+        let mut b = binds("");
+        let text = b.take_native();
+        for line in [
+            "MoveUp = W\n",
+            "RT = Mouse1\n",
+            "LT = Mouse2\n",
+            "INPUT_JUMP = Space\n",
+            "INPUT_SPRINT = Shift\n",
+            "INPUT_ENTER = F\n",
+            "INPUT_MELEE_ATTACK = Mouse1, V\n",
+            "INPUT_PHONE = Y\n",
+            "INPUT_VEH_ACCELERATE = none, W\n",
+            "INPUT_VEH_ATTACK = none, Mouse1\n",
+            "INPUT_VEH_HEADLIGHT_NEXT = L\n",
+            "INPUT_VEH_DUCK = Ctrl\n",
+            "Axis INPUT_VEH_FLY_PITCH_UD = K, I\n",
+            "Axis INPUT_VEH_PLANE_ROLL_LR = L, J\n",
+        ] {
+            assert!(text.contains(line), "{line:?} not in\n{text}");
+        }
+        // One line an action: F interacts on foot and gets in and out of vehicles.
+        assert_eq!(text.matches("INPUT_ENTER =").count(), 1);
+        // What is native the stand-in pad no longer presses; the rest it still does.
+        assert!(keys(&b, Ctx::Foot, "jump").is_empty());
+        assert!(keys(&b, Ctx::Aircraft, "pitch_up").is_empty());
+        assert_eq!(keys(&b, Ctx::Foot, "crouch"), ks(&["Ctrl", "C"]));
+        assert_eq!(keys(&b, Ctx::General, "holster"), ks(&["X"]));
+        // A combination has no native name: it stays the stand-in pad's.
+        assert_eq!(keys(&b, Ctx::Aim, "scope_in"), vec![Key { vk: WHEEL_UP, with: 0x10 }]);
+        assert_eq!(native_key(Key { vk: 0xBE, with: 0 }).as_deref(), Some("0xBE"));
+        assert_eq!(native_key(Key { vk: 0x63, with: 0 }).as_deref(), Some("Numpad3"));
     }
 }

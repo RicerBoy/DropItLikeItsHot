@@ -134,6 +134,19 @@ pub enum Extra {
     /// The pause menu's Exit Game (`larp_hle::exitgame`): read once at the
     /// start, 0 off, 1 on.
     ExitGame,
+    /// A mouse look sensitivity of controls.ini's keyboard and mouse
+    /// (`larp_hle` gameinput), taken at once: a multiplier, 0.1 to 5.
+    MouseSens(MouseSens),
+}
+
+/// Which mouse look sensitivity: the base, or the one over it while aiming,
+/// in a vehicle (a bicycle too) or in an aircraft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseSens {
+    Look,
+    Aim,
+    Vehicle,
+    Aircraft,
 }
 
 impl Target {
@@ -165,6 +178,7 @@ impl Target {
             Target::Pad(PadPart::Lightbar) => Some("magenta with a DualSense at the start"),
             Target::Extra(Extra::FirstPersonFov) => Some("the game's"),
             Target::Extra(Extra::ExitGame) => Some("off"),
+            Target::Extra(Extra::MouseSens(_)) => Some("controls.ini's, else 1"),
             Target::Pad(PadPart::HidesCursor) => Some("off"),
             Target::Monitor => Some("primary"),
             Target::MfgUnlock => Some("off"),
@@ -293,7 +307,7 @@ impl Topic {
             Topic::RayTracing => "Settings that break shadows are not offered",
             Topic::Detail => "The game's own detail settings, most untested here",
             Topic::FrameGeneration => "Extra frames in between (not counted as game fps)",
-            Topic::Controller => "Pads, prompts, DualSense",
+            Topic::Controller => "Pads, prompts, DualSense, mouse",
             Topic::PerfOverlay => "Move and size the panel (F1 or F9 shows it)",
         }
     }
@@ -341,7 +355,7 @@ impl Setting {
     pub fn topic(&self) -> Topic {
         match self.target {
             Target::Perf(_) => return Topic::PerfOverlay,
-            Target::Pad(_) => return Topic::Controller,
+            Target::Pad(_) | Target::Extra(Extra::MouseSens(_)) => return Topic::Controller,
             Target::Extra(_) => return Topic::Display,
             _ => {}
         }
@@ -384,6 +398,9 @@ const fn c(text: &'static str, value: f64) -> Choice {
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+/// A mouse look sensitivity's multipliers (the launcher's rows offer the same).
+const MOUSE_SENS: &[Choice] =
+    &[c("0.1", 0.1), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2", 2.0), c("3", 3.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
@@ -644,6 +661,46 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_FIRST_PERSON_FOV"),
+    },
+    Setting {
+        key: "mouse_sensitivity",
+        page: Page::Picture,
+        label: "Mouse look sensitivity",
+        about: "How far the camera turns for a mouse movement with controls.ini's keyboard and mouse: 1 is 0.086 degrees a mouse count (0.1 for a mouse of very high DPI). Taken at once; controls.ini's sensitivity where left at default.",
+        target: Target::Extra(Extra::MouseSens(MouseSens::Look)),
+        choices: MOUSE_SENS,
+        when: When::Now,
+        env: Some("LARP_MOUSE_SENS"),
+    },
+    Setting {
+        key: "aim_sensitivity",
+        page: Page::Picture,
+        label: "Mouse aiming sensitivity",
+        about: "The look sensitivity times this while aiming on foot (the right mouse button held); a scope's zoom slows it further, as the game does. Taken at once; controls.ini's aim_sensitivity where left at default.",
+        target: Target::Extra(Extra::MouseSens(MouseSens::Aim)),
+        choices: MOUSE_SENS,
+        when: When::Now,
+        env: Some("LARP_MOUSE_SENS_AIM"),
+    },
+    Setting {
+        key: "vehicle_sensitivity",
+        page: Page::Picture,
+        label: "Mouse vehicle sensitivity",
+        about: "The look sensitivity times this in a car, on a motorbike, a boat or a bicycle. Taken at once; controls.ini's vehicle_sensitivity where left at default.",
+        target: Target::Extra(Extra::MouseSens(MouseSens::Vehicle)),
+        choices: MOUSE_SENS,
+        when: When::Now,
+        env: Some("LARP_MOUSE_SENS_VEHICLE"),
+    },
+    Setting {
+        key: "aircraft_sensitivity",
+        page: Page::Picture,
+        label: "Mouse aircraft sensitivity",
+        about: "The look sensitivity times this in a plane, a helicopter or a blimp. Taken at once; controls.ini's aircraft_sensitivity where left at default.",
+        target: Target::Extra(Extra::MouseSens(MouseSens::Aircraft)),
+        choices: MOUSE_SENS,
+        when: When::Now,
+        env: Some("LARP_MOUSE_SENS_AIRCRAFT"),
     },
     Setting {
         key: "nvapi_cvv",
@@ -1129,6 +1186,9 @@ mod tests {
         assert_eq!(topic("first_person_fov"), Topic::Display);
         assert_eq!(topic("exit_game"), Topic::Display);
         assert_eq!(topic("pad_hides_cursor"), Topic::Controller);
+        for key in ["mouse_sensitivity", "aim_sensitivity", "vehicle_sensitivity", "aircraft_sensitivity"] {
+            assert_eq!(topic(key), Topic::Controller);
+        }
         assert_eq!(topic("monitor"), Topic::Display);
         assert_eq!(topic("frame_cap"), Topic::Display);
         assert_eq!(topic("frame_pacing"), Topic::Display);

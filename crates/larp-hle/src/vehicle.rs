@@ -229,15 +229,23 @@ fn in_vehicle() -> bool {
     base != 0 && crate::mouselook::menu_or_paused().is_none() && vehicle_of_player(base).is_some()
 }
 
-/// What the local player sits in, for the keymap's contexts
-/// (`gameinput::binds`): `None` on foot, out of play or before the look hook
-/// is placed; else whether it is an aircraft (plane, helicopter, blimp).
-pub fn seat_kind() -> Option<bool> {
+/// What the local player sits in, for the keymap's contexts (`gameinput::binds`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seat {
+    /// A car, a motorbike, a boat or any other vehicle.
+    Vehicle,
+    /// A plane, a helicopter or a blimp.
+    Aircraft,
+    Bicycle,
+}
+
+/// What the local player sits in: `None` on foot, out of play or before the look hook is placed.
+pub fn seat_kind() -> Option<Seat> {
     let base = PLAY_BASE.load(Ordering::Acquire);
     if base == 0 || crate::mouselook::menu_or_paused().is_some() {
         return None;
     }
-    vehicle_of_player(base).map(is_aircraft)
+    vehicle_of_player(base).map(|veh| seat_of(vehicle_type(veh)))
 }
 
 /// The vehicle the local player is in, if any.
@@ -267,19 +275,31 @@ fn vehicle_of_player(base: usize) -> Option<u64> {
 /// A vehicle's model info (`[veh + 0x20]`): `(u8 [+0x99] & 7) == 5` is a
 /// vehicle's; `u32 [+0x1dc]` its type, 1 plane, 5 helicopter, 6 blimp
 /// (larp-frontier's `vehicle.rs` `is_aircraft`, GPL-3.0-or-later, from
-/// gamingwithhomie/larp and Darner).
+/// gamingwithhomie/larp and Darner), 8 a bicycle (the type list of Darner's
+/// mousehook by Elijah Rosen, 2f0b541b5 in SandBar-developer/VIctory-SandBar,
+/// GPL-3.0: 0 car, 1 plane, 2 quad, 5 heli, 6 blimp, 7 bike, 8 bicycle, 9-11 boat,
+/// 12-13 train).
 const VEH_TYPE_AIRCRAFT_MASK: u32 = 0x62;
+const VEH_TYPE_BICYCLE: u32 = 8;
 
-/// Whether the vehicle `veh` is an aircraft.
-fn is_aircraft(veh: u64) -> bool {
+/// The vehicle `veh`'s type, where its model info reads.
+fn vehicle_type(veh: u64) -> Option<u32> {
     // SAFETY: the vehicle's model info, pointer-checked.
     unsafe {
         let info = ((veh + 0x20) as *const u64).read_unaligned();
         if !ptr_ok(info) || ((info + 0x99) as *const u8).read() & 7 != 5 {
-            return false;
+            return None;
         }
-        let kind = ((info + 0x1dc) as *const u32).read_unaligned();
-        kind <= 6 && (VEH_TYPE_AIRCRAFT_MASK >> kind) & 1 != 0
+        Some(((info + 0x1dc) as *const u32).read_unaligned())
+    }
+}
+
+/// The seat for a vehicle of type `kind` (unread: a vehicle).
+fn seat_of(kind: Option<u32>) -> Seat {
+    match kind {
+        Some(k) if k <= 6 && (VEH_TYPE_AIRCRAFT_MASK >> k) & 1 != 0 => Seat::Aircraft,
+        Some(VEH_TYPE_BICYCLE) => Seat::Bicycle,
+        _ => Seat::Vehicle,
     }
 }
 
@@ -320,6 +340,18 @@ unsafe fn ped_comp(base: usize, ped_handle: u32, comp_id: usize) -> Option<u64> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seats_by_vehicle_type() {
+        for k in [1, 5, 6] {
+            assert_eq!(seat_of(Some(k)), Seat::Aircraft);
+        }
+        assert_eq!(seat_of(Some(8)), Seat::Bicycle);
+        for k in [0, 2, 3, 4, 7, 9, 12, 40] {
+            assert_eq!(seat_of(Some(k)), Seat::Vehicle);
+        }
+        assert_eq!(seat_of(None), Seat::Vehicle);
+    }
 
     #[test]
     fn auto_holds_for_1_5_s_after_the_mouse_moves() {

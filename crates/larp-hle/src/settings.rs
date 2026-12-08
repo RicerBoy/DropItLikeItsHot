@@ -246,6 +246,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if ["game", "title", "default", "off", "0"].iter().any(|w| t.eq_ignore_ascii_case(w)) => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (70.0..=120.0).contains(v)),
         },
+        // A multiplier from 0.1 to 5 (the launcher's rows, a script's own number).
+        Target::Extra(Extra::MouseSens(_)) => within(var, &text, 0.1, 5.0, false),
         Target::NvapiCvv | Target::Extra(Extra::ExitGame) | Target::MfgUnlock => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
@@ -392,6 +394,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::Extra(Extra::FirstPersonFov) => crate::firstperson::set_fov(value.map(|v| v as f32)),
+        Target::Extra(Extra::MouseSens(kind)) => crate::modules::gameinput::set_mouse_sens(kind, value.map(|v| v as f32)),
         Target::Perf(part) => {
             use larp_gpu::overlay::perf;
             match part {
