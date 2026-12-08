@@ -121,6 +121,12 @@ pub enum PadPart {
     Triggers,
     /// A DualSense's lightbar (`LARP_DS_LIGHTBAR`).
     Lightbar,
+    /// The pads' motors (`LARP_RUMBLE`).
+    Rumble,
+    /// How strong a DualSense's trigger effects are (`LARP_DS_TRIGGER_STRENGTH`).
+    TriggerStrength,
+    /// A DualSense's haptics on its actuators (`LARP_DS_HAPTICS`).
+    Haptics,
     /// The cursor hidden in fullscreen while a pad plays (`LARP_PAD_HIDES_CURSOR`).
     HidesCursor,
 }
@@ -175,7 +181,10 @@ impl Target {
             Target::Perf(Perf::Background) => Some("see-through"),
             Target::Pad(PadPart::Prompts) => Some("PlayStation with a DualSense or DS4, else Xbox"),
             Target::Pad(PadPart::Triggers) => Some("on with a DualSense at the start"),
-            Target::Pad(PadPart::Lightbar) => Some("magenta with a DualSense at the start"),
+            Target::Pad(PadPart::Lightbar) => Some("the game's colours with a PlayStation pad at the start"),
+            Target::Pad(PadPart::Rumble) => Some("on"),
+            Target::Pad(PadPart::TriggerStrength) => Some("100%"),
+            Target::Pad(PadPart::Haptics) => Some("off"),
             Target::Extra(Extra::FirstPersonFov) => Some("the game's"),
             Target::Extra(Extra::ExitGame) => Some("off"),
             Target::Extra(Extra::MouseSens(_)) => Some("controls.ini's, else 1"),
@@ -894,10 +903,40 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_DS_TRIGGERS"),
     },
     Setting {
+        key: "pad_rumble",
+        page: Page::Picture,
+        label: "Rumble",
+        about: "The controller's vibration motors (a DualSense's and DualShock 4's too). Off keeps every pad still. While the game is not the window in front the motors stop.",
+        target: Target::Pad(PadPart::Rumble),
+        choices: &[c("on", 1.0), c("off", 0.0)],
+        when: When::Restart("read once, when the pads are first opened"),
+        env: Some("LARP_RUMBLE"),
+    },
+    Setting {
+        key: "ds_trigger_strength",
+        page: Page::Picture,
+        label: "Trigger strength",
+        about: "How hard a DualSense's adaptive triggers push back: the game's own strength, or three quarters, half or a quarter of it. Every effect stays, only weaker.",
+        target: Target::Pad(PadPart::TriggerStrength),
+        choices: &[c("100%", 100.0), c("75%", 75.0), c("50%", 50.0), c("25%", 25.0)],
+        when: When::Restart("read once, when the pads are first opened"),
+        env: Some("LARP_DS_TRIGGER_STRENGTH"),
+    },
+    Setting {
+        key: "ds_haptics",
+        page: Page::Picture,
+        label: "Haptics",
+        about: "A DualSense on USB plays the PlayStation version's haptic effects on its actuators (the game's PadHaptics sounds, through the controller's audio device). Off by default; Bluetooth has no such device.",
+        target: Target::Pad(PadPart::Haptics),
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Restart("hooked once, at the start"),
+        env: Some("LARP_DS_HAPTICS"),
+    },
+    Setting {
         key: "ds_lightbar",
         page: Page::Picture,
-        label: "Lightbar",
-        about: "A DualSense's lightbar colour: the PlayStation version's magenta by default when a DualSense is connected at the start; off leaves it as the pad has it. LARP_DS_LIGHTBAR also takes any #RRGGBB.",
+        label: "Light bar",
+        about: "The light bar of a DualSense or DualShock 4: by default the game's colours (the PlayStation version's magenta, police red and blue) when a PlayStation pad is connected at the start; a colour picked stays fixed; off leaves it as the pad has it. LARP_DS_LIGHTBAR also takes any #RRGGBB.",
         target: Target::Pad(PadPart::Lightbar),
         choices: &[c("magenta", 0.0), c("red", 1.0), c("amber", 2.0), c("white", 3.0), c("off", 4.0)],
         when: When::Restart("read once, when the pads are first opened"),
@@ -1179,6 +1218,9 @@ mod tests {
         for key in ["mouse_sensitivity", "aim_sensitivity", "vehicle_sensitivity", "aircraft_sensitivity"] {
             assert_eq!(topic(key), Topic::Controller);
         }
+        assert_eq!(topic("pad_rumble"), Topic::Controller);
+        assert_eq!(topic("ds_trigger_strength"), Topic::Controller);
+        assert_eq!(topic("ds_haptics"), Topic::Controller);
         assert_eq!(topic("monitor"), Topic::Display);
         assert_eq!(topic("frame_cap"), Topic::Display);
         assert_eq!(topic("frame_pacing"), Topic::Display);

@@ -305,6 +305,7 @@ dependencies = [
  "libdeflater",
  "opus-pure",
  "tracing",
+ "windows",
  "windows-sys",
  "zlib-rs",
 ]

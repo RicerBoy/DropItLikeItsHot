@@ -43,7 +43,9 @@ pub(crate) use mouse::{direct_aim, look_scale, mouse_captured, native_bindings_t
 pub(crate) fn f10_open() -> bool {
     mnk::MENU_OPEN.load(Ordering::Relaxed)
 }
+mod haptics;
 mod playstation;
+mod ps5_trigger;
 mod script;
 mod sdl;
 mod stats;
@@ -66,9 +68,61 @@ pub fn playstation_pad_present() -> bool {
     playstation::present()
 }
 
-/// Installs the DualSense adaptive-trigger hook when `LARP_DS_TRIGGERS=1` is set.
+/// Installs the DualSense hooks: the adaptive triggers, light bar, R2 notch and PS5 rumble curve
+/// (`ds_triggers`, on by default with a DualSense at the start) and the haptics (`ds_haptics`, off
+/// by default), and a console handler so Ctrl+C or closing the console releases the triggers
+/// (larp 1.2.0, by way of larp-frontier).
 pub fn install_dualsense_triggers() {
     playstation::install_hook();
+    haptics::install();
+    console_release();
+}
+
+/// Lets go of the pads before the process ends: DualSense triggers released (`0x05`), every
+/// motor still, the haptics stopped (larp 1.2.0's #875, by way of larp-frontier). For every way
+/// out (the title's exit, a window close, a GPU failure, Ctrl+C); more than once is fine, and
+/// before the pads were ever opened it does next to nothing.
+pub fn shutdown() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        haptics::stop();
+        playstation::release();
+        sdl::release();
+        // The rumble thread stops XInput's motors at its next turn (8 ms; `Hub::rumble`).
+        std::thread::sleep(POLL * 2);
+    });
+}
+
+/// Ctrl+C, Ctrl+Break and closing the console run [`shutdown`] before the default handler ends us.
+fn console_release() {
+    unsafe extern "system" fn on_ctrl(kind: u32) -> windows_sys::core::BOOL {
+        // CTRL_C_EVENT (0), CTRL_BREAK_EVENT (1), CTRL_CLOSE_EVENT (2).
+        if kind <= 2 {
+            shutdown();
+        }
+        0
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    // SAFETY: a handler for the process's lifetime.
+    ONCE.call_once(|| unsafe {
+        windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_ctrl), 1);
+    });
+}
+
+/// `pad_rumble` (`LARP_RUMBLE`): the pads' motors, on unless `off` (or `0`).
+fn rumble_on() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let given = std::env::var("LARP_RUMBLE").ok().or_else(|| crate::settings::chosen("pad_rumble").map(str::to_owned));
+        !given.is_some_and(|v| matches!(v.trim(), "off" | "0"))
+    });
+    *ON
+}
+
+/// `larp pads` (`--test`): the host's pads, a line each to `say`, for the launcher's Controls page
+/// and support; with `test` each rumbles and a PlayStation pad shows the game's light bar colours.
+/// See [`sdl::pads`].
+pub fn list_pads(test: bool, say: &mut dyn FnMut(&str)) {
+    sdl::pads(test, say);
 }
 
 /// The documented errors.
@@ -751,22 +805,36 @@ impl Hub {
         });
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: rumble");
+            let mut last = (0, false);
             loop {
                 std::thread::sleep(POLL);
-                hub.rumble();
+                hub.rumble(&mut last);
             }
         });
         hub
     }
 
     /// Sets on the host the newest motor levels the title asked for since
-    /// the last time, on every host pad: they are all the one pad's.
-    fn rumble(&self) {
+    /// the last time, on every host pad: they are all the one pad's. With
+    /// rumble off (`pad_rumble`), the game not in front or ending, the
+    /// motors are stopped once; the levels asked for last come back with the
+    /// focus. `last`: those levels, and whether the motors are held still.
+    fn rumble(&self, last: &mut (u64, bool)) {
         let wanted = self.rumble.swap(0, Ordering::Relaxed);
         if wanted & RUMBLE_SET != 0 {
+            last.0 = wanted;
+        }
+        let still = !rumble_on() || playstation::let_go();
+        let send = if still {
+            (!last.1).then_some(0)
+        } else {
+            (wanted & RUMBLE_SET != 0 || last.1).then_some(last.0)
+        };
+        last.1 = still;
+        if let Some(levels) = send {
             let mut rumbler = lock(&self.rumbler);
             for slot in 0..PADS {
-                rumbler(slot, (wanted >> 16) as u16, wanted as u16);
+                rumbler(slot, (levels >> 16) as u16, levels as u16);
             }
         }
     }
@@ -930,7 +998,9 @@ fn host() -> Box<dyn Source> {
     match sdl::start() {
         Ok(sdl) => sdl,
         Err(why) => {
-            tracing::warn!("host pads: from XInput, which sees no DualShock 4 or DualSense: {why}");
+            tracing::warn!(
+                "host pads: from XInput, and PlayStation pads from larp's own reader while XInput lists none (SDL3.dll beside larp.exe reads both together, with the DualSense's triggers): {why}"
+            );
             Box::new(host::Host::default())
         }
     }
@@ -1354,9 +1424,9 @@ extern "system" fn device_status(this: *const Device) -> u32 {
         0
     }
 }
-// shortcut: trigger motors are dropped. XInput has none; SDL drives them
-// (`SDL_RumbleGamepadTriggers`) on pads that have them, and is not asked to.
-// The title sends trigger levels in slot 0x50.
+// The trigger levels go to a DualSense's adaptive triggers (`playstation`)
+// and, through SDL, to the trigger motors of an Xbox One or Series pad
+// (`sdl::trigger_levels`); XInput has none. The title sends trigger levels in slot 0x50.
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
@@ -1372,6 +1442,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if playstation::enabled() {
         playstation::set_levels(left_trigger, right_trigger);
     }
+    sdl::trigger_levels(left_trigger, right_trigger);
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     // The call returns at once, as the API's does: the levels are left for
     // the rumble thread, which sets the newest on the host. The title calls
@@ -1566,8 +1637,22 @@ mod host {
             // SAFETY: room for the state.
             let found = unsafe { XInputGetState(slot as u32, &mut state) } == 0;
             stats::get_state(asked.elapsed(), false);
+            if found {
+                tracing::info!(slot, kind = "xinput", "host pads: connected (XInput): XInput controller {}", slot + 1);
+            }
             connected.store(found, Ordering::Relaxed);
         }
+    }
+
+    /// The XInput slots with a pad now (`larp pads`); slow on empty slots.
+    pub(super) fn xinput_slots() -> Vec<usize> {
+        (0..PADS)
+            .filter(|&slot| {
+                let mut state = XINPUT_STATE::default();
+                // SAFETY: room for the state.
+                unsafe { XInputGetState(slot as u32, &mut state) == 0 }
+            })
+            .collect()
     }
 
     const BUTTONS: [(u16, u32); 14] = [
@@ -1763,7 +1848,7 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    pub(super) fn focused() -> bool {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {

@@ -419,6 +419,8 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
+    // No DualSense trigger left stiff, no pad left rumbling (larp 1.2.0's #875).
+    super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
     // SAFETY: ends this process, as the console ends a suspended title.

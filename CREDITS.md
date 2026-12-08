@@ -409,6 +409,14 @@ From cuddlyblanket/larp-frontier (github.com/cuddlyblanket/larp-frontier, GPL-3.
   locally, not here) and RenoDX by clshortfuse (MIT: RenoDRT and the grading's conventions); here off by default, read
   from a folder of its own (`replace-hdr`).
 - The dark title bar (`crates/larp-hle/src/modules/theme.rs`, as frontier carries it from Darner's `theme.rs`, GPL-3.0-or-later).
+- RC1's PS5 controller work, as frontier carries it from larp 1.2.0 (by way of CNF's larp 2026-12-07; first written for
+  lobomfz/VIctory-xmem PR #273, GPL-3.0-or-later): the title's trigger effects decoded and encoded for the DualSense
+  (`crates/larp-hle/src/modules/gameinput/ps5_trigger.rs`, taken whole), its light bar target and the per-target
+  decoding in `playstation.rs` `capture`, the #875 rule against a trigger left at resistance 1, the USB haptics
+  (`gameinput/haptics.rs`; here off by default, a settings.ini / F10 option), the R2 vehicle notch
+  (`crates/larp-loader/src/vehicle_notch.rs`) and the PS5 rumble curve (`crates/larp-loader/src/ps5_rumble.rs`),
+  taken whole, and the release of the triggers on exit (`gameinput.rs` `shutdown`, the console handler). Sending the
+  effects through SDL3, the release on focus loss, the trigger strength and `larp pads` are ours.
 - The memory speed check of `advisor.rs` (`apps/larp/src/advisor.rs`, its SMBIOS parser and tests).
 - `larp zip-logs` (`apps/larp/src/ziplogs.rs`: its zip writer, text decoding and tests; the folders and a redaction in
   any case ours).

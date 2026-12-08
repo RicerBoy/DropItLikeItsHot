@@ -122,10 +122,47 @@ without them Windows' Segoe UI and Consolas stand in). Text is rasterised at the
 - Performance overlay (F1 or F9 shows the panel): `perf_position` (top left, top centre, top right, bottom left, bottom centre, bottom right),
   `perf_size` (75% to 200%), `perf_layout` (full, compact: frame rate and time alone), `perf_background`
   (see-through, solid); taken at once.
-- Controller: `button_prompts` (auto, xbox, playstation, keys), `ds_triggers` (on, off), `ds_lightbar` (magenta,
-  red, amber, white, off); taken at the next start; their `LARP_*` variables win.
+- Controller: `button_prompts` (auto, xbox, playstation, keys), `pad_rumble` (on, off), `ds_triggers` (on, off),
+  `ds_trigger_strength` (100%, 75%, 50%, 25%), `ds_haptics` (off, on), `ds_lightbar` (magenta, red, amber, white,
+  off); taken at the next start; their `LARP_*` variables win (see PlayStation controllers).
 - About: the version (`LARP_VERSION`, which the launcher gives) and a row that opens the log folder
   (`LARP_LOG_DIR`, which the launcher gives, else the settings file's folder).
+
+## PlayStation controllers (PlayStation 4 and 5)
+
+A DualSense, DualSense Edge or DualShock 4 works over USB or Bluetooth, without Steam Input or DS4Windows. larp
+reads every pad through SDL3 (`SDL3.dll` beside `larp.exe`: the tester package has it in `bin\`, a checkout gets it
+from `scripts\get-runtime.ps1`; `LARP_SDL_PATH` names another folder). Without SDL3.dll, pads come from XInput and a
+PlayStation pad from larp's own reader, only while no Xbox pad is connected; the log says so at the start, and the
+launcher's Controls page too. The log names each pad at the start (`host pads: connected (SDL)`, with its type).
+
+- Button prompts: `button_prompts = auto` (the default) shows PlayStation symbols when a PlayStation pad is connected
+  at the start (README, HDR, exposure, button prompts).
+- Rumble (`pad_rumble`, `LARP_RUMBLE=off`): on by default, for every pad; the PlayStation version's split of the
+  game's single-strength rumble between a DualSense's two motors (`larp_loader::ps5_rumble`). An Xbox One or Series pad
+  gets the game's trigger rumble on its trigger motors.
+- Adaptive triggers (`ds_triggers`, `LARP_DS_TRIGGERS`): on by default when a DualSense is connected at the start.
+  The game's PlayStation effects (weapons' resistance and break points, slopes, trigger vibration) on L2 and R2, the
+  R2 notch at 70% of the pull in cars (`larp_loader::vehicle_notch`), and the light bar colours the game sets.
+  `ds_trigger_strength` (`LARP_DS_TRIGGER_STRENGTH`): 100% (the game's), 75%, 50%, 25%. `LARP_PAD_EFFECTS_LOG=1` logs
+  the R2 notch's decisions.
+- Haptics (`ds_haptics = on`, `LARP_DS_HAPTICS=1`): off by default. The game's PadHaptics sounds play on a DualSense's
+  actuators through its 4-channel USB audio device (none over Bluetooth); `LARP_HAPTICS_GAIN_DB` (default 8),
+  `LARP_HAPTICS_LOG=1`.
+- Light bar (`ds_lightbar`, `LARP_DS_LIGHTBAR`), a DualSense's and a DualShock 4's: by default the game's colours with
+  a PlayStation pad connected at the start (the PlayStation version's magenta, police red and blue); `red`, `amber`,
+  `white`, `magenta` or `#RRGGBB` fix a colour; `off` leaves the pad's own. A DualShock 4 gets the light bar and
+  rumble only (no trigger effects, no haptics, no PS5 rumble split).
+- Release: the triggers are let go and the motors stop while the game is not the window in front, and when it ends
+  in any way (exit, a crash, Ctrl+C, the console closed).
+- `larp pads` lists the connected pads and exits (no game, no GPU): a line for SDL3.dll, then
+  `pad <type> <source> <name>` each (source `sdl-usb`, `sdl-bluetooth`, `hid-usb`, `hid-bluetooth`, `xinput`); the
+  launcher runs it for its Controls page. `larp pads --test` also rumbles each pad (heavy, then light motor) and
+  shows the game's light bar colours on a PlayStation pad, one step a line: a quick check for a player's report.
+
+From larp-frontier RC1 (`gameinput/ps5_trigger.rs`, `haptics.rs`, `larp-loader` `vehicle_notch.rs`,
+`ps5_rumble.rs`), which carries larp 1.2.0's PS5 controller work from lobomfz/VIctory-xmem#273; the SDL path, the
+focus release, the strength and the launcher's line are ours.
 
 ## Keyboard and mouse without bindings.ini
 
