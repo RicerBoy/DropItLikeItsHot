@@ -1336,7 +1336,7 @@ mod tests {
             "LT = Mouse2\n",
             "INPUT_JUMP = Space\n",
             "INPUT_SPRINT = Shift\n",
-            "INPUT_ENTER = F\n",
+            "INPUT_ENTER = E, F\n",
             "INPUT_MELEE_ATTACK = Mouse1, V\n",
             "INPUT_PHONE = Y\n",
             "INPUT_VEH_ACCELERATE = none, W\n",
