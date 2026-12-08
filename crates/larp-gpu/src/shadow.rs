@@ -228,8 +228,10 @@ pub(crate) static MERGE_SETTLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 
 /// the first room's walls were drawn in every run.
 const CARD_LEAST: u64 = 1 << 20;
 /// The most bytes of copies in the card's memory (their "before" twins not
-/// counted: a copy shaders write takes its size twice).
-const CARD_MOST: u64 = 1024 << 20;
+/// counted: a copy shaders write takes its size twice). Guarded by
+/// `crate::cardmem::may_place`, so smaller-VRAM cards stay within budget while
+/// 16-24 GiB cards avoid spilling title buffers onto the PCIe bus.
+const CARD_MOST: u64 = 4096 << 20;
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -313,7 +315,9 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 ///
 /// A window is mapped while the bytes are under this number and the card
 /// has room by the layer's budget, as for title buffers (`card_for`).
-const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
+/// Guarded by `crate::cardmem::may_place`, so 16-24 GiB cards keep all ~6 GiB
+/// of title windows in VRAM instead of spilling onto the PCIe bus.
+const WINDOW_MAPPED_MOST: u64 = 8192 << 20;
 
 /// Mapped windows ([`WINDOW_MAPPED_MOST`]): bytes alive, windows made,
 /// windows left in the PC's memory for room, and declarations of shader

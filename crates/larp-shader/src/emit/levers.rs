@@ -54,6 +54,12 @@
 //!   sign-bit moves on the bits (a host `fabs`/`fneg` may flush a denormal or quiet a
 //!   signalling NaN), and `v_cvt_rpi_i32_f32` floors the exact `x + 0.5` (an f32 add first
 //!   rounds 0.49999997 up to 1.0 and moves odd integers in [2^23, 2^24) by one).
+//! - `LARP_HOST_FLOAT` (larpcity #484): host-native float forms for `f16_bits`
+//!   (`dx.op.legacyF32ToF16`, 1 op instead of 30-50), `max_min` (native `FMax`/`FMin`,
+//!   dropping the +-0 sign-bit tie-breaker), `med3` (4 `FMax`/`FMin` ops, dropping the
+//!   3-operand NaN fallback), `fract` (native `Frc`, dropping the `< 1.0` clamp), and
+//!   `trig_turns` (turn range reduction + native `Sin`/`Cos`, dropping exact-zero selects).
+//!   Leaves `legacy_mul` safe (`LARP_LEGACY_NEUTRAL`).
 
 use std::collections::HashSet;
 
@@ -95,6 +101,12 @@ fn never_both_zero(a: Option<f32>, b: Option<f32>) -> bool {
 
 pub(super) fn bfe_native_on() -> bool {
     once!("LARP_BFE_NATIVE")
+}
+
+/// `LARP_HOST_FLOAT=1`: host-native float forms for `f16_bits`, `max_min`,
+/// `med3`, `fract`, and `trig_turns` (larpcity #484).
+pub(super) fn host_float_on() -> bool {
+    once!("LARP_HOST_FLOAT")
 }
 
 fn colour_guard_on() -> bool {

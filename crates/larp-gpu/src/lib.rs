@@ -116,6 +116,7 @@ pub mod query;
 pub mod queue;
 mod queues;
 pub mod reflex;
+mod residency;
 pub mod skodar;
 pub mod streamline;
 pub mod vendor;
