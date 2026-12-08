@@ -1,6 +1,10 @@
 ﻿# larp-dilih changelog
 
 ## 1.2.4 (not released yet)
+- **Frame generation on every NVIDIA card:** RTX 20/30 get FSR frame generation with DLSS upscaling (and Ray
+  Reconstruction); GTX cards get FSR upscaling and frame generation. DLSS or Skodar frame generation chosen on a card
+  that cannot run it (it needs an RTX 40/50) now gives FSR frame generation instead of none, in the game, the F10 menu
+  and the launcher, whose lists mark those choices "RTX 40/50 only" (DLSS upscaling "RTX cards only" on GTX).
 - **NVIDIA CVV is no longer an option** (launcher, F10): it measured slower than Windows' GPU upload heaps (23.3 against
   25.5 fps). `LARP_CVV` now needs `LARP_DEV=1`.
 - **Launcher: bring over from an older version**: unzip an update into a new folder and start its launcher; it
