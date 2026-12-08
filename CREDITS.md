@@ -363,6 +363,21 @@ Quality-of-life ports for 1.2.4 (branch `feat/qol-124`), each GPL-3.0-or-later l
   the flying and vehicle keys' pad inputs follow larp-frontier v2026.12.07.RC1 (`vehicle.rs`, `mnk.rs` `seat_pad`;
   GPL-3.0-or-later, from gamingwithhomie/larp and Darner by TrustNo1).
 
+Keyboard and mouse in 1.2.4 (branch `feat/kbm`):
+- Night6767/native-truekeys (github.com/Night6767/native-truekeys, MIT, (c) 2026 the truekeys contributors: Night6767,
+  on FiveNine's truekeys): the native keyboard and mouse engine (`Night6767/src/native_input.rs` as
+  `crates/larp-hle/src/native_input.rs`, kept as written with only its glue changed; `Night6767/src/native.rs` as
+  `crates/larp-hle/src/native.rs`), the action names and layout of its `native-bindings.ini` (larp's bindings made
+  from controls.ini, `binds.rs` `NATIVE`), its in-play finding that headlights are B tapped, and FiveNine's
+  extended-key scan codes from its larp patch (`gameinput.rs` `extended_scan`). Its licence text ships in
+  the package's `licenses/native-truekeys` (from `crates/larp-hle/native-truekeys-LICENSE.txt`). Its map mouse, menu hover and key-cap images are not taken (larp has its own).
+- The pad inputs of the game's actions (holster, objective, detonate, radio and vehicle menu, headlights, duck,
+  switch shoulder, scope zoom, the weapon wheel's item steps, the parachute) checked against ShirkNeko1/larp's
+  `keymap_default.tsv` (GPL-3.0, with SnakeD, shirkneko, Nicolas Ferreira), larp-frontier's README (cuddlyblanket),
+  larpcity's controls (Kadir Ates, #1207 and #1458) and modeape's `LARP_SCROLL_SCOPE_ZOOM` (larp-hybrid, c49199c16).
+- The bicycle's vehicle type (8) from the type list of Darner's mousehook by Elijah Rosen (SandBar-developer/
+  VIctory-SandBar 2f0b541b5, GPL-3.0).
+
 From cuddlyblanket/larp-frontier (github.com/cuddlyblanket/larp-frontier, GPL-3.0-or-later), for 1.2.4 (branch
 `port/frontier`), each ported by hand:
 - dddba1532: `LARP_UPSCALER_SCALE` by a mode's name (`crates/larp-hle/src/settings.rs` `choice_named`).

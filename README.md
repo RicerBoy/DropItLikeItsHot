@@ -121,7 +121,9 @@ after a pad's press gives control back to keyboard and mouse).
 The mouse turns the camera 1:1, as in a PC game: its raw counts go straight
 into the title's look (`crates/larp-hle/src/mouselook.rs`, Darner's look hook,
 retail b99f876b only), on foot, aiming (a scope's zoom slows it as the title
-does) and in vehicles. No dead zone, no acceleration, no smoothing. On the
+does) and in vehicles. Raw input (`WM_INPUT`): no Windows pointer acceleration, no dead zone,
+no smoothing; every count between two of the title's look updates is added up and given at
+once, so a high-DPI mouse or an 8 kHz polling rate does not stutter. On the
 title's menus, the map, the weapon wheel, while Alt is held (lock picking and
 other mini-games that read the stick) and wherever the title is not running
 its look, the mouse is the right stick as before.
@@ -129,12 +131,27 @@ its look, the mouse is the right stick as before.
 | Setting (`controls.ini`) | Variable | Values |
 |---|---|---|
 | `mouse_mode` | `LARP_MOUSE_MODE` | `direct` (default): 1:1 camera; `stick`: the mouse is the right stick everywhere (before 1.2) |
-| `sensitivity` | `LARP_MOUSE_SENS` | a multiplier, 1.0 default: 0.0015 radians (0.086 degrees) a mouse count directly; the stick's speed with `stick` |
+| `sensitivity` | `LARP_MOUSE_SENS` | a multiplier, 1.0 default: 0.0015 radians (0.086 degrees) a mouse count directly; the stick's speed with `stick`. settings.ini / F10 / launcher: `mouse_sensitivity` (0.1 to 3) |
+| `aim_sensitivity` | `LARP_MOUSE_SENS_AIM` | the look's sensitivity times this while aiming on foot (RMB held), 1.0 default; settings.ini / F10 / launcher: `aim_sensitivity` |
+| `vehicle_sensitivity` | `LARP_MOUSE_SENS_VEHICLE` | times this in a car, on a motorbike, a boat or a bicycle; settings.ini / F10 / launcher: `vehicle_sensitivity` |
+| `aircraft_sensitivity` | `LARP_MOUSE_SENS_AIRCRAFT` | times this in a plane, a helicopter or a blimp; settings.ini / F10: `aircraft_sensitivity` |
+| `melee_on_mouse1` | `LARP_MELEE_ON_MOUSE1` | `with_shoot` (default, the keymap's: a left click on foot is shoot and melee together) or `separate` (Mouse1 shoots alone; melee stays on its other keys, V in the keymap, else F) |
 | `invert_y` | `LARP_MOUSE_INVERT_Y` | `1`: mouse up looks down |
 | `vehicle_auto_center` | `LARP_VEHICLE_AUTO_CENTER` | `auto` (default): the vehicle camera stays where the mouse turned it until the mouse is still 1.5 s, then centres behind the vehicle; `off`: it stays; `on`: the title's own (as with a pad) |
 
-The launcher's Mouse rows (the variables) win over `controls.ini` for `sensitivity` and `invert_y`; for
-the other settings `controls.ini` wins. With `bindings.ini` the 1:1 look is `NativeAim` there, as before.
+The four sensitivities are also F10 rows (Controller page) that take effect at once, and the launcher's
+Controls page has the look, aiming and vehicle ones: their value in settings.ini wins over `controls.ini`,
+whose own is used while they are left at default. The launcher's invert-Y and melee rows (the variables) win
+over `controls.ini`; for the other settings `controls.ini` wins. With `bindings.ini` the 1:1 look is
+`NativeAim` there, as before, and the per-situation sensitivities do not apply.
+
+**The mouse wheel** turns into one key press a notch (120 units; a high-resolution wheel's parts add up),
+150 ms apart, at most three from one spin, so fast scrolling neither merges notches nor keeps pressing after.
+
+**The game's control scheme:** the default layout's pad side is for the game's **Classic** control scheme
+(Settings > Controls > Control scheme): Shift runs (A), Space jumps (X), Ctrl crouches (L3), melee and reload are
+B. With the game's Default scheme those keys do other things; the native keyboard and mouse below does not
+depend on it for the actions it binds.
 
 **Short taps** (with `bindings.ini`): a key or mouse button pressed and let go between two of the title's
 frames stays pressed until the title reads the pad once (at most 100 ms), so a quick tap is no longer missed
@@ -151,12 +168,13 @@ update's zip carries the default `controls.ini`: keep your own aside when you un
 | [general] | everywhere, under the situation's own keys | |
 | [foot] | on foot | not in a vehicle, no menu |
 | [aim] (over [foot]) | aiming on foot | [foot]'s `aim` key (Mouse2) held |
-| [vehicle] | driving or a passenger; also on a bicycle | the player's vehicle (entity components, as the vehicle camera's auto-centre reads them) |
+| [vehicle] | driving or a passenger (car, motorbike, boat) | the player's vehicle (entity components, as the vehicle camera's auto-centre reads them) |
 | [aircraft] | in a plane, helicopter or blimp | the vehicle's model type (larp-frontier's `is_aircraft`) |
+| [bicycle] | on a bicycle | the vehicle's model type 8 (the type list of Darner's mousehook, by Elijah Rosen) |
 | [tab_menu] | the weapon wheel | its HUD component visible |
 | [menu] | pause, front end, shop, map and other menus | the title's pause flags and HUD |
 | [minigame] | after `mini_game` (U), until U again | the key, a toggle |
-| [phone], [bicycle], [swim], [parachute] | not told apart yet: [foot] (a bicycle: [vehicle]) | |
+| [phone], [swim], [parachute] | not told apart: [foot] | no signal for them in our code or the forks' (no HUD component or ped state known) |
 
 The situations are read with the look hook (game build 1.0.2.1, `mouse_mode = direct`); without it larp
 uses [foot], [general] and [menu] together. The log says which keys a situation uses the first time it
@@ -171,15 +189,27 @@ Some defaults (the keymap's, in short; `keymap.txt` has them all):
 | Shift / Space | run (A) / jump (X) | / handbrake (A) | | L3 / select |
 | Ctrl, C | crouch (tap) / rest (Ctrl, Z long) (L3) | duck | | |
 | F | interact (Y) | enter/exit (Y) | exit (Y) | Y |
-| R | reload (B) | radio menu (LB, [general]) | radio menu | |
+| R | reload (B) | radio menu (D-pad Left, [general]) | radio menu | |
 | I K J L | | headlights (L) | pitch, roll (left stick) | |
 | Tab | weapon wheel (LB held) | weapon wheel | | View |
 | Esc / M / Y | pause / map / phone (held: waink) | | | back (B) / View / Y |
 
-Pad inputs not seen in this game yet are the usual Rockstar layout's, marked "assumed" in
-`binds.rs` (radio, detonate, partner menu, horn, headlights, the aim section's scope and target keys,
-the weapon wheel's page keys); `holster`, `objective`, `quick_nav`, `duck` and `wear_other` press
-nothing yet (no pad input known).
+The pad inputs follow the game's own actions where they are known (`binds.rs` names them): holster LB
+tapped, objective D-pad Down (held: partner menu), radio and the radio / vehicle menu D-pad Left, detonate
+D-pad Right, horn L3, headlights B tapped and duck B held in a vehicle, switch shoulder D-pad Left, scope zoom
+D-pad Up / Down, the weapon wheel's wheel LT / RT, the parachute's open A, brakes LT / RT and fire RB.
+Still assumed: rest (L3 held), the aim section's target keys (a right-stick flick), `wear_other` (LT), the
+bicycle's bunny hop (X). `quick_nav` presses nothing: no pad input is known for it.
+
+**Native keyboard and mouse** (`LARP_NATIVE_INPUT=1`, the launcher's "Keys reach: The game"; experimental, off
+by default): the game's own controls read the keys and mouse buttons, as on a PC, instead of a stand-in pad
+(Night6767's native-truekeys, MIT; `crates/larp-hle/src/native_input.rs`, retail build 1.0.2.1). larp writes its
+bindings from `controls.ini` (`larp-native-bindings.ini` in the temporary folder: movement, the mouse buttons,
+jump, run, interact, reload, cover, melee, the phone, the map, the weapon wheel, look behind, detonate,
+switch shoulder, driving, flying with the I/K/J/L pitch and roll, the parachute, diving, the bicycle); the
+keys it binds leave the stand-in pad, and everything else (tap and long keys such as crouch and rest,
+holster, the radio, menus, minigames) stays on it. `LARP_NATIVE_BINDINGS` names a native-truekeys bindings
+file of your own instead. Not yet tried in play in this build: switch it off if a key stops working.
 
 `controls.ini` (`LARP_CONTROLS_INI`, else the folder above `larp.exe`'s, else `larp.exe`'s own):
 `action = keys | how` a line, under its `[section]`: keys with commas (`crouch = Ctrl, C`): a letter, a
