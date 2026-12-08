@@ -328,6 +328,9 @@ its author:
 - #1774 by AntoanBG3: `crates/larp-gpu/src/copyback/readbacks.rs` `compare_seqlocked`, `begin_land`/`finish_land`/
   `finish_upload` (and its tests).
 - #553 by dot-mike: `LARP_TINT_FIX` (`apps/larp/src/tintfix.rs`; its empty-slot test made exact with `vpabsb`).
+- #2811 by cafeoh, tests by PoPoGH (#3112): the host's zero added to every user-data row of graphics stages on NVIDIA
+  (`crates/larp-shader/src/emit/shader.rs` `USER_ZERO`, `lower.rs` `user_at`, tests in `emit/user_zero_tests.rs`;
+  branch `fix/nvidia-user-data`). Adapted: the vendor from `set_host_vendor`, `LARP_NV_USER_ZERO=0` added.
 
 
 For 1.2.4 (branch `next/1.2.4`):

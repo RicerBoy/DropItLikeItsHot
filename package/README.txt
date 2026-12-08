@@ -18,7 +18,7 @@ Start, with the launcher
 1. larp-launcher.exe   asks once for the game's exe (game_scarlett_master.exe in the game's folder).
 2. Set resolution (1440p by default), frame rate, upscaler, frame generation, texture detail; Play.
    Upscaler, its quality, sharpening, frame generation, frame rate and texture detail are the same
-   settings as the game's F10 menu: a change in either shows in the other. The rest is under Advanced.
+   settings as the game's F10 menu: a change in either shows in the other. The sidebar has a page each.
    Its settings: %LOCALAPPDATA%\larp-launcher\launcher.ini; its logs: %LOCALAPPDATA%\larp-launcher\logs.
 
 Start, the way CNF's larp does (no launcher)

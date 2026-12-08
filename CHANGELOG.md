@@ -1,6 +1,14 @@
 # larp-dilih changelog
 
 ## 1.2.4 (not released yet)
+- **Launcher: a sidebar of pages** (by uwutaube, #222): Game, Display, Upscaling, Frame generation, Picture,
+  Controls, Folders and Advanced in one smaller, darker window (the Advanced window is gone); each page's entry shows
+  what it is set to. No setting, value or default changed, and settings.ini's lines keep their order.
+- **NVIDIA: black, grey or flickering objects fixed.** Cars, signs, faces, terrain and trees that turned black or grey
+  or flashed on NVIDIA cards, more and more the longer you played, now keep their look. The driver handed some pixel
+  programs an older draw's values; larp now reads those values in a way the driver cannot get wrong (one extra read
+  per program, NVIDIA only). Shaders are translated once more on the first start. `LARP_NV_USER_ZERO=0` turns it off
+  for comparing. Ported from larpcity/larp#2811 by cafeoh, tests by PoPoGH (#3112).
 - **Heap ahead on by default** (`LARP_HEAP_AHEAD`, `0` turns it off): the next buffer heap is made on a worker
   before a pool runs out, not on a game thread at that moment. On the porch bench it won both interleaved pairs:
   33.3 against 31.7 fps on average, and about half the long frames (1.1 against 2.3 a minute).
@@ -64,7 +72,7 @@
   change the page; the prompts show PlayStation's symbols with a PlayStation pad. About opens the log folder.
   settings.ini's keys and sections are unchanged.
 - **Performance panel: position, size, layout, background** (F10, Performance overlay; settings.ini `perf_position`,
-  `perf_size`, `perf_layout`, `perf_background`; position and size also in the launcher's Advanced window): any
+  `perf_size`, `perf_layout`, `perf_background`; position and size also on the launcher's Display page): any
   corner or the middle of the top or bottom edge, 75% to 200%, full or compact (frame rate and time alone),
   see-through or solid. Taken at once.
 - **Controller page:** button prompts (`button_prompts`), DualSense adaptive triggers (`ds_triggers`) and lightbar
@@ -167,8 +175,9 @@ it changes speed or behaviour:
   so within a priority the workers now start the oldest submitted batch first, and in a batch its costliest reads
   first, instead of sharing themselves fairly between the queues (which made every batch in flight finish late when
   the workers were all busy). The weighted round robin between priorities, the staging limit and the head-of-line
-  bypass stay; status entries and first-failure reporting are unchanged. A submit wakes one idle worker per read it
-  adds instead of all of them. `LARP_DSTORAGE_ORDER=fair` and `LARP_DSTORAGE_WAKE=all` go back.
+  bypass stay; status entries and first-failure reporting are unchanged. `LARP_DSTORAGE_ORDER=fair` goes back.
+  `LARP_DSTORAGE_WAKE=one` (a submit wakes one idle worker per read instead of all) stays off: one run with it sat
+  at the loading screen.
 
 **Quality of life** (ported from other larp repositories, each credited):
 - **Photo mode saves its photos.** Taking a photo used to fail with "couldn't save, please try again later"; the
@@ -192,7 +201,7 @@ it changes speed or behaviour:
 - **Launcher: picking the game checks its folder.** When `shaders.rpf` is not beside the chosen .exe (a wrong file
   or a half-copied game) the launcher says so and asks before keeping it, instead of the game failing to start later
   (after hawttawtyprincess's launcher 1.0.6/1.0.7 setup checks).
-- **Launcher: an Owned add-ons row to turn on DLC you own (store IDs)** (Advanced window; `LARP_OWNED`, or
+- **Launcher: an Owned add-ons row to turn on DLC you own (store IDs)** (the Advanced page; `LARP_OWNED`, or
   settings.ini's `owned_addons`): store IDs of add-ons you own on your Xbox account, commas between (9PN4LLBR8RCH is
   the Ultimate Edition Upgrade); words that are not store IDs (12 letters and digits) are dropped with a note. The log
   lists every add-on the game asks about and which were granted (search `store:`), and the F10 About page shows them.

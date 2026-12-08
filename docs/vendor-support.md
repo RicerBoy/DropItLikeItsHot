@@ -38,6 +38,12 @@ heaps (ReBAR), memory, and what larp does differently on that card. Testers: alw
 Nothing changes: the defaults are the ones the project measures. DLSS, Ray Reconstruction, DLSS frame
 generation, Reflex and the driver profile are used where the driver and the model files are there.
 
+- User data at rows the driver cannot know (`LARP_NV_USER_ZERO`, on by default on NVIDIA, `0` turns it off): every
+  user-data read of a graphics program adds a dword the host sets to 0 to its row. NVIDIA drivers (RTX 20 to 50,
+  drivers 566 to 621) gave pixel programs of mesh-shader pipelines an older draw's values at rows the code names:
+  objects black, grey or flashing, more over a session. Compute programs and other cards are translated as before.
+  larpcity/larp#2811 by cafeoh.
+
 ### AMD
 
 - **Upscaler and frame generation.** DLSS and DLSS-RR settings (the launcher's or `settings.ini`'s)

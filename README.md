@@ -340,7 +340,7 @@ Ported from other larp repositories (GPL-3.0-or-later), each credited in `CREDIT
   while its window is in front (`WM_SETCURSOR`, `HTCLIENT` only); nothing is clipped or captured.
 - Launcher: the game's .exe picked without `shaders.rpf` beside it is questioned (a wrong file or a half-copied
   game) before it is kept (the idea of hawttawtyprincess's launcher 1.0.6/1.0.7 setup checks; our code).
-- Owned add-ons (DLC you own): the launcher's Owned add-ons row (Advanced) gives `LARP_OWNED`; without the
+- Owned add-ons (DLC you own): the launcher's Owned add-ons row (Advanced page) gives `LARP_OWNED`; without the
   launcher, settings.ini's `owned_addons = 9PN4LLBR8RCH, ...` (read once at the start). The first set of
   `LARP_OWNED_DURABLES`, `LARP_OWNED`, `VICTORY_OWNED_DURABLES`, `owned_addons` wins (an empty one too); `none`
   turns it off. Store IDs are 12 letters and digits; other words are logged and skipped. Only the listed durables
@@ -631,9 +631,9 @@ byte (tests on every layout, valid and damaged streams). The log's
 The title retires its DirectStorage batches in order, so within a priority
 the workers start the oldest submitted batch first, and in a batch its
 costliest reads first (`LARP_DSTORAGE_ORDER`, `oldest` by default; `fair`
-shares the workers between the queues as before). A submit wakes one idle
-worker per read it adds (`LARP_DSTORAGE_WAKE`, `one` by default; `all` as
-before). Both are read once; any other value warns once and takes the
+shares the workers between the queues as before). `LARP_DSTORAGE_WAKE=one`
+makes a submit wake one idle worker per read it adds instead of all of them
+(`all` by default: one run with `one` sat at the loading screen). Both are read once; any other value warns once and takes the
 default. The log's "dstorage: workers" line says which run.
 
 ## Ray-tracing build flags
@@ -770,7 +770,7 @@ the title's own Low: the fastest setup that still looked right in the tests (N12
 
 ## Video memory limit (1.2.4)
 
-`vram_limit` (settings.ini, F10, the launcher's Advanced window; `LARP_CARD_BUDGET_PERCENT=50..90`), off by default:
+`vram_limit` (settings.ini, F10, the launcher's Advanced page; `LARP_CARD_BUDGET_PERCENT=50..90`), off by default:
 the budget of the card's memory the layer goes by (`crates/larp-gpu/src/cardmem.rs`) is held to that share of the
 card's own memory, so its kept textures and pools stay under it and leave room for OBS, a browser or a second
 program. Taken at once. The budget is the lowest of Windows' budget, `--card-budget`, the limit and the memory

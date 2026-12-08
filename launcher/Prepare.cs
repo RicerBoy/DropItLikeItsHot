@@ -128,10 +128,15 @@ namespace Larp
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false; MinimizeBox = false; ShowInTaskbar = false;
             StartPosition = FormStartPosition.CenterParent;
-            BackColor = Theme.Back;
+            BackColor = Theme.Base;
             AutoScaleMode = AutoScaleMode.None;
             const int m = 24, w = 460;
-            Theme.Header(this, m, 22, "Preparing shaders", thenPlay ? "With the game closed, on every core. The game starts when this is done." : "With the game closed, on every core.");
+            Label head = Theme.Label("Preparing shaders", Theme.Title, Theme.Text);
+            head.Location = new Point(m - 2, 14);
+            Label sub = Theme.Label(thenPlay ? "With the game closed, on every core. The game starts when this is done." : "With the game closed, on every core.", Theme.Small, Theme.Dim);
+            sub.Location = new Point(m, 52);
+            Controls.Add(head);
+            Controls.Add(sub);
             phase = Theme.Label(Prepare.Phase(null), Theme.Strong, Theme.Text);
             phase.Location = new Point(m, 84);
             bar = new Bar();
@@ -211,7 +216,7 @@ namespace Larp
 
             protected override void OnPaint(PaintEventArgs e)
             {
-                e.Graphics.Clear(Theme.Back);
+                e.Graphics.Clear(Theme.Behind(Parent));
                 Rectangle r = new Rectangle(0, 0, Width - 1, Height - 1);
                 Theme.FillRound(e.Graphics, r, Height / 2, Theme.Panel, Theme.Border);
                 int fill = share < 0 ? Width / 4 : (int)(Width * Math.Min(1, share));
