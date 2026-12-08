@@ -3526,13 +3526,22 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
     // One barrier for the builds and the copies of the positions: both read what shaders
     // wrote earlier on this list (skinned vertices), and a copy written again in place may
-    // have been read by a dispatch before it.
-    let mut before = vec![uav_barrier()];
+    // have been read by a dispatch before it. When a call has ONLY top-level builds whose
+    // instance passes already ran their own pre-barrier and UAV->SRV transitions above,
+    // skip the redundant global UAV barrier.
+    let mut before = Vec::with_capacity(2);
+    let need_before_uav =
+        !writes.is_empty() || written.is_empty() || descs.iter().any(|(_, k, _, _)| !jobs[*k].top);
+    if need_before_uav {
+        before.push(uav_barrier());
+    }
     if let Some(p) = &post {
         before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
     }
-    // SAFETY: an open list; the post-build buffer is new, in the common state.
-    unsafe { l4.ResourceBarrier(&before) };
+    if !before.is_empty() {
+        // SAFETY: an open list; the post-build buffer is new, in the common state.
+        unsafe { l4.ResourceBarrier(&before) };
+    }
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {

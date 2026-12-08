@@ -514,6 +514,54 @@ impl Global {
         self.sync.iter().all(|&s| s & !SYNC_IMAGE == 0) && self.access.iter().all(|&a| access(a))
     }
 
+    /// Whether `self` covers every pipeline stage and access that `other`
+    /// orders in the same `Barrier()` call (all entries in one call execute
+    /// simultaneously).
+    fn subsumes(&self, other: &Self) -> bool {
+        fn expand_sync(s: u32) -> u32 {
+            let mut out = s;
+            // SYNC_DRAW (0x2) covers INDEX_INPUT | VERTEX_SHADING | PIXEL_SHADING | DEPTH_STENCIL | RENDER_TARGET.
+            if out & 0x2 != 0 {
+                out |= 0x4 | 0x8 | 0x10 | 0x20 | 0x40;
+            }
+            // SYNC_ALL_SHADING (0x1000) covers VERTEX_SHADING | PIXEL_SHADING | COMPUTE_SHADING | RAYTRACING.
+            if out & SYNC_ALL_SHADING != 0 {
+                out |= 0x8 | 0x10 | SYNC_COMPUTE_SHADING | SYNC_RAYTRACING;
+            }
+            out
+        }
+        fn sync_covers(a: u32, b: u32) -> bool {
+            if a & SYNC_ALL != 0 || b == SYNC_NONE {
+                return true;
+            }
+            let (ea, eb) = (expand_sync(a), expand_sync(b));
+            (ea & eb) == eb
+        }
+        fn access_covers(a: u32, b: u32) -> bool {
+            if b == ACCESS_NO_ACCESS {
+                return true;
+            }
+            if a == ACCESS_NO_ACCESS {
+                return false;
+            }
+            if a == ACCESS_COMMON {
+                // ACCESS_COMMON covers all buffer accesses and LAYOUT_COMMON texture accesses (LAYOUTS[0]),
+                // not render-target / depth-stencil / resolve-only texture accesses.
+                const ALL_TEX: u32 = LAYOUTS[0] | LAYOUTS[1] | LAYOUTS[2] | LAYOUTS[3] | LAYOUTS[4];
+                const NON_COMMON_TEX: u32 = ALL_TEX & !LAYOUTS[0];
+                return b & NON_COMMON_TEX == 0;
+            }
+            if b == ACCESS_COMMON {
+                return false;
+            }
+            (a & b) == b
+        }
+        sync_covers(self.sync[0], other.sync[0])
+            && sync_covers(self.sync[1], other.sync[1])
+            && access_covers(self.access[0], other.access[0])
+            && access_covers(self.access[1], other.access[1])
+    }
+
     #[cfg(feature = "diagnostics")]
     pub(crate) fn text(&self) -> String {
         format!(
@@ -766,13 +814,30 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
 }
 
 impl Read {
-    /// `LARP_BARRIER_DEDUP=1` (off by default): an entry the same as an
-    /// earlier one of the call is recorded once (DelusionFix 1.5.2, by way of
-    /// CNF's larp source of 2026-12-07).
+    /// `LARP_BARRIER_DEDUP=1` (on by default): an entry the same as or
+    /// strictly subsumed by another of the same call is recorded once
+    /// (DelusionFix 1.5.2, by way of CNF's larp source of 2026-12-07).
     fn dedup_globals(&mut self) {
         if self.kept.len() > 1 {
             self.kept.retain(|g| self.seen_globals.insert(*g));
             crate::host::Reuse::reuse(&mut self.seen_globals);
+        }
+        if self.kept.len() > 1 {
+            let n = self.kept.len();
+            let mut write = 0;
+            for i in 0..n {
+                let g = self.kept[i];
+                let subsumed_before = self.kept[..write].iter().any(|other| other.subsumes(&g));
+                let subsumed_after = !subsumed_before
+                    && self.kept[i + 1..n]
+                        .iter()
+                        .any(|other| other.subsumes(&g) && !g.subsumes(other));
+                if !subsumed_before && !subsumed_after {
+                    self.kept[write] = g;
+                    write += 1;
+                }
+            }
+            self.kept.truncate(write);
         }
     }
 
@@ -1871,12 +1936,42 @@ mod tests {
     fn dedup_keeps_distinct_global_barriers_in_order() {
         let one = Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_DEST, ACCESS_COPY_SOURCE] };
         let other_access = Global { access: [ACCESS_COPY_DEST, ACCESS_COPY_DEST], ..one };
-        let other_sync = Global { sync: [SYNC_ALL, SYNC_COPY], ..one };
+        let other_sync = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COPY], ..one };
         let mut read = Read { kept: vec![one, other_access, one, other_sync, other_access], ..Read::default() };
         read.dedup_globals();
         assert_eq!(read.kept, [one, other_access, other_sync]);
         read.dedup_globals();
         assert_eq!(read.kept, [one, other_access, other_sync]);
+    }
+
+    #[test]
+    fn dedup_subsumes_narrower_global_barriers_safely() {
+        let copy = Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_DEST, ACCESS_COPY_SOURCE] };
+        let compute_to_srv = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let compute_to_compute = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        // FULL subsumes common-layout barriers, but NOT render-target access.
+        let rt = Global { sync: [SYNC_ALL, SYNC_ALL], access: [0x8, 0x8] };
+        let mut read = Read { kept: vec![copy, compute_to_compute, FULL, rt], ..Read::default() };
+        read.dedup_globals();
+        assert_eq!(read.kept, [FULL, rt]);
+
+        // SYNC_ALL_SHADING subsumes SYNC_COMPUTE_SHADING with identical access.
+        let mut read = Read { kept: vec![compute_to_compute, compute_to_srv], ..Read::default() };
+        read.dedup_globals();
+        assert_eq!(read.kept, [compute_to_srv]);
+
+        // Mutually subsuming entries keep the first and never drop both.
+        let all_a = Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COPY_DEST, ACCESS_COPY_SOURCE] };
+        let all_b = Global { sync: [SYNC_ALL | SYNC_COPY, SYNC_COPY], ..all_a };
+        let mut read = Read { kept: vec![all_a, all_b], ..Read::default() };
+        read.dedup_globals();
+        assert_eq!(read.kept, [all_a]);
     }
 
     #[test]
