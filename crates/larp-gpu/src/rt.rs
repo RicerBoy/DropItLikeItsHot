@@ -2241,6 +2241,10 @@ fn reuse(dest: u64, hit: cache::Hit) {
             compactable,
             compacted,
             updated: None,
+            shape: 0,
+            flags: 0,
+            refits: 0,
+            inputs: 0,
         },
     );
     #[cfg(feature = "diagnostics")]
@@ -2726,7 +2730,7 @@ fn fast_trace() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| {
         let mode: u8 =
-            std::env::var("LARP_RT_FAST_TRACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(4);
+            std::env::var("LARP_RT_FAST_TRACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3).min(4);
         let what = [
             "off (the title's build flags)",
             "PREFER_FAST_TRACE on top levels and never-refitted bottom levels",
@@ -3849,7 +3853,10 @@ fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
 fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
     static NARROW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let narrow = *NARROW.get_or_init(|| {
-        let on = std::env::var("LARP_RT_NARROW_BARRIERS").is_ok_and(|v| matches!(v.trim(), "1" | "on"));
+        let on = match std::env::var("LARP_RT_NARROW_BARRIERS") {
+            Ok(v) => matches!(v.trim(), "1" | "on"),
+            Err(_) => true,
+        };
         if on {
             tracing::info!("ray tracing: structure copies and instance arrays wait on what they wrote alone (LARP_RT_NARROW_BARRIERS=1)");
         }

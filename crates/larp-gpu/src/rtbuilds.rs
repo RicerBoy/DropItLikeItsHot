@@ -115,7 +115,10 @@ pub(crate) fn instance_barrier() {
 pub(crate) fn top_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_RT_TOP_BATCH").is_ok_and(|v| v.trim() == "1");
+        let on = match std::env::var("LARP_RT_TOP_BATCH") {
+            Ok(v) => v.trim() == "1",
+            Err(_) => true,
+        };
         tracing::info!(
             on,
             "host ray tracing: LARP_RT_TOP_BATCH (a call's top levels: one table upload, one barrier)"
@@ -154,7 +157,10 @@ pub(crate) fn counted(kind: Kind, prims: u64, bytes: u64, flags: u32, dest: u64)
 pub(crate) fn refit_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_RT_REFIT").is_ok_and(|v| v.trim() == "1");
+        let on = match std::env::var("LARP_RT_REFIT") {
+            Ok(v) => v.trim() == "1",
+            Err(_) => true,
+        };
         tracing::info!(
             on,
             "host ray tracing: LARP_RT_REFIT (a full bottom-level build of an unchanged shape made an update)"

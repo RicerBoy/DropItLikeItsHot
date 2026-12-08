@@ -1083,10 +1083,13 @@ impl Wait {
     }
 }
 
-/// A switch read once: `1`, `on`, `true` or `yes` is on, anything else off.
-fn switch_on(name: &str, at: &std::sync::OnceLock<bool>) -> bool {
+/// A switch read once, defaulting to ON unless explicitly set to `0`, `off`, `false`, or `no`.
+fn switch_default_on(name: &str, at: &std::sync::OnceLock<bool>) -> bool {
     *at.get_or_init(|| {
-        let on = std::env::var(name).is_ok_and(|v| parse_on(&v));
+        let on = match std::env::var(name) {
+            Ok(v) => parse_on(&v),
+            Err(_) => true,
+        };
         if on {
             tracing::info!("barriers: {name} on");
         }
@@ -1098,18 +1101,18 @@ fn parse_on(v: &str) -> bool {
     matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
 }
 
-/// `LARP_SCOPED_COPY_BARRIER=1` (off by default; DelusionFix 1.5.2, by way
+/// `LARP_SCOPED_COPY_BARRIER` (on by default; `0` turns it off; DelusionFix 1.5.2, by way
 /// of CNF's larp source of 2026-12-07): the waits around buffer copies on
 /// the card name the buffer stages instead of `SYNC_ALL`.
 pub(crate) fn scoped_copy_barriers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    switch_on("LARP_SCOPED_COPY_BARRIER", &ON)
+    switch_default_on("LARP_SCOPED_COPY_BARRIER", &ON)
 }
 
-/// `LARP_BARRIER_DEDUP=1` (off by default): [`Read::dedup_globals`].
+/// `LARP_BARRIER_DEDUP` (on by default; `0` turns it off): [`Read::dedup_globals`].
 fn dedup_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    switch_on("LARP_BARRIER_DEDUP", &ON)
+    switch_default_on("LARP_BARRIER_DEDUP", &ON)
 }
 
 /// Records the wait `wait` of the layer's own into `list`: its global
@@ -1247,12 +1250,12 @@ pub(crate) struct Transition {
     pub(crate) after: u32,
 }
 
-/// `LARP_BATCH_TRANSITIONS=1` (off by default; larpcity/larp #2112): the
+/// `LARP_BATCH_TRANSITIONS` (on by default; `0` turns it off; larpcity/larp #2112): the
 /// legacy transitions of one title call go to the host in as few `Barrier`
 /// calls as [`transition_runs`] allows, not one call each.
 pub(crate) fn batch_transitions() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::on("LARP_BATCH_TRANSITIONS"))
+    switch_default_on("LARP_BATCH_TRANSITIONS", &ON)
 }
 
 /// The legacy transitions `transitions` of one title call, in order, each as
