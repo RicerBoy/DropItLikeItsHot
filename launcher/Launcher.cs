@@ -594,7 +594,7 @@ namespace Larp
             list.Add(new Opt(Group.Keyboard, "native_input", "Keys reach", "pad",
                 new string[] { "pad", "native" },
                 new string[] { "A stand-in pad", "The game (experimental)" },
-                "How keys and mouse buttons reach the game. A stand-in pad: they press a controller's buttons as controls.ini binds them (the tested way). The game: the game's own controls read the keys, as on a PC (Night6767's native-truekeys; larp makes its bindings from controls.ini, and what it cannot bind natively stays on the stand-in pad). Experimental: not yet tried in this build; switch back if a key stops working.")
+                "How keys and mouse buttons reach the game. A stand-in pad: they press a controller's buttons as controls.ini binds them (the tested way); that pad is laid out for the game's Classic control scheme, so set the game's control scheme to Classic (Settings > Controls > Control scheme): larp cannot read or set it. The game: the game's own controls read the keys, as on a PC (Night6767's native-truekeys; larp makes its bindings from controls.ini, and what it cannot bind natively stays on the stand-in pad). Experimental: not yet tried in this build; switch back if a key stops working.")
                 { Env = "LARP_NATIVE_INPUT", Sets = new string[] { null, "1" } });
             list.Add(new Opt(Group.Keyboard, "mouse_mode", "Mouse look", "direct",
                 new string[] { "direct", "stick" },
@@ -621,11 +621,11 @@ namespace Larp
                 new string[] { "Off", "On" },
                 "On: moving the mouse up looks down. This row wins over controls.ini's invert_y.")
                 { Env = "LARP_MOUSE_INVERT_Y", Sets = new string[] { null, "1" } });
-            list.Add(new Opt(Group.Keyboard, "melee_on_mouse1", "Left click on foot", "with_shoot",
+            list.Add(new Opt(Group.Keyboard, "melee_on_mouse1", "Left click on foot", "separate",
                 new string[] { "with_shoot", "separate" },
                 new string[] { "Shoot and melee", "Shoot only (melee on V)" },
-                "The built-in keymap binds the left mouse button to both shooting and melee on foot, so one click does both. Shoot only: the left button shoots and melee stays on the keymap's other melee key (V; F if controls.ini gives melee no other key). This row wins over controls.ini's melee_on_mouse1.")
-                { Env = "LARP_MELEE_ON_MOUSE1", Sets = new string[] { null, "separate" } });
+                "Shoot only (the default): the left mouse button shoots and melee is V (F if controls.ini gives melee no other key). Shoot and melee: one left click does both, as the built-in keymap is written. Shoot and melee here wins over controls.ini's melee_on_mouse1; at Shoot only controls.ini's is used.")
+                { Env = "LARP_MELEE_ON_MOUSE1", Sets = new string[] { "with_shoot", null } });
             list.Add(new Opt(Group.Keyboard, "vehicle_auto_center", "Vehicle camera", "auto",
                 new string[] { "auto", "off", "on" },
                 new string[] { "Centre after 1.5 s", "Stay where turned", "The game's" },
@@ -1181,7 +1181,7 @@ namespace Larp
             body.Controls.Add(Theme.RowLabel("Key bindings", Inset, y, 32));
             int x = Inset + OptionsPanel.LabelWidth;
             body.Controls.Add(Do(ref x, y, 120, "Show bindings", ShowBindings,
-                "The keys and mouse buttons of every situation (on foot, aiming, driving, flying, menus...): larp's built-in keymap with your controls.ini over it, as larp reads them. Read-only: change them in controls.ini."));
+                "The keys and mouse buttons of every situation (on foot, aiming, driving, flying, menus...): larp's built-in keymap with your controls.ini over it, as larp reads them. Read-only: change them in controls.ini. They are for the game's Classic control scheme: set the game's control scheme to Classic (Settings > Controls > Control scheme)."));
             body.Controls.Add(Do(ref x, y, 140, "Open controls.ini", OpenControls,
                 "Opens the controls.ini larp reads in your text editor (made from the built-in keymap first if there is none). One line an action: action = keys | how, under its [situation]. Read at the game's start."));
             body.Controls.Add(Do(ref x, y, 118, "Reset controls", ResetControls,
@@ -1204,7 +1204,7 @@ namespace Larp
             string path = ControlsIni();
             if (path == null) return;
             string user = File.Exists(path) ? File.ReadAllText(path) : "";
-            string text = KeyBindings.Text(KeyBindings.Merged(KeyBindings.Default(), user, Settings.Value(store, opts, "melee_on_mouse1") == "separate"));
+            string text = KeyBindings.Text(KeyBindings.Merged(KeyBindings.Default(), user, KeyBindings.SeparateMelee(Settings.Value(store, opts, "melee_on_mouse1"), user)));
             using (Form f = new Form())
             {
                 f.Text = "Key bindings - " + (File.Exists(path) ? path : "the built-in keymap (no controls.ini)");

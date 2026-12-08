@@ -298,7 +298,7 @@ fn load_config() -> &'static Binds {
         let melee = env("LARP_MELEE_ON_MOUSE1").ok().or_else(|| custom.get("melee_on_mouse1").cloned());
         if binds::melee_separate(melee.as_deref()) {
             binds.separate_melee();
-            tracing::info!("controls.ini: melee_on_mouse1 = separate: Mouse1 shoots alone on foot");
+            tracing::info!("controls.ini: melee_on_mouse1 = separate (the default): Mouse1 shoots alone on foot, melee on its other keys");
         }
         // Native keyboard and mouse with no bindings file of the user's: one made from these
         // bindings, which then leave the stand-in pad.
@@ -370,7 +370,7 @@ fn world_context() -> binds::Ctx {
     }
     SAID.call_once(|| {
         tracing::info!(
-            "controls.ini: situations read: menus and map, weapon wheel, driving, flying, cycling, on foot, aiming (RMB); not told apart: phone, swimming and parachute ([foot]); [minigame] by its mini_game key"
+            "controls.ini: situations read: menus and map, weapon wheel, driving, flying, cycling, on foot, aiming (RMB); not told apart: phone, swimming and parachute ([foot]); [minigame] by its mini_game key. The keys press a pad laid out for the game's Classic control scheme (larp cannot read or set the game's scheme): set Settings > Controls > Control scheme to Classic"
         )
     });
     if crate::mouselook::menu_or_paused().is_some() {

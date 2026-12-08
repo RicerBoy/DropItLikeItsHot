@@ -697,15 +697,16 @@ const SETTINGS: &[&str] = &[
     "aircraft_sensitivity",
 ];
 
-/// `melee_on_mouse1` (`LARP_MELEE_ON_MOUSE1`): `separate` (true) or `with_shoot`, the
-/// default (the owner's keymap: a left click on foot is melee and shoot together).
+/// `melee_on_mouse1` (`LARP_MELEE_ON_MOUSE1`): `separate` (true), the default since 1.2.4 (the
+/// owner's choice: a left click on foot shoots, melee is V), or `with_shoot` (the keymap as
+/// written: a left click is melee and shoot together).
 pub(super) fn melee_separate(value: Option<&str>) -> bool {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("separate") => true,
-        None | Some("" | "with_shoot") => false,
+        Some("with_shoot") => false,
+        None | Some("" | "separate") => true,
         Some(other) => {
-            tracing::warn!("controls.ini: melee_on_mouse1 = {other}: not with_shoot or separate; with_shoot");
-            false
+            tracing::warn!("controls.ini: melee_on_mouse1 = {other}: not with_shoot or separate; separate");
+            true
         }
     }
 }
@@ -1302,10 +1303,11 @@ mod tests {
 
     #[test]
     fn melee_on_mouse1() {
-        assert!(!melee_separate(None));
+        // Separate unless with_shoot is asked for.
+        assert!(melee_separate(None));
         assert!(!melee_separate(Some(" With_Shoot ")));
         assert!(melee_separate(Some("separate")));
-        assert!(!melee_separate(Some("sometimes")));
+        assert!(melee_separate(Some("sometimes")));
         // The owner's keymap: a left click on foot is melee (B) and shoot (RT) together.
         let mut b = binds("");
         let t = Instant::now();

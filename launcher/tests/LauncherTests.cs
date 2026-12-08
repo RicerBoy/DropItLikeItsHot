@@ -151,8 +151,16 @@ namespace Larp
             // melee_on_mouse1 = separate.
             Same("key bindings: melee apart", keys(KeyBindings.Merged(keymap, "", true), "foot", "melee"), "V | held");
             Same("key bindings: melee on F", keys(KeyBindings.Merged(keymap, "[foot]\nmelee = Mouse1\n", true), "foot", "melee"), "F | held");
+            // What a run does: separate unless the row or controls.ini says with_shoot (the row wins).
+            Same("melee: the default", KeyBindings.SeparateMelee("separate", "").ToString(), "True");
+            Same("melee: controls.ini's with_shoot", KeyBindings.SeparateMelee("separate", "[mouse]\nmelee_on_mouse1 = With_Shoot\n").ToString(), "False");
+            Same("melee: the row's with_shoot", KeyBindings.SeparateMelee("with_shoot", "melee_on_mouse1 = separate\n").ToString(), "False");
+            Same("melee: no row value given", KeyBindings.SeparateMelee(null, "").ToString(), "True");
+            Same("melee: the row's default", Array.Find(Settings.Options(), o => o.Key == "melee_on_mouse1").Otherwise, "separate");
             string text = KeyBindings.Text(plain);
             Same("key bindings: the list has every situation", (text.Contains("On foot  [foot]") && text.Contains("Menus and the map  [menu]") && text.Contains("Cycling  [bicycle]")).ToString(), "True");
+            // larp can neither read nor set the game's control scheme: the list says which one its keys are for.
+            Same("key bindings: the scheme's note first", text.StartsWith(KeyBindings.Scheme).ToString() + KeyBindings.Scheme.Contains("Classic"), "TrueTrue");
             // controls.ini where larp reads it: above bin\, else beside larp.exe, else the package's folder.
             string root = Path.Combine(Path.GetTempPath(), "larp-keys-test-" + Guid.NewGuid().ToString("N"));
             string bin = Path.Combine(root, "bin");
@@ -227,8 +235,8 @@ namespace Larp
             Same("env, the other rows changed", Env(Stored("gradient", "off", "overlay", "off", "flare", "off", "dof", "off", "hdr", "on", "mfg_unlocker", "on", "fg_backend", "streamline", "movies", "all", "prompts", "keys", "cvv", "on", "resolution", "3440x1440", "vignette", "on"), opts),
                 "LARP_CVV=1 LARP_FG_BACKEND=streamline LARP_HDR=1 LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=1 LARP_NO_DOF=1 LARP_NO_LENS_FLARE=1 LARP_NO_SCREEN_GRADIENT=1 LARP_NO_SCREEN_OVERLAY=1 LARP_PROMPTS=keys LARP_SHARPEN_MODE=nis LARP_SKIP_BINK=all LARP_VIBRANCE=0");
             // The sensitivities are settings.ini's (the F10 menu changes them too), not variables.
-            Same("env, the mouse rows", Env(Stored("mouse_mode", "stick", "mouse_sens", "2", "aim_sens", "0.5", "mouse_invert", "on", "vehicle_auto_center", "off", "melee_on_mouse1", "separate", "native_input", "native"), opts),
-                "LARP_LUMASHARPEN=0 LARP_MELEE_ON_MOUSE1=separate LARP_MFG_UNLOCKER=0 LARP_MOUSE_INVERT_Y=1 LARP_MOUSE_MODE=stick LARP_NATIVE_INPUT=1 LARP_NO_VIGNETTE=1 LARP_SHARPEN_MODE=nis LARP_VEHICLE_AUTO_CENTER=off LARP_VIBRANCE=0");
+            Same("env, the mouse rows", Env(Stored("mouse_mode", "stick", "mouse_sens", "2", "aim_sens", "0.5", "mouse_invert", "on", "vehicle_auto_center", "off", "melee_on_mouse1", "with_shoot", "native_input", "native"), opts),
+                "LARP_LUMASHARPEN=0 LARP_MELEE_ON_MOUSE1=with_shoot LARP_MFG_UNLOCKER=0 LARP_MOUSE_INVERT_Y=1 LARP_MOUSE_MODE=stick LARP_NATIVE_INPUT=1 LARP_NO_VIGNETTE=1 LARP_SHARPEN_MODE=nis LARP_VEHICLE_AUTO_CENTER=off LARP_VIBRANCE=0");
             KeyBindingsTests();
             // The names of Upscaler quality: the render sizes larp makes (dlss.rs render_size), also of a wide size.
             Same("quality names, 1440p", string.Join("|", Settings.QualityNames("2560x1440")), "DLAA 100% \u00B7 2560x1440|Ultra quality 77% \u00B7 1968x1104|Quality 67% \u00B7 1712x960|Balanced 58% \u00B7 1488x832|Performance 50% \u00B7 1280x720|Ultra performance 33% \u00B7 848x480");

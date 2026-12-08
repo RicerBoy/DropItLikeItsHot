@@ -12,8 +12,12 @@
   the launcher (look, aiming, vehicle). The lowest is now 0.1, for mice of very high DPI.
 - **Mouse wheel:** one press a notch, 150 ms apart, so a fast scroll no longer runs notches together; high-resolution
   wheels count whole notches.
-- **Left click on foot:** the keymap shoots and punches with one left click; `melee_on_mouse1 = separate` (launcher:
-  "Left click on foot: Shoot only") leaves melee on V.
+- **Left click shoots; melee is V:** on foot a left click no longer shoots and punches at once. The keymap's old way
+  is an option: `melee_on_mouse1 = with_shoot` in controls.ini, or the launcher's "Left click on foot: Shoot and
+  melee".
+- **Set the game's control scheme to Classic** (Settings > Controls > Control scheme) for keyboard and mouse: the
+  keys are laid out for it, and larp can neither read nor change the game's scheme. The launcher's Keyboard and
+  mouse section and its key-bindings list say so.
 - **Native keyboard and mouse (experimental, off by default):** the game's own controls can read the keys and mouse,
   as on a PC, instead of a stand-in controller (Night6767's native-truekeys; launcher: "Keys reach: The game",
   or `LARP_NATIVE_INPUT=1`). larp makes its bindings from your controls.ini; what it cannot bind natively stays as

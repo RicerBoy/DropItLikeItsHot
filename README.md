@@ -135,23 +135,25 @@ its look, the mouse is the right stick as before.
 | `aim_sensitivity` | `LARP_MOUSE_SENS_AIM` | the look's sensitivity times this while aiming on foot (RMB held), 1.0 default; settings.ini / F10 / launcher: `aim_sensitivity` |
 | `vehicle_sensitivity` | `LARP_MOUSE_SENS_VEHICLE` | times this in a car, on a motorbike, a boat or a bicycle; settings.ini / F10 / launcher: `vehicle_sensitivity` |
 | `aircraft_sensitivity` | `LARP_MOUSE_SENS_AIRCRAFT` | times this in a plane, a helicopter or a blimp; settings.ini / F10: `aircraft_sensitivity` |
-| `melee_on_mouse1` | `LARP_MELEE_ON_MOUSE1` | `with_shoot` (default, the keymap's: a left click on foot is shoot and melee together) or `separate` (Mouse1 shoots alone; melee stays on its other keys, V in the keymap, else F) |
+| `melee_on_mouse1` | `LARP_MELEE_ON_MOUSE1` | `separate` (default since 1.2.4: the left click shoots; melee is V, or F where controls.ini gives melee no other key) or `with_shoot` (the keymap as written: a left click on foot is shoot and melee together) |
 | `invert_y` | `LARP_MOUSE_INVERT_Y` | `1`: mouse up looks down |
 | `vehicle_auto_center` | `LARP_VEHICLE_AUTO_CENTER` | `auto` (default): the vehicle camera stays where the mouse turned it until the mouse is still 1.5 s, then centres behind the vehicle; `off`: it stays; `on`: the title's own (as with a pad) |
 
 The four sensitivities are also F10 rows (Controller page) that take effect at once, and the launcher's
 Controls page has the look, aiming and vehicle ones: their value in settings.ini wins over `controls.ini`,
-whose own is used while they are left at default. The launcher's invert-Y and melee rows (the variables) win
-over `controls.ini`; for the other settings `controls.ini` wins. With `bindings.ini` the 1:1 look is
+whose own is used while they are left at default. The launcher's invert-Y row and its melee row at "Shoot and
+melee" (the variables) win over `controls.ini`; for the other settings `controls.ini` wins. With `bindings.ini` the 1:1 look is
 `NativeAim` there, as before, and the per-situation sensitivities do not apply.
 
 **The mouse wheel** turns into one key press a notch (120 units; a high-resolution wheel's parts add up),
 150 ms apart, at most three from one spin, so fast scrolling neither merges notches nor keeps pressing after.
 
-**The game's control scheme:** the default layout's pad side is for the game's **Classic** control scheme
-(Settings > Controls > Control scheme): Shift runs (A), Space jumps (X), Ctrl crouches (L3), melee and reload are
-B. With the game's Default scheme those keys do other things; the native keyboard and mouse below does not
-depend on it for the actions it binds.
+**Set the game's control scheme to Classic** (in the game: Settings > Controls > Control scheme). The keys press
+a pad laid out for the Classic scheme: Shift runs (A), Space jumps (X), Ctrl crouches (L3), reload is B. With
+the game's Default scheme those keys do other things (Shift would jump, Space would punch, Ctrl would sprint). larp can neither
+read nor set the scheme: the game keeps it with the player's profile, not in settings.ini or any setting larp
+knows, and no fork has found it either; the launcher's Keyboard and mouse section, its key-bindings list and
+the log say so too. The native keyboard and mouse below does not depend on the scheme for the actions it binds.
 
 **Short taps** (with `bindings.ini`): a key or mouse button pressed and let go between two of the title's
 frames stays pressed until the title reads the pad once (at most 100 ms), so a quick tap is no longer missed

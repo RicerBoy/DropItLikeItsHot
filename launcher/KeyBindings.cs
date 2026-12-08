@@ -108,15 +108,27 @@ namespace Larp
             return result;
         }
 
-        // The list as the page's window shows it: a heading per situation, an action a line.
+        // What a run does with melee_on_mouse1: the launcher's row when it says with_shoot (its variable), else
+        // controls.ini's value; separate unless with_shoot (larp's default since 1.2.4).
+        public static bool SeparateMelee(string row, string user)
+        {
+            if (row == "with_shoot") return false;
+            string[] line = Lines(user).FindLast(l => l[1] == "melee_on_mouse1");
+            return line == null || !string.Equals(line[2].Trim(), "with_shoot", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // The game's control scheme the stand-in pad is laid out for: larp can neither read nor set it.
+        public const string Scheme = "These keys are for the game's Classic control scheme: set Settings > Controls > Control scheme to Classic in the game.";
+
+        // The list as the page's window shows it: the scheme's note, a heading per situation, an action a line.
         public static string Text(List<string[]> merged)
         {
-            StringBuilder b = new StringBuilder();
+            StringBuilder b = new StringBuilder(Scheme + "\r\n");
             foreach (string[] situation in Situations)
             {
                 List<string[]> rows = merged.FindAll(r => r[0] == situation[0]);
                 if (rows.Count == 0) continue;
-                if (b.Length > 0) b.Append("\r\n");
+                b.Append("\r\n");
                 b.Append(situation[1] + "  [" + situation[0] + "]\r\n");
                 foreach (string[] r in rows)
                     b.Append("  " + r[1].Replace('_', ' ').PadRight(18) + (r[2].Length == 0 ? "-" : r[2]).PadRight(34) + (r[3] == "held" ? "" : r[3]) + "\r\n");
