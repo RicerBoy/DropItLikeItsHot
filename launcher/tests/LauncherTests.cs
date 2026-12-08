@@ -537,6 +537,17 @@ namespace Larp
             ds4.AddRange(ds);
             Same("pads: DS4 and DualSense keep them", (Pads.DualSenseOnly(ds4) != null).ToString(), "False");
 
+            // The card: present ones only, an NVIDIA RTX first (an Intel Arc laptop with a docked RTX was held on FSR).
+            List<KeyValuePair<string, double>> reg = new List<KeyValuePair<string, double>>();
+            reg.Add(new KeyValuePair<string, double>("Intel(R) Arc(TM) A770M Graphics", 16));
+            reg.Add(new KeyValuePair<string, double>("NVIDIA GeForce RTX 4070", 12));
+            reg.Add(new KeyValuePair<string, double>("NVIDIA GeForce RTX 2060", 6));
+            double cardGb;
+            Same("card: present RTX over a bigger Arc", Machine.PickCard(reg, new List<string> { "Intel(R) Arc(TM) A770M Graphics", "NVIDIA GeForce RTX 4070" }, out cardGb) + " " + cardGb, "NVIDIA GeForce RTX 4070 12");
+            Same("card: an absent RTX is passed over", Machine.PickCard(reg, new List<string> { "Intel(R) Arc(TM) A770M Graphics" }, out cardGb), "Intel(R) Arc(TM) A770M Graphics");
+            Same("card: two RTX present, the bigger", Machine.PickCard(reg, new List<string> { "NVIDIA GeForce RTX 2060", "NVIDIA GeForce RTX 4070" }, out cardGb), "NVIDIA GeForce RTX 4070");
+            Same("card: no present list, RTX first as before but by memory among them", Machine.PickCard(reg, new List<string>(), out cardGb), "NVIDIA GeForce RTX 4070");
+
             // MFG Unlocker: the release's SHA256SUMS.txt (v1.7.3's), a name that can't go into a URL, a missing DLL line
             string sums = "004A22747FD00AA0EA906B5D9A6F2F7EF35578631B7F3849DA73CBA811CD1222  MFGUnlocker-v1.7.3.zip" + nl
                 + "AE31D1D40AD47C017E7A61C94B40EE828475EBC544BF4A84711C70B7FA46DB7C  MFGUnlocker.dll" + nl;

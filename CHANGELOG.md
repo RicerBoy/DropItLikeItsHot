@@ -23,6 +23,9 @@
 - `LARP_RT_NARROW_BARRIERS=1`: the ray-tracing instance table waits for all the game's writes again (funk-larp
   13fdf3c31); off by default, unchanged.
 - **Keyboard: E gets in and out of vehicles** (and interacts on foot; F still works too). Shift sprints and Space jumps, as before.
+- **Launcher: DLSS no longer locked on PCs with two graphics cards** (an Intel Arc laptop with a docked RTX showed
+  "RTX cards only" and was held on FSR): it now looks only at the cards Windows reports present and working, and
+  takes an NVIDIA RTX among them first.
 
 ## 1.2.4 (2026-12-07)
 - **Frame generation on every NVIDIA card:** RTX 20/30 get FSR frame generation with DLSS upscaling (and Ray

@@ -80,11 +80,13 @@ namespace Larp
             return GlobalMemoryStatusEx(m) ? m.Total / 1073741824.0 : 0;
         }
 
-        // The card with the most memory of its own: its name and GB, from its driver's registry key (null: none found).
+        // The card larp will run on: its name and GB of its own memory (null: none found). The driver registry key
+        // lists disabled and no longer present cards too, so only the ones Windows reports present and working count
+        // (a laptop with an Intel Arc and a docked RTX showed "RTX cards only" and was held on FSR, 1.2.4); an NVIDIA
+        // RTX among them comes first, else the most memory. No present list (WMI failed): every key, as before.
         public static string Card(out double gb)
         {
-            gb = 0;
-            string name = null;
+            List<KeyValuePair<string, double>> keys = new List<KeyValuePair<string, double>>();
             try
             {
                 using (Microsoft.Win32.RegistryKey cls = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"))
@@ -97,11 +99,48 @@ namespace Larp
                         {
                             object q = k.GetValue("HardwareInformation.qwMemorySize"), d = k.GetValue("HardwareInformation.MemorySize");
                             double bytes = q is long ? (long)q : d is int ? (uint)(int)d : d is byte[] && ((byte[])d).Length >= 4 ? BitConverter.ToUInt32((byte[])d, 0) : 0;
-                            if (bytes / 1073741824.0 > gb) { gb = bytes / 1073741824.0; name = (k.GetValue("DriverDesc") ?? "").ToString(); }
+                            string desc = (k.GetValue("DriverDesc") ?? "").ToString();
+                            if (desc.Length > 0) keys.Add(new KeyValuePair<string, double>(desc, bytes / 1073741824.0));
                         }
                     }
             }
             catch (Exception) { }
+            return PickCard(keys, PresentCards(), out gb);
+        }
+
+        // The display adapters Windows reports present and working (WMI Win32_VideoController, error code 0); empty
+        // when WMI cannot be asked.
+        static List<string> PresentCards()
+        {
+            List<string> names = new List<string>();
+            try
+            {
+                using (System.Management.ManagementObjectSearcher s = new System.Management.ManagementObjectSearcher("SELECT Name, ConfigManagerErrorCode FROM Win32_VideoController"))
+                    foreach (System.Management.ManagementBaseObject o in s.Get())
+                    {
+                        object err = o["ConfigManagerErrorCode"];
+                        if (err != null && Convert.ToInt32(err) != 0) continue;
+                        string n = (o["Name"] ?? "").ToString().Trim();
+                        if (n.Length > 0) names.Add(n);
+                    }
+            }
+            catch (Exception) { }
+            return names;
+        }
+
+        // Of the registry's cards (name, GB) the one larp runs on: only those in present (when present is not empty),
+        // an NVIDIA RTX first, then the most memory.
+        public static string PickCard(List<KeyValuePair<string, double>> keys, List<string> present, out double gb)
+        {
+            gb = 0;
+            string name = null;
+            bool rtx = false;
+            foreach (KeyValuePair<string, double> k in keys)
+            {
+                if (present.Count > 0 && !present.Exists(p => string.Equals(p, k.Key.Trim(), StringComparison.OrdinalIgnoreCase))) continue;
+                bool isRtx = k.Key.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0 && k.Key.IndexOf("RTX", StringComparison.OrdinalIgnoreCase) >= 0;
+                if (name == null || isRtx && !rtx || isRtx == rtx && k.Value > gb) { name = k.Key; gb = k.Value; rtx = isRtx; }
+            }
             return name;
         }
 
