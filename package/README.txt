@@ -35,7 +35,10 @@ What runs write stays in this folder: cache\ (translated shaders, made during th
 loads are slow), data\ (the game's saves and settings), logs\. To report a problem send the log (the
 launcher's newest log, or logs\play.log), BUILD.txt, your card and driver version, and what you saw.
 
-To update: unpack the new package into a new folder and move data\ (and cache\, game-dir.txt) over.
+To update: unpack the new package into a new folder beside the old one and start its larp-launcher.exe. It
+offers to bring over your settings and saves (data\), shaders (cache\) and your own controls.ini from the older
+folder: press Yes, or later Folders > Bring over from an older version... Nothing in the old folder is deleted.
+With the scripts only: move data\ (and cache\, game-dir.txt) over by hand.
 
 Needs Windows 10/11 x64 and a current graphics driver; DLSS needs an NVIDIA RTX card. Resizable BAR on in
 the BIOS is recommended.

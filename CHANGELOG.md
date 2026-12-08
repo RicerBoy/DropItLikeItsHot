@@ -1,6 +1,10 @@
 # larp-dilih changelog
 
 ## 1.2.4 (not released yet)
+- **Launcher: bring over from an older version**: unzip an update into a new folder and start its launcher; it
+  offers to bring over the older folder's settings and saves (`data\`, copied), shaders (`cache\`, moved on the same
+  drive, else copied with a progress bar) and your own `controls.ini`. Also on the Folders page. What it replaces is
+  kept as `.before-carry-over-<date>`; nothing in the old folder is deleted.
 - **Launcher: a sidebar of pages** (by uwutaube, #222): Game, Display, Upscaling, Frame generation, Picture,
   Controls, Folders and Advanced in one smaller, darker window (the Advanced window is gone); each page's entry shows
   what it is set to. No setting, value or default changed, and settings.ini's lines keep their order.

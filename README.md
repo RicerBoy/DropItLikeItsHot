@@ -81,6 +81,25 @@ nothing; `scripts\test-launcher.ps1` tests the rows against larp's source.
 Settings: `%LOCALAPPDATA%\larp-launcher\launcher.ini`;
 logs (larp's output): `%LOCALAPPDATA%\larp-launcher\logs`.
 
+## Updating
+
+Unzip the new version into a new folder beside the old one and start its launcher. When this folder has no saves
+yet and an older larp-dilih folder beside it has some, it asks once a start: "Found larp-dilih <version> in
+<folder>. Bring over your settings, saves and shaders?" (Yes, Not now, Don't ask again). Yes, or Folders →
+**Bring over from an older version…** (a folder picker on the newest larp-dilih folder beside this one), opens a
+dialog that shows that folder's version and what it holds:
+
+- Settings and saves (`data\`): copied, so the old version keeps working; `configure.cmd`'s `game-dir.txt` too.
+- Shaders (`cache\`): moved when both folders are on the same drive (instant, no extra space), else copied with a
+  progress bar and Cancel. The first start then needs no long shader compile.
+- Controls (`controls.ini`): offered only when the old one differs from the new version's default.
+
+Launcher settings (`launcher.ini`) are shared by every version already. What the new folder had is renamed
+`<name>.before-carry-over-<yyyyMMdd-HHmm>`, never deleted; nothing in the old folder is deleted (moved shaders
+are made again if it is started). A game folder (`shaders.rpf` or the game's `.exe` in it) or the launcher's own
+folder is refused. The rows then show the carried `settings.ini`: a row new in this version keeps its default,
+a key this version no longer has is left out.
+
 ## The F10 menu and the performance panel (F1)
 
 F10 opens the settings menu over the game; F1 (or F9, as before) shows the performance panel. Both are drawn in larp-dilih's own
@@ -144,7 +163,7 @@ The default layout is the owner's keymap (another larp build's key mapper, prese
 situation has its own keys, in a section of its own, and [general] works in all of them. The package
 ships it as `controls.ini` (in the repository: `crates/larp-hle/src/modules/gameinput/keymap.txt`);
 without a `controls.ini` larp uses the same layout. A `controls.ini` of yours wins line by line (an
-update's zip carries the default `controls.ini`: keep your own aside when you unpack one over it).
+update's zip carries the default `controls.ini`: unzip it into a new folder and bring yours over, see Updating).
 
 | Section | Used when | How larp knows |
 |---|---|---|

@@ -123,6 +123,86 @@ namespace Larp
                 Same("resolution: larp's " + c.Groups[1].Value + " is a size as it is", Settings.FitSize(c.Groups[1].Value), c.Groups[1].Value);
         }
 
+        static string Touch(string file, string text, int daysAgo)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(file));
+            File.WriteAllText(file, text);
+            File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddDays(-daysAgo));
+            return file;
+        }
+
+        // Bringing things over from an older larp-dilih folder beside this one (CarryOver), in temporary folders.
+        static void CarryOverTests(Opt[] opts)
+        {
+            string top = Path.Combine(Path.GetTempPath(), "larp-launcher-test-carry-" + Guid.NewGuid().ToString("N"));
+            string here = Path.Combine(top, "larp-dilih-new"), a = Path.Combine(top, "larp-dilih-a"), b = Path.Combine(top, "larp-dilih-b"), game = Path.Combine(top, "game");
+            try
+            {
+                Touch(Path.Combine(here, @"bin\larp.exe"), "", 0);
+                Touch(Path.Combine(here, "controls.ini"), "[general]\r\njump = Space\r\n", 0);
+                Touch(Path.Combine(a, "larp-launcher.exe"), "", 5);
+                Directory.CreateDirectory(Path.Combine(a, "data"));
+                Touch(Path.Combine(b, @"bin\larp.exe"), "", 9);
+                Touch(Path.Combine(b, @"data\7952987A\saves\0009000000000001\slot"), "save", 9);
+                Touch(Path.Combine(b, @"data\7952987A\settings.ini"), "[picture]\nupscaler = fsr\nframe_rate = 40\ngone_option = 1\n", 9);
+                Touch(Path.Combine(b, @"cache\pipelines.bin"), "shaders", 9);
+                Touch(Path.Combine(b, "controls.ini"), "[general]\njump = Space\n", 9);
+                // A game folder that also has a launcher and data\ (and is the newest): never a source.
+                Touch(Path.Combine(game, "larp-launcher.exe"), "", 0);
+                Touch(Path.Combine(game, "shaders.rpf"), "", 0);
+                Directory.CreateDirectory(Path.Combine(game, "data"));
+                Directory.CreateDirectory(Path.Combine(top, @"no-data\bin"));
+                Touch(Path.Combine(top, @"no-data\larp-launcher.exe"), "", 0);
+
+                Same("carry: newest older folder", Path.GetFileName(CarryOver.Newest(here, false)), "larp-dilih-a");
+                Same("carry: newest with saves", Path.GetFileName(CarryOver.Newest(here, true)), "larp-dilih-b");
+                Same("carry: refused", (CarryOver.Refuse(game, here) ?? "").Contains("game's folder") + " " + (CarryOver.Refuse(here, here) ?? "").Contains("own folder") + " " + (CarryOver.Refuse(here + "\\", here) != null) + " " + (CarryOver.Refuse(top, here) != null) + " " + (CarryOver.Refuse(b, here) == null),
+                    "True True True True True");
+                Same("carry: backup name", CarryOver.BackupName(@"X:\none\data", new DateTime(2026, 12, 7, 15, 30, 0)), @"X:\none\data.before-carry-over-20261207-1530");
+                Directory.CreateDirectory(Path.Combine(here, "data.before-carry-over-20261207-1530"));
+                Same("carry: backup name taken", Path.GetFileName(CarryOver.BackupName(Path.Combine(here, "data"), new DateTime(2026, 12, 7, 15, 30, 0))), "data.before-carry-over-20261207-1530-2");
+                Directory.Delete(Path.Combine(here, "data.before-carry-over-20261207-1530"));
+                Same("carry: move on the same drive only", CarryOver.SameDrive(@"C:\a\x", @"c:\b") + " " + CarryOver.SameDrive(@"C:\a", @"D:\a"), "True False");
+                Same("carry: controls differ (line ends no) / text / none here / none there",
+                    CarryOver.ControlsDiffer(Path.Combine(b, "controls.ini"), Path.Combine(here, "controls.ini")) + " " + CarryOver.ControlsDiffer(Path.Combine(here, "controls.ini"), Touch(Path.Combine(top, "mine.ini"), "jump = E", 0))
+                    + " " + CarryOver.ControlsDiffer(Path.Combine(b, "controls.ini"), Path.Combine(top, "none.ini")) + " " + CarryOver.ControlsDiffer(Path.Combine(top, "none.ini"), Path.Combine(here, "controls.ini")), "False True True False");
+                Touch(Path.Combine(b, "BUILD.txt"), "larp-dilih tester package larp-dilih-1a2b3c4\r\nBuilt ...", 9);
+                Same("carry: version", CarryOver.Version(b) + " / " + CarryOver.Version(a), "larp-dilih-1a2b3c4 / (version not known)");
+
+
+                // The first start: asked while there are no saves here; never after "Don't ask again".
+                Store s = new Store();
+                string source;
+                Same("carry: asked at the first start", CarryOver.ShouldAsk(s, here, out source) + " " + Path.GetFileName(source ?? ""), "True larp-dilih-b");
+                // A copy cancelled leaves nothing behind; a copy keeps the source and backs up what was here.
+                Touch(Path.Combine(here, @"data\7952987A\settings.ini"), "[picture]\nupscaler = dlss\n", 0);
+                DateTime now = new DateTime(2026, 12, 7, 15, 30, 0);
+                string cancelled = "no";
+                try { CarryOver.Carry(Path.Combine(b, "data"), Path.Combine(here, "data"), false, now, n => { }, () => true); }
+                catch (OperationCanceledException) { cancelled = "yes"; }
+                Same("carry: cancelled copy", cancelled + " " + File.ReadAllText(Path.Combine(here, @"data\7952987A\settings.ini")).Trim() + " " + Directory.Exists(Path.Combine(here, "data.carrying")), "yes [picture]\nupscaler = dlss False");
+                long counted = 0;
+                string kept = CarryOver.Carry(Path.Combine(b, "data"), Path.Combine(here, "data"), false, now, n => counted += n, () => false);
+                Same("carry: data copied, old kept, backup made", Path.GetFileName(kept) + " " + File.Exists(Path.Combine(b, @"data\7952987A\saves\0009000000000001\slot")) + " " + CarryOver.HasSaves(Path.Combine(here, "data")) + " " + (counted == CarryOver.Size(Path.Combine(b, "data"))),
+                    "data.before-carry-over-20261207-1530 True True True");
+                Same("carry: no question once saves are here", CarryOver.ShouldAsk(new Store(), here, out source).ToString(), "False");
+                Same("carry: cache moved", CarryOver.Carry(Path.Combine(b, "cache"), Path.Combine(here, "cache"), true, now, n => { }, () => false) + " " + Directory.Exists(Path.Combine(b, "cache")) + " " + File.Exists(Path.Combine(here, @"cache\pipelines.bin")), " False True");
+                // The rows from the carried settings.ini: its values in, a key this version lacks ignored, a row it lacks at its default.
+                Store rows = Stored("synced", "1");
+                Settings.Pull(rows, opts, Path.Combine(here, @"data\7952987A\settings.ini"));
+                Same("carry: settings reloaded", Settings.Value(rows, opts, "upscaler") + " " + Settings.Value(rows, opts, "fps") + " " + Settings.Value(rows, opts, "hud_scale") + " " + rows.Has("gone_option"), "fsr 40 100% False");
+                // A data folder set inside the old folder points here after it is carried.
+                Store folders = Stored("data_dir", Path.Combine(b, "data"), "cache_dir", @"Z:\elsewhere\cache");
+                CarryOver.Repoint(folders, b, here, true, true);
+                Same("carry: folders pointed here", folders.Get("data_dir", "") + "|" + folders.Get("cache_dir", ""), Path.Combine(here, "data") + @"|Z:\elsewhere\cache");
+
+                Directory.Delete(Path.Combine(here, "data"), true);
+                CarryOver.NeverAsk(Store.Load());
+                Same("carry: don't ask again kept", Store.Load().Get(CarryOver.AskKey, "") + " " + CarryOver.ShouldAsk(Store.Load(), here, out source), "never False");
+            }
+            finally { try { Directory.Delete(top, true); } catch (IOException) { } try { Directory.Delete(Store.Dir, true); } catch (IOException) { } }
+        }
+
         static int Main(string[] args)
         {
             // The launcher's own settings file (a panel saves it at every pick): in a folder of this run.
@@ -336,6 +416,8 @@ namespace Larp
                 Same("logs folder, of a file", Settings.LogFolder(Path.Combine(logs, "larp-1.log")), logs);
             }
             finally { try { Directory.Delete(dir, true); } catch (IOException) { } }
+
+            CarryOverTests(opts);
 
             Console.WriteLine(fails == 0 ? "launcher tests: all pass" : "launcher tests: " + fails + " failed");
             return fails == 0 ? 0 : 1;

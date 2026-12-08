@@ -42,8 +42,10 @@ Good to know
 - Your saves and settings are in data\ beside the launcher; shader caches are in cache\.
 
 Updating to a newer version
-Unzip the new version into a new folder, then move data\ and cache\ (and game-dir.txt if there is
-one) from the old folder into it.
+Unzip the new version into a new folder (next to the old one), then start its larp-launcher.exe.
+It asks "Bring over your settings, saves and shaders?": press Yes, then Bring over. (Later: the
+Folders page, "Bring over from an older version...".) Your saves, settings, shaders and own
+controls come over; nothing in the old folder is deleted.
 
 If something goes wrong
 - The game closes or the screen freezes: update your graphics driver first, then try again.
