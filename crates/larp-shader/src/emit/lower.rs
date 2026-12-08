@@ -4123,6 +4123,14 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, zeros, signed, r)
     }
 
+    fn fbin(&mut self, op: Bin, a: V, b: V) -> V {
+        if levers::host_float_on() {
+            self.s.m.bin_fmf(self.cur, op, a, b, super::bitcode::fmf::HOST)
+        } else {
+            self.s.m.bin(self.cur, op, a, b)
+        }
+    }
+
     fn fmad(&mut self, a: V, b: V, c: V) -> V {
         self.s.op(
             self.cur,
@@ -9627,10 +9635,10 @@ impl<'a> Lower<'a> {
             | "v_max_f32" | "v_min_f32" => {
                 let (a, bb) = (f(self, 0)?, f(self, 1)?);
                 let r = match name {
-                    "v_add_f32" => self.s.m.bin(c, Bin::Add, a, bb),
-                    "v_sub_f32" => self.s.m.bin(c, Bin::Sub, a, bb),
-                    "v_subrev_f32" => self.s.m.bin(c, Bin::Sub, bb, a),
-                    "v_mul_f32" => self.s.m.bin(c, Bin::Mul, a, bb),
+                    "v_add_f32" => self.fbin(Bin::Add, a, bb),
+                    "v_sub_f32" => self.fbin(Bin::Sub, a, bb),
+                    "v_subrev_f32" => self.fbin(Bin::Sub, bb, a),
+                    "v_mul_f32" => self.fbin(Bin::Mul, a, bb),
                     "v_mul_legacy_f32" => self.legacy_mul(inst, a, bb),
                     "v_max_f32" => self.max_min(true, a, bb),
                     _ => self.max_min(false, a, bb),
@@ -9744,6 +9752,13 @@ impl<'a> Lower<'a> {
             }
             "v_div_fixup_f32" => {
                 let (q, den, num) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
+                if levers::host_float_on() {
+                    // Exact IEEE-754 division `num / den` replaces the ~115-op RDNA2
+                    // software Newton-Raphson sequence (`v_div_scale`/`v_div_fmas`/`v_div_fixup`);
+                    // DCE removes the dead scaling/refinement instructions.
+                    let r = self.s.m.bin(c, Bin::SDiv, num, den);
+                    return float(self, r);
+                }
                 let (qi, di, ni) = (self.as_int(q), self.as_int(den), self.as_int(num));
                 let (ksign, kabs, kinf) = (
                     self.s.m.i32(0x8000_0000),
@@ -9808,8 +9823,12 @@ impl<'a> Lower<'a> {
                 let r = match name {
                     "v_fmac_f32" => self.fmad(a, bb, acc),
                     "v_mac_f32" => {
-                        let m = self.s.m.bin(c, Bin::Mul, a, bb);
-                        self.s.m.bin(c, Bin::Add, m, acc)
+                        if levers::host_float_on() {
+                            self.fmad(a, bb, acc)
+                        } else {
+                            let m = self.s.m.bin(c, Bin::Mul, a, bb);
+                            self.s.m.bin(c, Bin::Add, m, acc)
+                        }
                     }
                     _ => {
                         let m = self.legacy_mul(inst, a, bb);
@@ -9820,12 +9839,15 @@ impl<'a> Lower<'a> {
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let m = if name == "v_mad_legacy_f32" {
-                    self.legacy_mul(inst, a, bb)
+                let r = if name == "v_mad_legacy_f32" {
+                    let m = self.legacy_mul(inst, a, bb);
+                    self.s.m.bin(c, Bin::Add, m, cc)
+                } else if levers::host_float_on() {
+                    self.fmad(a, bb, cc)
                 } else {
-                    self.s.m.bin(c, Bin::Mul, a, bb)
+                    let m = self.s.m.bin(c, Bin::Mul, a, bb);
+                    self.s.m.bin(c, Bin::Add, m, cc)
                 };
-                let r = self.s.m.bin(c, Bin::Add, m, cc);
                 float(self, r)
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {
@@ -9844,10 +9866,12 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
-                // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
+                // On RDNA2 the hardware reciprocal is approximate (1 ULP); with
+                // LARP_HOST_FLOAT=1 emit fast-math `arcp` so NVIDIA lowers `1.0 / a`
+                // to a single `MUFU.RCP` instead of a ~15-op IEEE division.
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
-                let r = self.s.m.bin(c, Bin::SDiv, one, a);
+                let r = self.fbin(Bin::SDiv, one, a);
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
@@ -10789,10 +10813,10 @@ impl<'a> Lower<'a> {
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let r = match name {
-                "v_add_f16" => self.s.m.bin(c, Bin::Add, a, b),
-                "v_sub_f16" => self.s.m.bin(c, Bin::Sub, a, b),
-                "v_subrev_f16" => self.s.m.bin(c, Bin::Sub, b, a),
-                "v_mul_f16" => self.s.m.bin(c, Bin::Mul, a, b),
+                "v_add_f16" => self.fbin(Bin::Add, a, b),
+                "v_sub_f16" => self.fbin(Bin::Sub, a, b),
+                "v_subrev_f16" => self.fbin(Bin::Sub, b, a),
+                "v_mul_f16" => self.fbin(Bin::Mul, a, b),
                 "v_max_f16" => self.max_min(true, a, b),
                 _ => self.max_min(false, a, b),
             };
@@ -10852,7 +10876,7 @@ impl<'a> Lower<'a> {
                 "v_rcp_f16" => {
                     let a = self.half_fsrc(inst, 0)?;
                     let one = self.s.m.f32(1.0f32.to_bits());
-                    self.s.m.bin(c, Bin::SDiv, one, a)
+                    self.fbin(Bin::SDiv, one, a)
                 }
                 _ => {
                     let a = self.half_fsrc(inst, 0)?;
@@ -11099,8 +11123,8 @@ impl<'a> Lower<'a> {
             }
             let r = if float {
                 let mut f = match op {
-                    "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
-                    "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
+                    "add_f16" => self.fbin(Bin::Add, xs[0], xs[1]),
+                    "mul_f16" => self.fbin(Bin::Mul, xs[0], xs[1]),
                     "min_f16" => self.max_min(false, xs[0], xs[1]),
                     "max_f16" => self.max_min(true, xs[0], xs[1]),
                     // shortcut: FMad in f32, as v_fma_f16.

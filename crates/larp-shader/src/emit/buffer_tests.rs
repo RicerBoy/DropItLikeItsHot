@@ -731,4 +731,46 @@ mod gpu {
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
+
+    #[test]
+    fn host_float_fast_math_and_div_validate_and_run() {
+        // VOP2: v_add_f32 (0x03), v_mul_f32 (0x08); VOP1: v_rcp_f32 (0x2A);
+        // VOP3: v_mad_f32 (0x141), v_div_fixup_f32 (0x15F).
+        let vop2 = |op: u32, vdst: u8, vsrc1: u8, src0: u16| -> u32 {
+            (op << 25) | (u32::from(vdst) << 17) | (u32::from(vsrc1) << 9) | u32::from(src0 & 0x1FF)
+        };
+        let vop3 = |op: u32, vdst: u8, s0: u16, s1: u16, s2: u16| -> [u32; 2] {
+            [
+                (0x35u32 << 26) | ((op & 0x3FF) << 16) | u32::from(vdst),
+                u32::from(s0 & 0x1FF) | (u32::from(s1 & 0x1FF) << 9) | (u32::from(s2 & 0x1FF) << 18),
+            ]
+        };
+        // Inputs in v1=a, v2=b, v3=c:
+        // v5 = v_add_f32(v1, v2) = a + b
+        // v6 = v_mul_f32(v5, v3) = (a + b) * c
+        // v7 = v_rcp_f32(v2) = 1.0 / b
+        // [v0] = v_mad_f32(v6, v7, v3) = (a + b) * c / b + c
+        let mut body = vec![
+            vop2(0x03, 5, 2, vgpr(1)),
+            vop2(0x08, 6, 3, vgpr(5)),
+            vop1(0x2A, 7, vgpr(2)),
+        ];
+        body.extend(vop3(0x141, 0, vgpr(6), vgpr(7), vgpr(3)));
+        let shader = build_valu_cs(&body);
+        let case = [3.0f32.to_bits(), 5.0f32.to_bits(), 2.0f32.to_bits(), 0];
+        let want = (3.0f32 + 5.0) * 2.0 / 5.0 + 2.0; // 5.2
+        run_cases(&shader, &[case], |backend, _, got| {
+            let gf = f32::from_bits(got);
+            assert!((gf - want).abs() < 1e-5, "{backend}: got {gf}, want {want}");
+        });
+
+        // Also test v_div_fixup_f32(q=v1, den=v2, num=v3) -> num / den.
+        let div_body = vop3(0x15F, 0, vgpr(1), vgpr(2), vgpr(3));
+        let div_shader = build_valu_cs(&div_body);
+        let div_case = [(7.0f32 / 2.0).to_bits(), 2.0f32.to_bits(), 7.0f32.to_bits(), 0];
+        run_cases(&div_shader, &[div_case], |backend, _, got| {
+            let gf = f32::from_bits(got);
+            assert!((gf - 3.5).abs() < 1e-6, "{backend}: div got {gf}, want 3.5");
+        });
+    }
 }

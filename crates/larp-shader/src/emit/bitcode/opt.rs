@@ -92,7 +92,7 @@ pub(crate) struct Usage {
 /// What makes two instructions without an effect the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
-    Bin(u8, V, V),
+    Bin(u8, u8, V, V),
     Cast(u8, Ty, V),
     Cmp(u8, V, V),
     Select(V, V, V),
@@ -514,6 +514,8 @@ impl Module {
                     Some(52) if args.len() == 4 => k(args[1]).map_or(ANY, |w| (1u64 << (w & 31)) - 1),
                     // ThreadIdInGroup, FlattenedThreadIdInGroup: below a group's 1,024 threads
                     Some(95 | 96) => 1023,
+                    // LegacyF32ToF16: low 16 bits hold the half, high 16 bits are zero
+                    Some(130) => 0xFFFF,
                     _ => ANY,
                 }
             }
@@ -1205,7 +1207,7 @@ impl Module {
                 } else {
                     (*a, *b)
                 };
-                Key::Bin(*op as u8, a, b)
+                Key::Bin(*op as u8, inst.fmf, a, b)
             }
             Op::Cast(op, v) => Key::Cast(*op as u8, inst.ty, *v),
             Op::Cmp(p, a, b) => {

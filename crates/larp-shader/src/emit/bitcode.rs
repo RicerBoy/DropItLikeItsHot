@@ -156,10 +156,24 @@ enum Op {
     CmpXchg(V, V, V),
 }
 
+/// LLVM 3.7 / DXIL fast-math flags for floating-point binary ops (`FUNC_CODE_INST_BINOP`).
+#[allow(dead_code)]
+pub(crate) mod fmf {
+    pub const UNSAFE: u8 = 1 << 0;
+    pub const NO_NANS: u8 = 1 << 1;
+    pub const NO_INFS: u8 = 1 << 2;
+    pub const NO_SIGNED_ZEROS: u8 = 1 << 3;
+    pub const ARCP: u8 = 1 << 4;
+    pub const HOST: u8 = UNSAFE | NO_SIGNED_ZEROS | ARCP;
+    pub const FAST: u8 = UNSAFE | NO_NANS | NO_INFS | NO_SIGNED_ZEROS | ARCP;
+}
+
 #[derive(Debug, Clone)]
 struct Inst {
     ty: Ty,
     op: Op,
+    /// Optional LLVM 3.7 fast-math flags for float `Op::Bin` (0 = omitted / strict IEEE).
+    fmf: u8,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -409,7 +423,7 @@ impl Module {
 
     fn push(&mut self, block: usize, ty: Ty, op: Op) -> V {
         let i = self.insts.len() as u32;
-        self.insts.push(Inst { ty, op });
+        self.insts.push(Inst { ty, op, fmf: 0 });
         // Terminators are kept apart, so a block can still grow at its end.
         self.blocks[block].body.push(i);
         V::Inst(i)
@@ -418,6 +432,14 @@ impl Module {
     pub fn bin(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
         let ty = self.type_of(a);
         self.push(block, ty, Op::Bin(op, a, b))
+    }
+
+    pub fn bin_fmf(&mut self, block: usize, op: Bin, a: V, b: V, fmf: u8) -> V {
+        let ty = self.type_of(a);
+        let i = self.insts.len() as u32;
+        self.insts.push(Inst { ty, op: Op::Bin(op, a, b), fmf });
+        self.blocks[block].body.push(i);
+        V::Inst(i)
     }
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
         self.push(block, to, Op::Cast(op, v))
@@ -453,6 +475,7 @@ impl Module {
         self.insts.push(Inst {
             ty,
             op: Op::Phi(Vec::new()),
+            fmf: 0,
         });
         self.blocks[block].phis.push(i);
         V::Inst(i)
@@ -1098,7 +1121,13 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b) => {
+                        if inst.fmf != 0 {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, u64::from(inst.fmf)]);
+                        } else {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64]);
+                        }
+                    }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
