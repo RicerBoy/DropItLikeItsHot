@@ -1177,6 +1177,7 @@ namespace Larp
         bool filling;
         readonly HelpPane help;   // the card with the text of the setting in hand: the window's
         readonly ToolTip tips = new ToolTip();
+        readonly Dictionary<string, Label> labels = new Dictionary<string, Label>();
         public const int LabelWidth = 140, RowHeight = 28, RowPitch = 36;
         readonly Action changed;
 
@@ -1211,6 +1212,7 @@ namespace Larp
                 if (o.Disabled != null) { tips.SetToolTip(l, o.Disabled); c.Enabled = false; }
                 Controls.Add(c);
                 picks[o.Key] = pick;
+                labels[o.Key] = l;
                 y += RowPitch;
             }
             Height = y - (RowPitch - RowHeight);
@@ -1245,6 +1247,17 @@ namespace Larp
             store.Save();
             help.Set(o.Label, o.Hint);
             changed();
+        }
+
+        // The rows greyed out or not again, after a row's Disabled changed (the Controls page, by the pad found).
+        public void Grey()
+        {
+            foreach (Opt o in options)
+            {
+                ((Control)picks[o.Key]).Enabled = o.Disabled == null;
+                labels[o.Key].ForeColor = o.Disabled == null ? Theme.Text : Theme.Faint;
+                tips.SetToolTip(labels[o.Key], o.Disabled);
+            }
         }
 
         // A row's control, by the row's key: which value it shows, and picking one as the player does.

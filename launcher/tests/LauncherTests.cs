@@ -235,7 +235,7 @@ namespace Larp
                 // No file yet: one is made with the rows.
                 Settings.Push(Stored("synced", "1", "upscaler", "fsr"), opts, ini);
                 Same("a new settings.ini", File.ReadAllText(ini).Replace("\r\n", "|"),
-                    "[picture]|frame_generator = default|vram_limit = off|ds_haptics = off|ds_trigger_strength = 100%|ds_triggers = default|pad_rumble = on|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|texture_detail = full|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_rate = 60|frame_generation = off|upscaler_mode = performance|upscaler = fsr|resolution = 2560x1440|");
+                    "[picture]|frame_generator = default|vram_limit = off|ds_lightbar = default|ds_haptics = off|ds_trigger_strength = 100%|ds_triggers = default|pad_rumble = on|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|texture_detail = full|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_rate = 60|frame_generation = off|upscaler_mode = performance|upscaler = fsr|resolution = 2560x1440|");
                 File.WriteAllText(ini, "; larp's settings\n[picture]\nupscaler = dlss-rr ; mine\nupscaler_mode = default\nframe_rate = 40\ngamma = 12\ntexture_detail = 0.25\n[untested]\nwater_quality = high\n");
                 Store s = Stored("synced", "1", "upscaler_mode", "quality", "fps", "60");
                 Settings.Pull(s, opts, ini);
@@ -243,7 +243,7 @@ namespace Larp
                 s.Set("framegen", "2x");
                 Settings.Push(s, opts, ini);
                 Same("pushed", File.ReadAllText(ini).Replace("\r\n", "|"),
-                    "; larp's settings|[picture]|frame_generator = default|vram_limit = off|ds_haptics = off|ds_trigger_strength = 100%|ds_triggers = default|pad_rumble = on|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_generation = 2x|resolution = 2560x1440|upscaler = dlss-rr ; mine|upscaler_mode = quality|frame_rate = 40|gamma = 12|texture_detail = full|[untested]|water_quality = high|");
+                    "; larp's settings|[picture]|frame_generator = default|vram_limit = off|ds_lightbar = default|ds_haptics = off|ds_trigger_strength = 100%|ds_triggers = default|pad_rumble = on|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_generation = 2x|resolution = 2560x1440|upscaler = dlss-rr ; mine|upscaler_mode = quality|frame_rate = 40|gamma = 12|texture_detail = full|[untested]|water_quality = high|");
                 DateTime written = File.GetLastWriteTimeUtc(ini);
                 Settings.Push(s, opts, ini);
                 Same("nothing changed, nothing written", File.GetLastWriteTimeUtc(ini).Ticks.ToString(), written.Ticks.ToString());
@@ -270,7 +270,7 @@ namespace Larp
                 Settings.Pull(s, opts, ini);
                 Settings.Push(s, opts, ini);
                 Same("an older launcher's choices", File.ReadAllText(ini).Replace("\r\n", "|"),
-                    "[picture]|frame_generator = dlss|vram_limit = off|ds_haptics = off|ds_trigger_strength = 100%|ds_triggers = default|pad_rumble = on|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|texture_detail = 1 level down|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_generation = 3x|resolution = 2560x1440|upscaler = dlss|upscaler_mode = performance|frame_rate = 40|");
+                    "[picture]|frame_generator = dlss|vram_limit = off|ds_lightbar = default|ds_haptics = off|ds_trigger_strength = 100%|ds_triggers = default|pad_rumble = on|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|texture_detail = 1 level down|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_generation = 3x|resolution = 2560x1440|upscaler = dlss|upscaler_mode = performance|frame_rate = 40|");
                 // From then on the file's (F10's) value comes in.
                 File.WriteAllText(ini, File.ReadAllText(ini).Replace("upscaler = dlss", "upscaler = off"));
                 Settings.Pull(s, opts, ini);
@@ -347,8 +347,15 @@ namespace Larp
             Same("pads: none", Pads.Summary(Pads.Parse("sdl SDL 3.4.22" + nl)), "Keyboard");
             Same("pads: line", Pads.Status(ds, true), "Connected: DualSense Wireless Controller (PlayStation 5), Xbox Series X Controller (Xbox).");
             List<Pads.Pad> nosdl = Pads.Parse("sdl missing SDL3.dll not loaded from X:/pkg/bin/SDL3.dll" + nl + "pad ps4 hid DualShock 4" + nl);
-            Same("pads: without SDL3.dll", Pads.Summary(nosdl) + " / " + Pads.Status(nosdl, false), "DualShock 4 / Connected: DualShock 4 (PlayStation 4). PlayStation controllers need SDL3.dll beside larp.exe.");
+            Same("pads: without SDL3.dll", Pads.Summary(nosdl) + " / " + Pads.Status(nosdl, false), "DualShock 4 / Connected: DualShock 4 (PlayStation 4). Adaptive triggers and haptics are DualSense only. PlayStation controllers need SDL3.dll beside larp.exe.");
             Same("pads: no answer", Pads.Parse(null).Count.ToString(), "0");
+            // A DualShock 4 alone greys out the DualSense's rows; with a DualSense too, or none, they stay.
+            List<Pads.Pad> ds4 = Pads.Parse("sdl SDL 3.4.22" + nl + "pad ps4 sdl-bluetooth PS4 Controller" + nl);
+            Same("pads: DS4 summary and line", Pads.Summary(ds4) + " / " + Pads.Status(ds4, true), "DualShock 4 / Connected: PS4 Controller (PlayStation 4, Bluetooth). Adaptive triggers and haptics are DualSense only.");
+            Same("pads: DS4 greys the DualSense rows", (Pads.DualSenseOnly(ds4) != null).ToString(), "True");
+            Same("pads: DualSense keeps them", (Pads.DualSenseOnly(ds) != null).ToString() + (Pads.DualSenseOnly(new List<Pads.Pad>()) != null).ToString(), "FalseFalse");
+            ds4.AddRange(ds);
+            Same("pads: DS4 and DualSense keep them", (Pads.DualSenseOnly(ds4) != null).ToString(), "False");
 
             Console.WriteLine(fails == 0 ? "launcher tests: all pass" : "launcher tests: " + fails + " failed");
             return fails == 0 ? 0 : 1;

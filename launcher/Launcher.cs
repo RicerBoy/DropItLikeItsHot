@@ -383,9 +383,17 @@ namespace Larp
         public static string Status(List<Pad> pads, bool sdl)
         {
             List<string> each = new List<string>();
-            foreach (Pad p in pads) each.Add(p.Name + " (" + Kind(p.Type) + ")");
+            foreach (Pad p in pads) each.Add(p.Name + " (" + Kind(p.Type) + (p.Source.EndsWith("bluetooth") ? ", Bluetooth" : "") + ")");
             string line = pads.Count == 0 ? "No controller connected: keyboard and mouse." : "Connected: " + string.Join(", ", each.ToArray()) + ".";
+            if (DualSenseOnly(pads) != null) line += " Adaptive triggers and haptics are DualSense only.";
             return sdl ? line : line + " PlayStation controllers need SDL3.dll beside larp.exe.";
+        }
+
+        // Why the DualSense's rows (adaptive triggers, their strength, haptics) are greyed out: a DualShock 4
+        // and no DualSense connected; null otherwise.
+        public static string DualSenseOnly(List<Pad> pads)
+        {
+            return pads.Exists(p => p.Type == "ps4") && !pads.Exists(p => p.Type == "ps5") ? "DualSense only: a DualShock 4 has no adaptive triggers or haptics." : null;
         }
     }
 
@@ -677,6 +685,11 @@ namespace Larp
                 new string[] { "off", "on" },
                 new string[] { "Off", "On" },
                 "A DualSense connected by USB plays the PlayStation version's haptic effects on its actuators (through the controller's audio device; Bluetooth has none). New in 1.2.4, so off by default." + f10) { Ini = "ds_haptics" });
+            list.Add(new Opt(Group.Controls, "ds_lightbar", "Light bar", "default",
+                new string[] { "default", "red", "amber", "white", "off" },
+                new string[] { "Game colours", "Red", "Amber", "White", "Off" },
+                "The light bar of a DualSense or DualShock 4: the game's colours (the PlayStation version's magenta, police red and blue), a fixed colour, or off (left as the pad has it)." + f10)
+                { Ini = "ds_lightbar", Notes = new string[] { "Magenta, and the colours the game sets.", null, null, null, null } });
             list.Add(new Opt(Group.Controls, "mouse_mode", "Mouse look", "direct",
                 new string[] { "direct", "stick" },
                 new string[] { "1:1 camera", "Right stick" },
@@ -1040,7 +1053,7 @@ namespace Larp
 
         // The layout, in pixels of a 96-DPI screen: a sidebar of pages, and the page shown beside it: its title,
         // a card of its rows, a card with the help for the setting in hand, and the status line at the bottom.
-        const int W = 864, H = 600, Side = 224, Pad = 24, CardTop = 92, Inset = 20, HelpH = 96, StatusTop = H - 36;
+        const int W = 864, H = 636, Side = 224, Pad = 24, CardTop = 92, Inset = 20, HelpH = 96, StatusTop = H - 36;
         const int ContentW = W - Side, RowsW = ContentW - 2 * Pad, InnerW = RowsW - 2 * Inset;
 
         public MainForm()
@@ -1276,6 +1289,11 @@ namespace Larp
                         padsAsked = false;
                         List<Pads.Pad> pads = Pads.Parse(said);
                         abouts[at].Text = said == null ? "Mouse and keyboard, and the button pictures in the game's prompts" : Pads.Status(pads, sdl);
+                        // A DualShock 4 alone: the DualSense's rows greyed out (rumble, prompts and the light bar stay).
+                        string only = Pads.DualSenseOnly(pads);
+                        foreach (Opt o in opts)
+                            if (o.Key == "ds_triggers" || o.Key == "ds_trigger_strength" || o.Key == "ds_haptics") o.Disabled = only;
+                        foreach (OptionsPanel p in panels) p.Grey();
                         abouts[at].ForeColor = sdl || said == null ? Theme.Dim : Theme.Accent;
                         padSummary = said == null ? "" : Pads.Summary(pads);
                         Values();
