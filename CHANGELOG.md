@@ -20,6 +20,8 @@
   finished picture.
 - **Screen gradient can't be turned off for now: it broke the sky around the sun (#203).** The launcher's row is held
   On and `LARP_NO_SCREEN_GRADIENT=1` is ignored (one log line) unless `LARP_DEV=1`.
+- `LARP_RT_NARROW_BARRIERS=1`: the ray-tracing instance table waits for all the game's writes again (funk-larp
+  13fdf3c31); off by default, unchanged.
 
 ## 1.2.4 (2026-12-07)
 - **Frame generation on every NVIDIA card:** RTX 20/30 get FSR frame generation with DLSS upscaling (and Ray

@@ -444,3 +444,6 @@ GPU fixes for 1.2.5 (branch `fix/gpu-125`), read from each change's diff and por
 - larpcity/larp #2259 by laranjeirajulianoo (head 8f4524d6c, GPL-3.0-or-later): the copy-source barrier around a
   readback item's copy (`crates/larp-gpu/src/list.rs` `copy_into_block`, `barriers.rs` `resolve_subresource_layout`,
   `host.rs` `layout_of_now`, `resource.rs` `layout_of`).
+- funkyraptorzz/funk-larp 13fdf3c31 by finn (github.com/funkyraptorzz/funk-larp, GPL-3.0), that change alone: the full
+  UAV barrier before the ray-tracing instance-table pass (`crates/larp-gpu/src/rt.rs` `record_jobs`) with
+  `LARP_RT_NARROW_BARRIERS=1`.

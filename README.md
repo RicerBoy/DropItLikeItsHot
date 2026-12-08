@@ -749,6 +749,8 @@ counts the builds it changed a frame.
 buffers they wrote alone (UAV barriers on those resources) instead of on every unordered-access write before them.
 Less card idle inside the structure builds where other compute work is in flight. From CNF's larp 2026-12-07 by way
 of cuddlyblanket/larp-frontier (bdbfdeb50; on by default there), `crates/larp-gpu/src/rt.rs` `uav_barrier_for`.
+The instance-table pass keeps the full barrier either way: the title's own compute writes to the instance buffer it
+reads must land first (funk-larp 13fdf3c31).
 
 ## GIMZZY ports (dev switches, 1.2.3)
 
