@@ -60,6 +60,10 @@ pub enum Target {
     /// Opt-in NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR /
     /// expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable: 0 off, 1 on.
     NvapiCvv,
+    /// Live ray-tracing denoiser clarity tuning (`larp_hle::rt_clarity`):
+    /// 0 off (stock console denoisers), 1 crisp (tighter SR/RTGI for native DLSS/DLAA),
+    /// 2 rr_passthrough (disables console SR temporal+ATrous cleanly for DLSS-RR).
+    RtClarity,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
@@ -203,6 +207,7 @@ impl Target {
             Target::KeptTextures => Some("a 24th of the target (128 MB to 1 GB)"),
             Target::KeptAutoCap => Some("on"),
             Target::Launcher => Some("auto"),
+            Target::RtClarity => Some("off"),
         }
     }
 
@@ -234,7 +239,8 @@ impl Target {
             | Target::VramLimit
             | Target::KeptTextures
             | Target::KeptAutoCap
-            | Target::Launcher => false,
+            | Target::Launcher
+            | Target::RtClarity => false,
         }
     }
 }
@@ -418,6 +424,9 @@ const MOUSE_SENS: &[Choice] =
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
+/// BVH quality levels including the title's compiled tier 4 (`ultra+`: 1.0x HD
+/// ray-tracing meshes, expanded near/detail cutoffs, 16/16 dynamic slices).
+const QUALITY_BVH: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0), c("ultra+", 4.0)];
 /// Medium and up only (owner, 2026-12-06): the title's own value is Low. The 16 x 16 tile
 /// blocks on lit floors, walls and people are not this setting's doing (seen at Medium too);
 /// ISSUES.md tracks them.
@@ -1015,6 +1024,16 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "rt_clarity",
+        page: Page::Picture,
+        label: "RT denoiser clarity",
+        about: "Tunes the title's stochastic reflection, RTGI probe, and RT local shadow denoisers live: off (stock console), crisp (sharper native DLSS/DLAA, less temporal smear, longer reflection trace distance), or rr_passthrough (disables console SR temporal+ATrous cleanly without black-screening for DLSS Ray Reconstruction).",
+        target: Target::RtClarity,
+        choices: &[c("off", 0.0), c("crisp", 1.0), c("rr_passthrough", 2.0)],
+        when: When::Now,
+        env: Some("LARP_RT_CLARITY"),
+    },
+    Setting {
         key: "scaling_mode",
         page: Page::Picture,
         label: "Render scale (title's)",
@@ -1127,7 +1146,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("water_quality", "Water quality", "Quality of water.", 0x4dc, Kind::I32, QUALITY, When::Now),
     untested("async_compute_enabled", "Asynchronous compute", "Lets the title run work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Now),
     untested("alpha_transmission", "Light through thin surfaces", "Quality of light through thin surfaces (leaves, cloth).", 0x4f4, Kind::I32, QUALITY, When::Now),
-    untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures (default: Low).", 0x4f8, Kind::I32, QUALITY, When::Now),
+    untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures (default: Low; ultra+ unlocks tier 4: 1.0x HD meshes and 16/16 slices).", 0x4f8, Kind::I32, QUALITY_BVH, When::Now),
     untested("damage_models_enabled", "Damage models", "Damage models of vehicles and objects.", 0x4fc, Kind::Bool, SWITCH, When::Now),
     untested("decal_quality", "Decal quality", "Quality of decals.", 0x500, Kind::I32, QUALITY, When::Now),
     untested("decoration_resolution_shift", "Decoration texture shift", "Resolution of decoration textures, as a power-of-two shift down.", 0x504, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Reset),

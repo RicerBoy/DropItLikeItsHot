@@ -296,6 +296,8 @@ pub(crate) fn on() -> bool {
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     crate::slotfree::frame_reset();
+    crate::gbuffer::clear();
+    RR_BROKEN.store(false, Relaxed);
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
@@ -745,6 +747,10 @@ fn preset() -> u32 {
     }
 }
 
+/// Default Ray Reconstruction model: Transformer Preset E (`5`), matching
+/// DLSS-SR's explicit Transformer defaults (`PRESET_M` / `PRESET_K`).
+const RR_PRESET_E: u32 = 5;
+
 /// `LARP_DLSS_RR_PRESET`: ray reconstruction's model (`default`, `d`, `e`,
 /// `f`; `NVSDK_NGX_RayReconstruction_Hint_Render_Preset`: A to C are gone,
 /// G on revert to the default).
@@ -760,6 +766,7 @@ fn rr_preset(name: &str) -> Option<u32> {
 
 fn preset_name(preset: u32) -> String {
     match preset {
+        0 => "default".to_owned(),
         1..=15 => char::from(b'A' + (preset - 1) as u8).to_string(),
         n => n.to_string(),
     }
@@ -902,10 +909,10 @@ pub fn prepare() -> Result<String, String> {
     }
     let rr_preset = match std::env::var("LARP_DLSS_RR_PRESET") {
         Ok(name) => rr_preset(&name).unwrap_or_else(|| {
-            tracing::warn!("LARP_DLSS_RR_PRESET={name}: not one of default, d, e, f; the default taken");
-            0
+            tracing::warn!("LARP_DLSS_RR_PRESET={name}: not one of default, d, e, f; Transformer preset E taken");
+            RR_PRESET_E
         }),
-        Err(_) => 0,
+        Err(_) => RR_PRESET_E,
     };
     let _ = NGX.set(Ngx {
         allocate,
@@ -1237,6 +1244,8 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
     };
     // The G-buffer is watched, and the guide decode pass made, only for ray
     // reconstruction.
+    crate::gbuffer::clear();
+    RR_BROKEN.store(false, Relaxed);
     crate::gbuffer::watch(ctx.rr);
     if ctx.rr {
         crate::rrdecode::prepare();
@@ -1268,6 +1277,8 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     }
     // SAFETY: made by `create_context`; the title destroys it once.
     drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
+    crate::gbuffer::watch(false);
+    crate::gbuffer::clear();
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
     tracing::debug!("upscaler: the title destroyed its FidelityFX context");
@@ -1710,7 +1721,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 f.output == upscale
                     && render[0] <= f.render[0]
                     && render[1] <= f.render[1]
-                    && (f.auto_exposure || !auto_exposure)
+                    && f.auto_exposure == auto_exposure
                     && f.rr == rr
             });
             let asked = (wanted_render, upscale, auto_exposure, rr);
@@ -1768,13 +1779,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         };
         // The guides, decoded on this list right before the evaluation.
         let guides = match &rr_inputs {
-            Some((guides, _)) => match rr_guides(list, guides, render) {
+            Some((guides, _)) => match rr_guides(list, guides, render, wanted_render) {
                 Ok(outputs) => Some(outputs),
                 Err(why) => {
-                    // An RR feature without guides is not evaluated: this
-                    // frame keeps the last picture, the next ones go to
-                    // Super Resolution.
-                    rr_broke(why);
+                    // Transient guide error (e.g. target freed across frame reset): skip this
+                    // frame without permanently killing DLSS-RR for the rest of the session.
+                    rr_fell_back(Some(why));
                     state.after_foreign(list);
                     return;
                 }
@@ -1921,12 +1931,13 @@ fn rr_guides(
     list: &crate::host::HostList,
     guides: &crate::gbuffer::Guides,
     render: [u32; 2],
+    alloc_size: [u32; 2],
 ) -> Result<Arc<crate::rrdecode::Outputs>, &'static str> {
     let [albedo, normals, specular] = guides.targets.map(|t| input_resource(list, t));
     let (Some(albedo), Some(normals), Some(specular)) = (albedo, normals, specular) else {
         return Err("a G-buffer target has no host copy");
     };
-    crate::rrdecode::record(list, [albedo, normals, specular], guides.albedo_srgb, render)
+    crate::rrdecode::record(list, [albedo, normals, specular], guides.albedo_srgb, render, alloc_size)
 }
 
 // SAFETY: two integers that name NGX objects; they are used under `LOCK`.

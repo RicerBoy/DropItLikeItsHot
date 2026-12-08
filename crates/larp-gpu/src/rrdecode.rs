@@ -240,20 +240,22 @@ pub(crate) fn record(
     inputs: [&ID3D12Resource; 3],
     albedo_srgb: bool,
     size: [u32; 2],
+    alloc_size: [u32; 2],
 ) -> Result<Arc<Outputs>, &'static str> {
     let pass = pass().ok_or("the guide decode pass is not made (yet)")?;
     let host = crate::host::host().ok_or("no host device")?;
     let device = &host.device;
+    let target_size = [alloc_size[0].max(size[0]), alloc_size[1].max(size[1])];
     let outputs = {
         let mut slot = OUTPUTS.lock().unwrap_or_else(|e| e.into_inner());
-        match slot.as_ref().filter(|o| o.size == size) {
+        match slot.as_ref().filter(|o| o.size[0] >= target_size[0] && o.size[1] >= target_size[1]) {
             Some(o) => o.clone(),
             None => {
                 let made = Arc::new(Outputs {
-                    size,
-                    albedo: output(device, size)?,
-                    normal_roughness: output(device, size)?,
-                    specular: output(device, size)?,
+                    size: target_size,
+                    albedo: output(device, target_size)?,
+                    normal_roughness: output(device, target_size)?,
+                    specular: output(device, target_size)?,
                 });
                 // The old ones go once the lists that named them have run.
                 *slot = Some(made.clone());

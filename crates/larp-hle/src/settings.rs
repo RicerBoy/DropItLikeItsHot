@@ -55,6 +55,9 @@ struct Opt {
     /// The title's own value as its blocks carry it where ours is not in
     /// them (read at its first apply for every option).
     title: Option<f64>,
+    /// The effective value written at the title's first apply (for boot-only
+    /// pool guards like `rt_local_shadows`).
+    boot_value: Option<f64>,
     /// The environment's value, when a variable fixes the option: its text
     /// and the number.
     env: Option<(String, f64)>,
@@ -75,6 +78,9 @@ impl Opt {
         match self.def.when {
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
+            }
+            When::Now if self.def.key == "rt_local_shadows" && self.boot_value == Some(0.0) => {
+                When::Start("RT local shadow pool was allocated for Low at boot; takes effect at the next start")
             }
             When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !larp_gpu::dlss::live() => {
                 When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
@@ -291,6 +297,12 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "0" | "off" => Some(0.0),
             _ => Some(1.0),
         },
+        Target::RtClarity => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" => Some(0.0),
+            "1" | "crisp" => Some(1.0),
+            "2" | "rr_passthrough" | "rr" => Some(2.0),
+            _ => None,
+        },
         // No variable.
         Target::Perf(_) | Target::Launcher => None,
     };
@@ -418,6 +430,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::VramLimit => larp_gpu::cardmem::ask_percent(value.map_or(0, |v| v as u32)),
         Target::KeptTextures => larp_gpu::mips::ask_kept(value.filter(|v| *v >= 0.0).map(|v| v as u64)),
         Target::KeptAutoCap => larp_gpu::mips::ask_auto_cap(value != Some(0.0)),
+        Target::RtClarity => crate::rt_clarity::set(crate::rt_clarity::Mode::from_u8(value.unwrap_or(0.0) as u8)),
         // Read at the start ([`chosen`]); the launcher's, by the launcher.
         Target::Pad(_) | Target::Launcher | Target::Extra(Extra::ExitGame) | Target::Field { .. } | Target::OutputSize { .. } => {}
     }
@@ -444,6 +457,7 @@ fn ours_status(target: Target) -> String {
         | Target::FramePacing => String::new(),
         Target::HdrTonemap { .. } => larp_gpu::tonemap::status(),
         Target::VramLimit | Target::KeptTextures | Target::KeptAutoCap => String::new(),
+        Target::RtClarity => crate::rt_clarity::status(),
     }
 }
 
@@ -492,6 +506,7 @@ pub fn load(path: PathBuf) {
             running: None,
             queued: None,
             title: None,
+            boot_value: None,
             env: env(def),
         })
         .collect();
@@ -806,7 +821,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::VramLimit
             | Target::KeptTextures
             | Target::KeptAutoCap
-            | Target::Launcher => None,
+            | Target::Launcher
+            | Target::RtClarity => None,
         }
     }
 }
@@ -849,7 +865,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::VramLimit
             | Target::KeptTextures
             | Target::KeptAutoCap
-            | Target::Launcher => {}
+            | Target::Launcher
+            | Target::RtClarity => {}
         }
     }
 }
@@ -874,10 +891,16 @@ pub unsafe fn applying(block: *mut u8) {
             continue;
         };
         match floor(o.def.key, bypass_taa(o.def.key, o.written(), was, taa_off), was) {
-            None => o.title = Some(was),
+            None => {
+                o.title = Some(was);
+                if first {
+                    o.boot_value = Some(was);
+                }
+            }
             Some(v) => {
                 if first {
                     o.title = Some(was);
+                    o.boot_value = Some(v);
                 }
                 // SAFETY: as above, and writable (the caller).
                 unsafe { put(block, o.def.target, v) };
@@ -998,6 +1021,7 @@ mod floor_tests {
             running: None,
             queued: None,
             title: Some(title),
+            boot_value: None,
             env: None,
         };
         assert_eq!(opt("shadow_soft_shadows", 2.0).text(None), "default (low)");
@@ -1131,12 +1155,21 @@ pub unsafe fn asking(manager: usize) {
             continue;
         };
         o.running = pick;
-        if o.def.target.in_block()
-            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
-        {
-            // SAFETY: our copy, BLOCK_SIZE bytes.
-            unsafe { put(block, o.def.target, v) };
-            given.push(format!("{}={}", o.def.key, o.number(v)));
+        if o.def.target.in_block() {
+            let chosen = pick.map(|i| o.def.choices[i].value);
+            let effective = match o.title {
+                Some(title) => Some(floor(o.def.key, chosen, title).unwrap_or(title)),
+                None => chosen,
+            };
+            if let Some(v) = effective {
+                // SAFETY: never flip rt_local_shadows 0 -> >0 post-boot (1-slot pool in sub_145B28160).
+                if o.def.key == "rt_local_shadows" && o.boot_value == Some(0.0) && v > 0.0 {
+                    continue;
+                }
+                // SAFETY: our copy, BLOCK_SIZE bytes.
+                unsafe { put(block, o.def.target, v) };
+                given.push(format!("{}={}", o.def.key, o.number(v)));
+            }
         }
     }
     QUEUED.store(false, Ordering::Release);

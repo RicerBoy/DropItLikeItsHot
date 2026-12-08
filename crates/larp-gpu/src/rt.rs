@@ -129,9 +129,12 @@ fn pool_bytes() -> u64 {
     mb << 20
 }
 
-/// [`pool_bytes`] by default. Not measured: the triangles alive (a copy is 36 bytes a
-/// triangle). Host structures were 144.1 MB in one run and 229.4 MB in another.
-const POOL_MB: u64 = 512;
+/// [`pool_bytes`] by default: 2048 MiB virtual reserved space when [`Sparse`]
+/// is supported (0 physical VRAM until mapped in 1 MiB chunks; provides full
+/// headroom for BVH quality 4 / 1.0x HD meshes), falling back to 512 MiB if
+/// sparse reserved buffers are unavailable.
+const POOL_MB: u64 = 2048;
+const POOL_FALLBACK_MB: u64 = 512;
 
 /// The pool's chunk where it is a reserved buffer ([`Sparse`]): its ranges are taken first fit
 /// ([`Runs`]), so what is in use lies low, and a chunk of several tiles is mapped in one go.
@@ -291,20 +294,21 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
     const WHAT: &str = "ray tracing positions' pool";
     let sparse = Sparse::new(size, POOL_CHUNK, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions);
-    let pool = match &sparse {
+    let (pool, actual_size) = match &sparse {
         Some(s) => {
             crate::host::note_buffer(WHAT, s.resource(), size);
-            s.resource().clone()
+            (s.resource().clone(), size)
         }
         None => {
+            let fallback = size.min(POOL_FALLBACK_MB << 20);
             crate::sparse::whole(Class::Positions);
-            buffer(size, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, WHAT)?
+            (buffer(fallback, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, WHAT)?, fallback)
         }
     };
     crate::host::name(&pool, || "host ray tracing: the positions' pool".into());
     // SAFETY: a live buffer.
     let gpu = unsafe { pool.GetGPUVirtualAddress() };
-    *ranges() = Some(Pool::new(size, sparse));
+    *ranges() = Some(Pool::new(actual_size, sparse));
     Some(Copies { _pool: pool, gpu, triangles, copy, instances })
 }
 
@@ -491,7 +495,14 @@ fn allocate_once(len: u64, triangles: u64, array: bool) -> Option<Arc<Range>> {
         Some(Arc::new(r))
     });
     if r.is_none() {
-        POS[if array { X_ARRAYS_REFUSED } else { X_REFUSED }].fetch_add(1, Ordering::Relaxed);
+        let prev = POS[if array { X_ARRAYS_REFUSED } else { X_REFUSED }].fetch_add(1, Ordering::Relaxed);
+        if prev == 0 {
+            tracing::warn!(
+                kind = if array { "instance array" } else { "triangle positions" },
+                bytes = len,
+                "ray tracing: positions pool exhausted — raise LARP_RT_POSITIONS_MB (up to 4095)"
+            );
+        }
     }
     r
 }

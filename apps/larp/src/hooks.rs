@@ -2630,3 +2630,47 @@ pub fn speech(blake3_hex: &str, base: usize) {
         }
     }
 }
+
+/// `sr_init_reset` as it was.
+static SR_INIT_RESET: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `sr_init_reset(arg)`: guards the Ultra RT quality table against
+/// QNaN before the title reads it, then re-applies any active `rt_clarity`
+/// denoiser tuning after the title refreshes its stochastic-reflection globals.
+extern "system" fn sr_init_reset_hook(arg: usize) {
+    larp_hle::rt_clarity::before_sr_reset();
+    // SAFETY: stored before the detour is enabled; exact original signature.
+    let original: extern "system" fn(usize) = unsafe { std::mem::transmute(SR_INIT_RESET.load(Ordering::Acquire)) };
+    original(arg);
+    larp_hle::rt_clarity::after_sr_reset();
+}
+
+/// Installs the Ultra GI/SR QNaN guard and live `rt_clarity` denoiser hook in
+/// the mapped image at `base`, if known for this build. Call before the title
+/// runs, after settings are loaded.
+pub fn rt_clarity(blake3_hex: &str, base: usize) {
+    let Some(table) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.rt_clarity.as_ref()) else {
+        tracing::debug!("hook: none for this build (rt_clarity)");
+        return;
+    };
+    let f = &table.sr_init_reset;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`,
+    // and no title code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, sr_init_reset_hook as *const () as usize, &SR_INIT_RESET) } {
+        Ok(()) => {
+            // SAFETY: verified image base matching `table`.
+            unsafe { larp_hle::rt_clarity::hooked(base, table) };
+            tracing::info!(
+                mode = larp_hle::rt_clarity::mode().label(),
+                "hook: sr_init_reset at title+{:#x} (Ultra Q3 QNaN guard armed, live rt_clarity ready)",
+                f.rva
+            );
+        }
+        Err(e) => {
+            // Even without the reset detour, still arm the static Q3 QNaN table patch.
+            // SAFETY: verified image base matching `table`.
+            unsafe { larp_hle::rt_clarity::arm_static_nan_guard(base, table) };
+            tracing::warn!("hook: sr_init_reset at title+{:#x} not placed: {e} (static Q3 QNaN guard still armed)", f.rva);
+        }
+    }
+}

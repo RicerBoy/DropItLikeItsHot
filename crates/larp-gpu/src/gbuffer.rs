@@ -94,6 +94,11 @@ struct Seen {
 
 static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
 
+/// Clears any cached G-buffer state (on frame reset or upscaler context destroy).
+pub(crate) fn clear() {
+    *SEEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// Render targets were bound (`crate::draw`): `formats` as [`is_gbuffer`]
 /// takes them, `slots` the title's resources in the colour slots (0 where
 /// none). Kept if they are the G-buffer.
@@ -113,7 +118,14 @@ pub(crate) fn targets_bound(formats: &[u32; 9], slots: &[usize; 8]) {
         frame: crate::frame::current(),
     };
     let mut slot = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if slot.is_none() {
+    if let Some(prev) = slot.as_ref() {
+        let prev_area = u64::from(prev.size[0]) * u64::from(prev.size[1]);
+        let next_area = u64::from(seen.size[0]) * u64::from(seen.size[1]);
+        // Do not let a smaller secondary pass (mirror/probe) clobber the main scene G-buffer.
+        if prev.frame == seen.frame && prev_area > next_area {
+            return;
+        }
+    } else {
         tracing::info!(size = ?seen.size, ?formats, "DLSS Ray Reconstruction: the title's G-buffer found (its guides come from it)");
     }
     *slot = Some(seen);

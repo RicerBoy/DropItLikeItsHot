@@ -244,6 +244,7 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    crate::hooks::rt_clarity(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     // The pause menu's Exit Game (`exit_game`, off by default; build 1.0.2.1).
     // SAFETY: the mapped title image; no title thread runs yet.

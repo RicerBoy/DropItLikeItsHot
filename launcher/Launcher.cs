@@ -613,22 +613,28 @@ namespace Larp
                 "The frames a second the game aims for: its frame interval and the least step of its game clock." + f10)
                 { Ini = "frame_rate", Kind = Kind.Segments });
             list.Add(new Opt(Group.Picture, "raytracing", "Ray tracing", "auto",
-                new string[] { "auto", "ultra", "high", "medium", "low", "custom" },
-                new string[] { "Auto", "Ultra", "High", "Medium", "Low", "Custom (set in F10)" },
-                "The game's ray-traced shadows: the sun's, the lamps' and those of moving things and distant lights, and the detail of the structures the rays are traced through. Soft shadows are a separate setting (in the F10 menu), Low by default." + f10)
+                new string[] { "auto", "ultra+", "ultra", "high", "medium", "low", "custom" },
+                new string[] { "Auto", "Ultra+ (PC Max)", "Ultra", "High", "Medium", "Low", "Custom (set in F10)" },
+                "The game's ray-traced lighting and shadows: sun, lamps, moving things, distant lights, BVH structures, global illumination, and sun shadow cascades. Ultra+ unlocks hidden BVH tier 4 (1.0x HD meshes), High+ GI/SR (with Q3 SSR/atlas upgrades and zero 8x8 reflection grid), and 4K sun shadows. Soft shadows stay Low by default." + f10)
                 {
-                    Inis = new string[] { "rt_directional_shadows", "rt_local_shadows", "bvh_quality", "rt_dynamic_shadows", "rt_lod_light_shadows" },
+                    Inis = new string[] { "rt_directional_shadows", "rt_local_shadows", "bvh_quality", "rt_dynamic_shadows", "rt_lod_light_shadows", "global_illumination_quality", "directional_shadow_quality" },
                     Presets = new string[][] {
-                        new string[] { "default", "default", "default", "default", "default" },
-                        new string[] { "ultra", "ultra", "ultra", "on", "on" },
-                        new string[] { "high", "high", "high", "on", "on" },
-                        new string[] { "medium", "medium", "medium", "default", "default" },
+                        new string[] { "default", "default", "default", "default", "default", "default", "default" },
+                        new string[] { "ultra", "ultra", "ultra+", "on", "on", "high", "ultra" },
+                        new string[] { "ultra", "ultra", "ultra", "on", "on", "default", "default" },
+                        new string[] { "high", "high", "high", "on", "on", "default", "default" },
+                        new string[] { "medium", "medium", "medium", "default", "default", "default", "default" },
                         // The sun stays Medium (its Low gave blocky tiles); lamp shadows Low drew clean with the 1.2.3 shadow fixes (N12-sb-lo).
-                        new string[] { "medium", "low", "low", "default", "off" },
+                        new string[] { "medium", "low", "low", "default", "off", "default", "default" },
                         null },
-                    Notes = new string[] { "The game's own for the console chosen, with structures and soft shadows at Low and sun shadows Medium at least.", "Slowest: the most detailed sun and lamp shadows.", "More detailed shadows than Medium, more work for the card.", "What larp is tested with.",
+                    Notes = new string[] { "The game's own for the console chosen, with structures and soft shadows at Low and sun shadows Medium at least.", "PC Max (24-32 GB GPUs): hidden BVH tier 4 (1.0x HD meshes), clean High+ GI/SR (with Q3 SSR/atlas upgrades), and 4K sun shadows.", "Slowest console tier: the most detailed sun and lamp shadows.", "More detailed shadows than Medium, more work for the card.", "What larp is tested with.",
                         "Fastest: less detailed lamp shadows and structures, no distant-light shadows; the sun's stay Medium (its Low gives blocky tiles).", "A mix chosen in the F10 menu: Play leaves it as it is." }
                 });
+            list.Add(new Opt(Group.Picture, "rt_clarity", "RT denoiser clarity", "off",
+                new string[] { "off", "crisp", "rr_passthrough" },
+                new string[] { "Stock", "Crisp", "DLSS-RR" },
+                "Tunes the game's stochastic reflection, ScreenProbes, RTGI, and RT local shadow denoisers live: Crisp cuts reflection/GI temporal smear for native DLSS/DLAA; DLSS-RR disables console SR ATrous and tightens SR/ScreenProbes temporal lag so NVIDIA Ray Reconstruction receives clean reflections." + f10)
+                { Ini = "rt_clarity", Kind = Kind.Segments });
             list.Add(new Opt(Group.Game, "console", "Console", "series-x",
                 new string[] { "series-x", "series-s" },
                 new string[] { "Xbox Series X", "Xbox Series S (lighter)" },
@@ -840,6 +846,8 @@ namespace Larp
             s.Set("textures", "1 level down");
             s.Set("fps", "30");
             s.Set("framegen", "off");
+            s.Set("raytracing", "low");
+            s.Set("rt_clarity", "off");
             s.Save();
             return "Low-end settings: " + (upscaler == "dlss" ? "DLSS" : "FSR") + " Performance, textures 1 level down, 30 fps, no frame generation.";
         }
@@ -985,6 +993,10 @@ namespace Larp
             // Owned add-ons: the store ids the game is told the player owns (larp's xstore.rs).
             string unused, owned = OwnedIds(s.Get("owned_addons", ""), out unused);
             if (owned.Length > 0) env["LARP_OWNED"] = owned;
+            if (Value(s, opts, "raytracing") == "ultra+")
+            {
+                env["LARP_RT_POSITIONS_MB"] = "2048";
+            }
             foreach (string item in ExtraItems(s.Get("extra", "")))
             {
                 int eq = item.IndexOf('=');

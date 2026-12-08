@@ -418,7 +418,7 @@ namespace Larp
                 // No file yet: one is made with the rows.
                 Settings.Push(Stored("synced", "1", "upscaler", "fsr"), opts, ini);
                 Same("a new settings.ini", File.ReadAllText(ini).Replace("\r\n", "|"),
-                    "[picture]|prepare_shaders = auto|frame_generator = default|vram_limit = off|vehicle_sensitivity = default|aim_sensitivity = default|mouse_sensitivity = default|ds_lightbar = default|ds_haptics = off|ds_trigger_strength = 100%|ds_triggers = default|pad_rumble = on|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|texture_detail = full|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_rate = 60|frame_generation = off|upscaler_mode = performance|upscaler = fsr|resolution = 2560x1440|");
+                    "[picture]|prepare_shaders = auto|frame_generator = default|vram_limit = off|vehicle_sensitivity = default|aim_sensitivity = default|mouse_sensitivity = default|ds_lightbar = default|ds_haptics = off|ds_trigger_strength = 100%|ds_triggers = default|pad_rumble = on|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|texture_detail = full|exposure = 0.0|upscaler_sharpening = off|first_person = off|rt_clarity = off|frame_rate = 60|frame_generation = off|upscaler_mode = performance|upscaler = fsr|resolution = 2560x1440|");
                 File.WriteAllText(ini, "; larp's settings\n[picture]\nupscaler = dlss-rr ; mine\nupscaler_mode = default\nframe_rate = 40\ngamma = 12\ntexture_detail = 0.25\n[untested]\nwater_quality = high\n");
                 Store s = Stored("synced", "1", "upscaler_mode", "quality", "fps", "60");
                 Settings.Pull(s, opts, ini);
@@ -426,7 +426,7 @@ namespace Larp
                 s.Set("framegen", "2x");
                 Settings.Push(s, opts, ini);
                 Same("pushed", File.ReadAllText(ini).Replace("\r\n", "|"),
-                    "; larp's settings|[picture]|prepare_shaders = auto|frame_generator = default|vram_limit = off|vehicle_sensitivity = default|aim_sensitivity = default|mouse_sensitivity = default|ds_lightbar = default|ds_haptics = off|ds_trigger_strength = 100%|ds_triggers = default|pad_rumble = on|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_generation = 2x|resolution = 2560x1440|upscaler = dlss-rr ; mine|upscaler_mode = quality|frame_rate = 40|gamma = 12|texture_detail = full|[untested]|water_quality = high|");
+                    "; larp's settings|[picture]|prepare_shaders = auto|frame_generator = default|vram_limit = off|vehicle_sensitivity = default|aim_sensitivity = default|mouse_sensitivity = default|ds_lightbar = default|ds_haptics = off|ds_trigger_strength = 100%|ds_triggers = default|pad_rumble = on|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|exposure = 0.0|upscaler_sharpening = off|first_person = off|rt_clarity = off|frame_generation = 2x|resolution = 2560x1440|upscaler = dlss-rr ; mine|upscaler_mode = quality|frame_rate = 40|gamma = 12|texture_detail = full|[untested]|water_quality = high|");
                 DateTime written = File.GetLastWriteTimeUtc(ini);
                 Settings.Push(s, opts, ini);
                 Same("nothing changed, nothing written", File.GetLastWriteTimeUtc(ini).Ticks.ToString(), written.Ticks.ToString());
@@ -453,7 +453,7 @@ namespace Larp
                 Settings.Pull(s, opts, ini);
                 Settings.Push(s, opts, ini);
                 Same("an older launcher's choices", File.ReadAllText(ini).Replace("\r\n", "|"),
-                    "[picture]|prepare_shaders = auto|frame_generator = dlss|vram_limit = off|vehicle_sensitivity = default|aim_sensitivity = default|mouse_sensitivity = default|ds_lightbar = default|ds_haptics = off|ds_trigger_strength = 100%|ds_triggers = default|pad_rumble = on|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|texture_detail = 1 level down|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_generation = 3x|resolution = 2560x1440|upscaler = dlss|upscaler_mode = performance|frame_rate = 40|");
+                    "[picture]|prepare_shaders = auto|frame_generator = dlss|vram_limit = off|vehicle_sensitivity = default|aim_sensitivity = default|mouse_sensitivity = default|ds_lightbar = default|ds_haptics = off|ds_trigger_strength = 100%|ds_triggers = default|pad_rumble = on|perf_size = 100%|perf_position = top left|hud_scale = 100%|hud_placement = centered|texture_detail = 1 level down|exposure = 0.0|upscaler_sharpening = off|first_person = off|rt_clarity = off|frame_generation = 3x|resolution = 2560x1440|upscaler = dlss|upscaler_mode = performance|frame_rate = 40|");
                 // From then on the file's (F10's) value comes in.
                 File.WriteAllText(ini, File.ReadAllText(ini).Replace("upscaler = dlss", "upscaler = off"));
                 Settings.Pull(s, opts, ini);
@@ -469,11 +469,12 @@ namespace Larp
                     return (File.Exists(rt) ? File.ReadAllText(rt).Replace("\r\n", "|") : "(no file)") + " -> " + back.Get("raytracing", "");
                 };
                 Same("ray tracing auto, no file", chosen("auto"), "(no file) -> auto");
-                Same("ray tracing ultra", chosen("ultra"), "[picture]|rt_lod_light_shadows = on|rt_dynamic_shadows = on|bvh_quality = ultra|rt_local_shadows = ultra|rt_directional_shadows = ultra| -> ultra");
-                Same("ray tracing high", chosen("high"), "[picture]|rt_lod_light_shadows = on|rt_dynamic_shadows = on|bvh_quality = high|rt_local_shadows = high|rt_directional_shadows = high| -> high");
-                Same("ray tracing medium", chosen("medium"), "[picture]|rt_lod_light_shadows = default|rt_dynamic_shadows = default|bvh_quality = medium|rt_local_shadows = medium|rt_directional_shadows = medium| -> medium");
-                Same("ray tracing low", chosen("low"), "[picture]|rt_lod_light_shadows = off|rt_dynamic_shadows = default|bvh_quality = low|rt_local_shadows = low|rt_directional_shadows = medium| -> low");
-                Same("ray tracing auto, over low", chosen("auto"), "[picture]|rt_lod_light_shadows = default|rt_dynamic_shadows = default|bvh_quality = default|rt_local_shadows = default|rt_directional_shadows = default| -> auto");
+                Same("ray tracing ultra+", chosen("ultra+"), "[picture]|directional_shadow_quality = ultra|global_illumination_quality = high|rt_lod_light_shadows = on|rt_dynamic_shadows = on|bvh_quality = ultra+|rt_local_shadows = ultra|rt_directional_shadows = ultra| -> ultra+");
+                Same("ray tracing ultra", chosen("ultra"), "[picture]|directional_shadow_quality = default|global_illumination_quality = default|rt_lod_light_shadows = on|rt_dynamic_shadows = on|bvh_quality = ultra|rt_local_shadows = ultra|rt_directional_shadows = ultra| -> ultra");
+                Same("ray tracing high", chosen("high"), "[picture]|directional_shadow_quality = default|global_illumination_quality = default|rt_lod_light_shadows = on|rt_dynamic_shadows = on|bvh_quality = high|rt_local_shadows = high|rt_directional_shadows = high| -> high");
+                Same("ray tracing medium", chosen("medium"), "[picture]|directional_shadow_quality = default|global_illumination_quality = default|rt_lod_light_shadows = default|rt_dynamic_shadows = default|bvh_quality = medium|rt_local_shadows = medium|rt_directional_shadows = medium| -> medium");
+                Same("ray tracing low", chosen("low"), "[picture]|directional_shadow_quality = default|global_illumination_quality = default|rt_lod_light_shadows = off|rt_dynamic_shadows = default|bvh_quality = low|rt_local_shadows = low|rt_directional_shadows = medium| -> low");
+                Same("ray tracing auto, over low", chosen("auto"), "[picture]|directional_shadow_quality = default|global_illumination_quality = default|rt_lod_light_shadows = default|rt_dynamic_shadows = default|bvh_quality = default|rt_local_shadows = default|rt_directional_shadows = default| -> auto");
                 // A mix from the F10 menu is Custom, and Play leaves it alone.
                 File.WriteAllText(rt, "[untested]\r\nrt_local_shadows = high\r\nbvh_quality = low\r\n");
                 Store mix = Stored("synced", "1", "raytracing", "ultra");
@@ -481,7 +482,7 @@ namespace Larp
                 Settings.Push(mix, rays, rt);
                 Same("ray tracing custom", mix.Get("raytracing", "") + " " + File.ReadAllText(rt).Replace("\r\n", "|"), "custom [untested]|rt_local_shadows = high|bvh_quality = low|");
                 // No preset lets the sun's shadows below Medium (their Low gives blocky tiles).
-                foreach (string other in new string[] { "auto", "ultra", "high", "medium", "low", "custom" })
+                foreach (string other in new string[] { "auto", "ultra+", "ultra", "high", "medium", "low", "custom" })
                     Same("env, ray tracing " + other, Env(Stored("raytracing", other), opts).Contains("SUN_FLOOR").ToString(), "False");
 
                 // A pick in any window stays: after the window closes (the main window reads settings.ini again),

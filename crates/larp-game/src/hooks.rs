@@ -1322,6 +1322,7 @@ pub struct Hooks {
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub first_person: Option<FirstPerson>,
     pub weather: Option<Weather>,
+    pub rt_clarity: Option<RtClarity>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2169,7 +2170,77 @@ const HOOKS: &[Hooks] = &[Hooks {
             (0x0161_2DBB, 0, 1),
         ],
     }),
+    rt_clarity: Some(RtClarity {
+        // push rbp, r15, r14, r13, r12, rsi, rdi, rbx.
+        sr_init_reset: Function {
+            rva: 0x1EE_A9E0,
+            entry: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41],
+            rip_relative: &[],
+        },
+        q2_ssr_steps: 0x6B4_D9A0,
+        q2_roughness70: 0x6B4_D9D0,
+        q2_atlas_dim: 0x6B4_DA50,
+        q3_nan_table: [0x6B4_DAE0, 0x6B4_DAF0, 0x6B4_DB00],
+        sr_live_vecs: [0x876_E160, 0x876_E170, 0x876_E180],
+        sr_min_alpha2: 0x6B4_DF00,
+        sr_temp_cap: [0x6B4_DF18, 0x6B4_DF1C],
+        sr_denoiser_enable: 0x6B4_DF28,
+        sr_min_blend_alpha: 0x6B4_DF40,
+        sr_temporal_ramp: 0x6B4_DF48,
+        sr_trace_dist4: 0x6B4_E010,
+        sr_spatial_steps: 0x6B4_E030,
+        rtgi_screen_weight: 0x6B4_DC94,
+        rtgi_screen_hyst: 0x6B4_DC98,
+        rtgi_hyst: [0x6B4_DD94, 0x6B4_DD9C, 0x6B4_DE28],
+        rtgi_iters: 0x6B4_DE20,
+        rtgi_batch: 0x6B4_DE24,
+        rt_local_blend: [0x6B5_31DC, 0x6B5_321C, 0x6B5_3224],
+    }),
 }];
+
+/// Ultra GI/SR QNaN guard, Q2+ clean hybrid upgrades, and live RT denoiser
+/// clarity tuning (`larp_hle::rt_clarity`).
+#[derive(Debug, Clone, Copy)]
+pub struct RtClarity {
+    /// Stochastic reflection target/config init called on start and frame reset.
+    pub sr_init_reset: Function,
+    /// Q2 High table SSR max march steps (`24` stock -> `32` clean Q3 upgrade).
+    pub q2_ssr_steps: usize,
+    /// Q2 High table RT reflection roughness cutoff (`[0.5, 0.75]` -> `[1.0, 2.0]`).
+    pub q2_roughness70: usize,
+    /// Q2 High table Radiance Cache world probe atlas dimension (`16` -> `32`).
+    pub q2_atlas_dim: usize,
+    /// Offsets of the three `[1.0, 1.0, 1.0, 1.0]` vec4s in Ultra RT table entry 3.
+    pub q3_nan_table: [usize; 3],
+    /// Offsets of the three live `.data` vec4s copied from the RT quality table.
+    pub sr_live_vecs: [usize; 3],
+    /// Stochastic reflection min temporal alpha pair (8-byte qword load, `[0.025, 0.05]`).
+    pub sr_min_alpha2: usize,
+    /// Stochastic reflection max temporal sample caps (`[2, 2]` Q2 / `[16, 16]` Q3; `[1, 1]` RR clean).
+    pub sr_temp_cap: [usize; 2],
+    /// Stochastic reflection denoiser enable byte (`0` cleanly disables ATrous + history bind).
+    pub sr_denoiser_enable: usize,
+    /// Stochastic reflection live min temporal blend alpha (`0.05` stock).
+    pub sr_min_blend_alpha: usize,
+    /// Stochastic reflection live temporal convergence ramp frames (`8.0` stock).
+    pub sr_temporal_ramp: usize,
+    /// Stochastic reflection max trace distances vec4 (`[75, 150, 75, 75]` stock).
+    pub sr_trace_dist4: usize,
+    /// Stochastic reflection spatial ATrous steps (`4` Q0..2 / `16` Q3; `0` skips ATrous).
+    pub sr_spatial_steps: usize,
+    /// RTGI ScreenProbes filter weight (`8.0` stock).
+    pub rtgi_screen_weight: usize,
+    /// RTGI ScreenProbes temporal hysteresis (`0.995` stock).
+    pub rtgi_screen_hyst: usize,
+    /// RTGI Radiance Cache probe temporal hysteresis floats (`[0.995, 0.95, 0.95]` stock).
+    pub rtgi_hyst: [usize; 3],
+    /// RTGI probe update iteration count (`1` stock -> `2 * N` passes/frame).
+    pub rtgi_iters: usize,
+    /// RTGI probe update batch count (`8` stock).
+    pub rtgi_batch: usize,
+    /// RT local shadow direct blend floats (`[1.0, 0.25, 0.75]` stock).
+    pub rt_local_blend: [usize; 3],
+}
 
 /// The title's first-person view, which no control of its reaches
 /// (`larp_hle::firstperson`). Seen working in this build on foot and in a
