@@ -1369,6 +1369,43 @@ impl Module {
         let fixed = (passes & FIXED != 0).then(|| !self.stores_to_buffers());
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
+        let (yes, no) = (self.bool(true), self.bool(false));
+        // Edge-specific FACTS on Phi incoming values: when predecessor `from` ends in
+        // `CondBr(c, t, f)` with `t != f`, `c` is known on the edge `from -> b`.
+        if passes & FACTS != 0 {
+            for &b in &tree.order {
+                for &p in &self.blocks[b].phis {
+                    let Op::Phi(incoming) = &self.insts[p as usize].op else {
+                        continue;
+                    };
+                    let mut updates: Vec<(usize, V)> = Vec::new();
+                    for (idx, &(v, from)) in incoming.iter().enumerate() {
+                        if let Some(Term::CondBr(c, t, f)) = self.blocks[from].term
+                            && t != f
+                            && (t == b || f == b)
+                        {
+                            let taken = t == b;
+                            if v == c {
+                                updates.push((idx, if taken { yes } else { no }));
+                            } else if let V::Inst(vi) = v
+                                && let Op::Select(sc, st, sf) = self.insts[vi as usize].op
+                                && sc == c
+                            {
+                                updates.push((idx, if taken { st } else { sf }));
+                            }
+                        }
+                    }
+                    if !updates.is_empty()
+                        && let Op::Phi(incoming) = &mut self.insts[p as usize].op
+                    {
+                        for (idx, nv) in updates {
+                            incoming[idx].0 = nv;
+                        }
+                        changed = true;
+                    }
+                }
+            }
+        }
         // Joins of one value: until none is left (one gone can leave
         // another with one value).
         if passes & FOLD != 0 {
@@ -1385,9 +1422,16 @@ impl Module {
                         };
                         let mut one = None;
                         let mut same = true;
+                        let mut saw_undef = false;
                         for &(v, _) in incoming {
                             let v = resolve(&repl, v);
                             if v == V::Inst(p) {
+                                continue;
+                            }
+                            if let V::Const(ci) = v
+                                && matches!(self.consts[ci as usize].1, Const::Undef)
+                            {
+                                saw_undef = true;
                                 continue;
                             }
                             match one {
@@ -1396,7 +1440,9 @@ impl Module {
                                 Some(_) => same = false,
                             }
                         }
-                        if let (true, Some(v)) = (same, one) {
+                        if let (true, Some(v)) = (same, one)
+                            && (!saw_undef || matches!(v, V::Const(_)))
+                        {
                             repl[p as usize] = Some(v);
                             again = true;
                             changed = true;
@@ -1411,7 +1457,6 @@ impl Module {
         // The reads of the block being walked since its last store.
         let mut read: HashMap<Key, V> = HashMap::new();
         let mut facts = Facts::default();
-        let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
             Leave(Vec<Key>, Learned),
