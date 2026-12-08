@@ -26,8 +26,8 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("larp-dilih")]
 [assembly: AssemblyDescription("Settings and start for larp")]
 [assembly: AssemblyCopyright("GPL-3.0-or-later")]
-[assembly: AssemblyVersion("1.2.4.0")]
-[assembly: AssemblyFileVersion("1.2.4.0")]
+[assembly: AssemblyVersion("1.2.4.1")]
+[assembly: AssemblyFileVersion("1.2.4.1")]
 
 namespace Larp
 {
@@ -1096,7 +1096,7 @@ namespace Larp
 
         public MainForm()
         {
-            Text = "larp-dilih 1.2.4";
+            Text = "larp-dilih 1.2.4.1";
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -1116,7 +1116,7 @@ namespace Larp
             logo.SetBounds(24, 24, 24, 24);
             Label name = Theme.Label("larp-dilih", Theme.Brand, Theme.Text);
             name.Location = new Point(56, 24 + (24 - Theme.Unscaled(name.PreferredHeight)) / 2);
-            Label version = Theme.Label("1.2.4", Theme.Figures, Theme.Faint);
+            Label version = Theme.Label("1.2.4.1", Theme.Figures, Theme.Faint);
             version.Location = new Point(56 + Theme.Unscaled(name.PreferredWidth) + 4, 24 + (24 - Theme.Unscaled(version.PreferredHeight)) / 2 + 1);
             Label section = Theme.Label("Settings", Theme.Figures, Theme.Faint);
             section.Location = new Point(24, 88);

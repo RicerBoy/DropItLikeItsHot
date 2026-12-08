@@ -1,5 +1,20 @@
 ﻿# larp-dilih changelog
 
+## 1.2.4.1 (2026-12-08)
+- **Fixes a crash after about an hour on large graphics cards: video memory kept growing.** On a 24 GB card the
+  memory used went from 14 GB to over 20 GB in 40 minutes and the game crashed (device removed) after 100 minutes.
+  Three things changed:
+  - The cache of texture detail the game let go is now capped on every card, at a 24th of the memory target
+    (128 MB to 1 GB; about 870 MB on a 24 GB card). Before, cards over 12 GB had no cap and it grew by 6 GB or more.
+    `kept_auto_cap = off` (`LARP_KEPT_AUTO_CAP=0`) turns the cap off; `kept_textures` or `LARP_KEPT_MAX_MB` set your
+    own, which also works when Windows reports no budget for the card (larpcity/larp #2544).
+  - Empty texture memory blocks kept for reuse are given back once the card is over 85% of its budget (before: only
+    past 94%, so up to 8 GB could stay held).
+  - The memory watch no longer trims a card that is simply full: it trims only past the card's budget
+    (`LARP_MEM_TRIM_PCT=90` for the old point), and "Memory running low" needs 3 looks in a row (from DelusionFix).
+    Its 10-minute log line now says what acted: what the texture cache's cap and the budget dropped, how often empty
+    blocks were given back, and the trims.
+
 ## 1.2.4 (2026-12-07)
 - **Frame generation on every NVIDIA card:** RTX 20/30 get FSR frame generation with DLSS upscaling (and Ray
   Reconstruction); GTX cards get FSR upscaling and frame generation. DLSS or Skodar frame generation chosen on a card

@@ -293,6 +293,11 @@ DelusionFix's budget-based kept-mip cap, which it credits to community larp 1.2)
 `LARP_WATER_CLEAR=1` (`apps/larp/src/copyback.rs` `targets_a_clear`, `crates/larp-gpu/src/texevents.rs`
 `zeroed`; the shallow-water clear DelusionFix credits to larp-dan; on by default there).
 
+From DelusionFix v1.7.2 (e7fcdccd0, GPL-3.0, by DelusionalWizard), in 1.2.4.1: the memory watch trims only past the
+card's budget and its notice needs 3 looks in a row (`crates/larp-gpu/src/memwatch.rs`, with its tests). From
+larpcity/larp #2544 (BeegSchmooze): `LARP_KEPT_MAX_MB` still caps the kept textures with no card budget reported
+(`crates/larp-gpu/src/mips.rs` `kept_cap`).
+
 A community patch via nullpaste.org/rAgI_uV_eEkj (author not known; branch `fix/shadow-blocks`): the whole-wave
 rules for the deferred lighting pass and the ray-traced local shadows trace pass, `OPT_PASSES`,
 `LARP_SHADER_SAVE_ONLY`, and edits to six local replacement shaders (not in the repository). Its lane-pair rules

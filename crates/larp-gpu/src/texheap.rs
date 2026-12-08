@@ -249,12 +249,24 @@ pub(crate) fn blocks() -> Option<[u64; 4]> {
 /// `crate::cardmem::spare_blocks`'s. Said once a frame, and passed on to
 /// the pools only when it changes: their locks are not taken every frame.
 pub(crate) fn keep_spares(count: usize) {
-    if SPARES.swap(count as u64, Ordering::Relaxed) == count as u64 {
+    let was = SPARES.swap(count as u64, Ordering::Relaxed);
+    if was == count as u64 {
         return;
+    }
+    if (count as u64) < was {
+        CUTS.fetch_add(1, Ordering::Relaxed);
     }
     let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { return };
     // SAFETY: the allocator is live for the run.
     unsafe { larp_d3d12ma_spares(allocator.0, count as u64) };
+}
+
+/// Times [`keep_spares`] lowered the count (empty heaps past it given back).
+static CUTS: AtomicU64 = AtomicU64::new(0);
+
+/// [`CUTS`] since the start, for the memory watch's lines (`crate::memwatch`).
+pub(crate) fn spare_cuts() -> u64 {
+    CUTS.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]

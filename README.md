@@ -896,7 +896,7 @@ notice is an overlay panel behind the flag the present already reads.
 |---|---|
 | `LARP_MEM_WATCH=0` | Turns the memory watch off (lines, warnings, trim, notice). |
 | `LARP_MEM_WATCH_WARN_MB_MIN=<MB>` | The warning's slope, MB a minute over 30 minutes (default 20: about 3x what 1.2.3 grows in an hour's bench on a 16 GB card). |
-| `LARP_MEM_TRIM_PCT=<0-100>` | The trim's percentage of the card's budget (default 90); `0`: never trim. |
+| `LARP_MEM_TRIM_PCT=<0-100>` | The trim's percentage of the card's budget (default 100 since 1.2.4.1, from DelusionFix: a full card is not trimmed; `90` the old point); `0`: never trim. The low-memory notice needs the use over the budget after a trim, or the commit over 92%, at 3 looks a minute apart. |
 
 ## Threads and memory (GIMZZY ports, 1.2.3)
 
@@ -949,7 +949,7 @@ All off by default; each is read once.
 |---|---|
 | `LARP_BYPASS_GAME_TAA=1` | The title's TAA setting, left at "default", is written as off while DLSS or FSR answers in place of the title's own upscaler. A TAA value chosen in `settings.ini`, F10 or the launcher stays. For an A/B of the card's time; check the picture (edges, shimmer) too. |
 | `LARP_EVEN_PACING=1` | The title's blocking wait for a frame to begin ends one frame interval (the title's own, e.g. 33.3 ms at a 30 fps cap) after the last frame began, instead of at once after a late frame (which caught up in a burst of short frames). A sleep that overshoots by under 2 ms keeps the cadence; a missed start begins a new one. Only matters where the frame rate reaches the title's cap. From VIda-LARP (Zelbrad), via larp-frontier. |
-| `LARP_KEPT_MAX_MB=<MB>\|auto` | A cap on the bytes of the streamed mip textures the layer keeps after the title let them go (found again, they are not decoded again), checked once a frame with the trim to the card's budget; the oldest go first. `auto`: a 24th of the card's memory target, within 128-512 MB (DelusionFix's default), on any card. Unset: on a card whose target is 12 GB or less the same 24th by default (larp-frontier; settings.ini `kept_auto_cap = off` or `LARP_KEPT_AUTO_CAP=0` turns it off), larger cards only the budget's trim. settings.ini `kept_textures` (2 to 16 GB) sets a cap too. `LARP_KEPT_MIPS_MB` (CNF's name) is read when it is unset. |
+| `LARP_KEPT_MAX_MB=<MB>\|auto` | A cap on the bytes of the streamed mip textures the layer keeps after the title let them go (found again, they are not decoded again), checked once a frame with the trim to the card's budget; the oldest go first. `auto`: a 24th of the card's memory target, within 128 MB-1 GB (DelusionFix's 24th; 512 MB up to a 12 GB target). Unset: the same 24th on every card since 1.2.4.1 (before, only on cards of 12 GB or less; settings.ini `kept_auto_cap = off` or `LARP_KEPT_AUTO_CAP=0` turns it off). With no card budget reported only a number keeps anything (larpcity/larp #2544). settings.ini `kept_textures` (2 to 16 GB) sets a cap too. `LARP_KEPT_MIPS_MB` (CNF's name) is read when it is unset. |
 
 ## Profiling (DILIH port)
 

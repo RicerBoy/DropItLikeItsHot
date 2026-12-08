@@ -94,7 +94,7 @@ pub enum Target {
     VramLimit,
     /// The kept textures' cap (`larp_gpu::mips::ask_kept`): MiB.
     KeptTextures,
-    /// The automatic kept textures' cap on cards of 12 GB or less
+    /// The automatic kept textures' cap
     /// (`larp_gpu::mips::ask_auto_cap`): 0 off, 1 on.
     KeptAutoCap,
     /// Read by the launcher, not the game: whether Play prepares the
@@ -200,7 +200,7 @@ impl Target {
             Target::HdrTonemap { field: 1 } => Some("the display's peak"),
             Target::HdrTonemap { .. } => Some("neutral (hdr-larp's Reference preset)"),
             Target::VramLimit => Some("off: the system's budget"),
-            Target::KeptTextures => Some("a 24th of the target on cards of 12 GB or less, else the budget alone"),
+            Target::KeptTextures => Some("a 24th of the target (128 MB to 1 GB)"),
             Target::KeptAutoCap => Some("on"),
             Target::Launcher => Some("auto"),
         }
@@ -861,7 +861,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "kept_textures",
         page: Page::Picture,
         label: "Kept texture cache",
-        about: "The most video memory the cache of texture detail the game let go may keep. By default a 24th of the target on cards of 12 GB or less (128 to 512 MB), else as much as the budget leaves. Taken at the next start (DelusionFix 1.6.0, larp-frontier).",
+        about: "The most video memory the cache of texture detail the game let go may keep. By default a 24th of the target (128 MB to 1 GB), on every card since 1.2.4.1. Taken at the next start (DelusionFix 1.6.0, larp-frontier).",
         target: Target::KeptTextures,
         choices: &[c("2 GB", 2048.0), c("4 GB", 4096.0), c("8 GB", 8192.0), c("16 GB", 16384.0)],
         when: When::Restart("read once, at the first trim"),
@@ -870,8 +870,8 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "kept_auto_cap",
         page: Page::Picture,
-        label: "Kept texture cap on 8-12 GB cards",
-        about: "On cards of 12 GB or less the texture cache is capped by default (a 24th of the target, 128 to 512 MB) so it does not crowd out what the game streams; off keeps as much as the budget leaves. Taken at the next start (larp-frontier).",
+        label: "Automatic kept texture cap",
+        about: "The texture cache is capped by default (a 24th of the target, 128 MB to 1 GB) so it does not crowd out what the game streams nor grow for hours on large cards; off keeps as much as the budget leaves. Taken at the next start (larp-frontier).",
         target: Target::KeptAutoCap,
         choices: SWITCH,
         when: When::Restart("read once, at the first trim"),

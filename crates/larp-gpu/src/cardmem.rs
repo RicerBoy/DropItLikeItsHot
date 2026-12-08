@@ -340,21 +340,28 @@ fn look() -> (Option<Figures>, u64) {
 }
 
 /// Empty heaps each of the streamed textures' pools keeps while the use is
-/// at or under the target: 64 of them, 4 GiB of a pool.
+/// at or under [`SPARES_ROOM_PCT`] of the budget and the target: 64 of them,
+/// 4 GiB of a pool.
 pub(crate) const SPARES_ROOM: usize = 64;
-/// The same while the use is over the target, or the system reports no
-/// figures.
+/// The same past it, or while the system reports no figures.
 pub(crate) const SPARES_TIGHT: usize = 2;
+/// The share of the budget, percent, past which only [`SPARES_TIGHT`] empty
+/// heaps are kept even under the target. With the target alone (93.75% of the
+/// budget) a 4090 at 90% of a 22 GB budget held 2.5 GB more empty heaps after
+/// 40 minutes, and the memory watch's trim never gave them back (larp-dilih
+/// 1.2.4).
+const SPARES_ROOM_PCT: u64 = 85;
 
 /// How many empty heaps each of the streamed textures' pools keeps, by the
-/// card's memory: [`SPARES_ROOM`] with the use at or under the target (the
-/// kept heaps are in the use, so they go as soon as it passes), else
-/// [`SPARES_TIGHT`]. Said to the allocator at each look (`crate::texheap`
-/// `keep_spares`), the one place the layer reads the use against the
-/// target once a frame.
+/// card's memory: [`SPARES_ROOM`] with the use at or under the target and
+/// [`SPARES_ROOM_PCT`] of the budget (the kept heaps are in the use, so they
+/// go as soon as it passes), else [`SPARES_TIGHT`]. Said to the allocator at
+/// each look (`crate::texheap` `keep_spares`, which passes on a change only:
+/// no heap is made by it, so a use near the line costs a lock, not heaps), the
+/// one place the layer reads the use against the target once a frame.
 pub(crate) fn spare_blocks(figures: Option<Figures>) -> usize {
     match figures {
-        Some(f) if f.used <= f.target() => SPARES_ROOM,
+        Some(f) if f.used <= f.target().min(f.budget / 100 * SPARES_ROOM_PCT) => SPARES_ROOM,
         _ => SPARES_TIGHT,
     }
 }
@@ -561,9 +568,14 @@ mod tests {
     }
 
     #[test]
-    fn heaps_are_kept_with_the_use_at_the_target() {
-        let target = figures(16 * GB, 0).unwrap().target();
-        assert_eq!(spare_blocks(figures(16 * GB, target)), SPARES_ROOM);
+    fn heaps_are_kept_up_to_85_percent_of_the_budget() {
+        assert_eq!(spare_blocks(figures(16 * GB, 16 * GB / 100 * 85)), SPARES_ROOM);
+        assert_eq!(spare_blocks(figures(16 * GB, 16 * GB / 100 * 85 + 1)), SPARES_TIGHT);
+        // Under the target (93.75%) but past 85%: few, as the 4090 at 90% of
+        // a 22.2 GB budget.
+        let f = figures(22_200 << 20, 19_980 << 20);
+        assert!(f.unwrap().used < f.unwrap().target());
+        assert_eq!(spare_blocks(f), SPARES_TIGHT);
     }
 
     #[test]

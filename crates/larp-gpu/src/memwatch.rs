@@ -22,10 +22,13 @@
 //!   dropped, empty texture heaps past two go back to the driver, and no new heap
 //!   or card copy is made past it. At most one trim per [`TRIM_EVERY`] seconds,
 //!   released once the use is [`RELEASE_BELOW`] points under the limit.
-//! - The notice: the use still over [`NOTICE_PCT`] at a look after a trim, or the
-//!   commit over [`NOTICE_COMMIT_PCT`] of its limit, shows "Memory running low -
-//!   save and restart soon" at the top for [`NOTICE_FOR`] seconds, at most once
-//!   per [`NOTICE_EVERY`] seconds, logged.
+//! - The notice: the use still over [`NOTICE_PCT`] after a trim, or the commit
+//!   over [`NOTICE_COMMIT_PCT`] of its limit, at [`NOTICE_LOOKS`] looks in a
+//!   row, shows "Memory running low - save and restart soon" at the top for
+//!   [`NOTICE_FOR`] seconds, at most once per [`NOTICE_EVERY`] seconds, logged.
+//! - What acted against the card's memory ([`Acted`]: the kept textures' cap
+//!   and what it and the budget dropped, the texture heaps' spares cut, the
+//!   trims) is in the info line, the trim's line and the summary.
 //! - A one-line summary ([`summary`]) at exit and in every crash report
 //!   (`larp_core::CRASH_NOTE`).
 //!
@@ -63,14 +66,29 @@ const SETTLE: u64 = 600;
 // 75% of the commit limit in use. Warn at 20 MB/min (3x the average) or one
 // category +1 GB in 30 minutes; trim at 90%; notice at 95% after a trim or the
 // commit over 92%. To be checked again on an 8 GB card.
+//
+// Checked (DelusionFix v1.7.2, e7fcdccd0 by DelusionalWizard, GPL-3.0; ported
+// in larp-dilih 1.2.4.1, where a 4090's log had the trim at 90% of a 22 GB
+// budget fire every minute for an hour and never win): an 8 GB card sits at
+// 90-98% of its budget by design, as streaming fills it, so a trim at 90% held
+// the budget for good (the use never fell the 5 points under it that let go):
+// kept mip textures were dropped and
+// no texture heap was made, lower frame rates and a notice every 10 minutes
+// on a card that was fine. The trim now waits for the use to pass the budget
+// itself (`LARP_MEM_TRIM_PCT=90` for the old point), and the notice needs the
+// use over the budget, or the commit over its point, at
+// [`NOTICE_LOOKS`] looks in a row.
 const WARN_MB_MIN: f64 = 20.0;
 const WARN_CATEGORY: u64 = 1 << 30;
-const TRIM_PCT: u64 = 90;
+const TRIM_PCT: u64 = 100;
 const TRIM_EVERY: u64 = 30;
 /// Points under the trim limit at which the held budget is let go.
 const RELEASE_BELOW: u64 = 5;
-const NOTICE_PCT: u64 = 95;
+const NOTICE_PCT: u64 = 100;
 const NOTICE_COMMIT_PCT: u64 = 92;
+/// Looks in a row (a minute apart) the use or the commit must stay over its
+/// point before the notice shows.
+const NOTICE_LOOKS: u32 = 3;
 const NOTICE_FOR: u64 = 15;
 const NOTICE_EVERY: u64 = 600;
 const NOTICE: &str = "Memory running low - save and restart soon";
@@ -102,6 +120,35 @@ struct Sample {
     commit: [u64; 2],
     pipelines: u64,
     cats: [u64; CATS],
+    acted: Acted,
+    /// Empty texture heaps kept now.
+    spares: u64,
+}
+
+/// What the layer did against the card's memory, for the lines: the kept
+/// textures' cap (`None`: none), then since the start the kept textures'
+/// bytes dropped by it and for the budget (`crate::mips`), the times the
+/// texture heaps' spares were cut (`crate::texheap::spare_cuts`) and the
+/// watch's trims.
+#[derive(Debug, Clone, Copy, Default)]
+struct Acted {
+    cap: Option<u64>,
+    totals: [u64; 4],
+}
+
+/// What acted from `from` to `to`, said in the info line and at a trim.
+fn acted(from: &Acted, to: &Acted) -> String {
+    let d = |i: usize| to.totals[i].saturating_sub(from.totals[i]);
+    format!(
+        "kept textures dropped by their cap ({}) {} MB, for the budget {} MB; empty texture heaps cut to {} {} times; \
+         trims {}",
+        to.cap.map_or("none".to_owned(), |c| format!("{} MB", c >> 20)),
+        d(0) >> 20,
+        d(1) >> 20,
+        crate::cardmem::SPARES_TIGHT,
+        d(2),
+        d(3),
+    )
 }
 
 /// Whole percent of `part` in `whole`; 0 with no whole.
@@ -182,6 +229,9 @@ struct Watch {
     trim_pct: u64,
     trims: Every,
     notices: Every,
+    /// Looks in a row with the card's use, and the commit, over the notice's
+    /// points.
+    high: [u32; 2],
     held: bool,
     /// When the budget was last held.
     trimmed_at: Option<u64>,
@@ -199,6 +249,7 @@ impl Watch {
             trim_pct,
             trims: Every::default(),
             notices: Every::default(),
+            high: [0; 2],
             held: false,
             trimmed_at: None,
             next_line: LINE_EVERY,
@@ -244,7 +295,7 @@ impl Watch {
         Some(format!(
             "memory watch: the card's memory {} of a budget of {} MB ({}%), shared {} MB; private {} MB, working set {} MB; \
              commit {} of {} MB; over the last {} minutes the card's use {card:+.1} MB/min, private {private:+.1} MB/min; \
-             grew most (MB): {}; pipelines {} ({:+})",
+             grew most (MB): {}; pipelines {} ({:+}); acted: {}; empty texture heaps kept {}",
             mb(s.card[1]),
             mb(s.card[0]),
             pct(s.card[1], s.card[0]),
@@ -257,6 +308,8 @@ impl Watch {
             top.join(", "),
             s.pipelines,
             s.pipelines as i64 - first.pipelines as i64,
+            acted(&first.acted, &s.acted),
+            s.spares,
         ))
     }
 
@@ -290,13 +343,17 @@ impl Watch {
         said
     }
 
-    /// Whether to show the notice: the use still over [`NOTICE_PCT`] at a look
-    /// after a trim (the budget still held), or the commit near its limit.
+    /// Whether to show the notice: the use still over [`NOTICE_PCT`] after a
+    /// trim (the budget still held), or the commit near its limit, at
+    /// [`NOTICE_LOOKS`] looks in a row.
     fn notice(&mut self, s: &Sample) -> bool {
         let after_trim = self.held && self.trimmed_at.is_some_and(|t| t < s.at);
         let card = after_trim && pct(s.card[1], s.card[0]) > NOTICE_PCT;
         let commit = pct(s.commit[0], s.commit[1]) > NOTICE_COMMIT_PCT;
-        (card || commit) && self.notices.allows(s.at, NOTICE_EVERY)
+        for (high, over) in self.high.iter_mut().zip([card, commit]) {
+            *high = if over { high.saturating_add(1) } else { 0 };
+        }
+        self.high.iter().any(|&n| n >= NOTICE_LOOKS) && self.notices.allows(s.at, NOTICE_EVERY)
     }
 
     /// What this look asks of the card's budget.
@@ -345,7 +402,7 @@ fn summary() -> String {
     format!(
         "memory watch, last look: the card's memory {} of a budget of {} MB ({}%), shared {} MB; private {} MB; commit {} \
          of {} MB; over the last 30 minutes the card's use {:+.1} MB/min, private {:+.1} MB/min; {} minutes watched, {} \
-         trims, {} warnings, {} low-memory notices",
+         trims, {} warnings, {} low-memory notices; since the start {}",
         mb(l[L_USED]),
         mb(l[L_BUDGET]),
         pct(l[L_USED], l[L_BUDGET]),
@@ -359,6 +416,10 @@ fn summary() -> String {
         l[L_TRIMS],
         l[L_WARNINGS],
         l[L_NOTICES],
+        {
+            let (cap, [by_cap, for_budget]) = crate::mips::cap_and_dropped();
+            acted(&Acted::default(), &Acted { cap, totals: [by_cap, for_budget, crate::texheap::spare_cuts(), l[L_TRIMS]] })
+        },
     )
 }
 
@@ -420,6 +481,7 @@ fn run(mut w: Watch) {
         }
         let notice = w.notice(&s);
         let mb = |b: u64| b >> 20;
+        let before = w.ring.iter().rev().nth(1).map_or(s.acted, |p| p.acted);
         match w.press(&s) {
             Press::Hold(used) => {
                 LAST[L_TRIMS].fetch_add(1, Relaxed);
@@ -427,13 +489,14 @@ fn run(mut w: Watch) {
                 tracing::info!(
                     "memory watch: trim: the card's use {} of a budget of {} MB ({}%) is at or over LARP_MEM_TRIM_PCT {}%: \
                      the layer's budget is held at {} MB until the use is under {}% (kept mip textures dropped, empty \
-                     texture heaps past two given back, no new heap or card copy past it)",
+                     texture heaps past two given back, no new heap or card copy past it); in the last minute: {}",
                     mb(used),
                     mb(s.card[0]),
                     pct(used, s.card[0]),
                     w.trim_pct,
                     mb(used),
-                    w.trim_pct.saturating_sub(RELEASE_BELOW)
+                    w.trim_pct.saturating_sub(RELEASE_BELOW),
+                    acted(&before, &s.acted)
                 );
             }
             Press::Release => {
@@ -494,6 +557,12 @@ fn read(at: u64, kept: &mut u64) -> Sample {
         s.commit = [m.ullTotalPageFile.saturating_sub(m.ullAvailPageFile), m.ullTotalPageFile];
     }
     s.pipelines = crate::pipeline::created_total();
+    let (cap, [by_cap, for_budget]) = crate::mips::cap_and_dropped();
+    s.acted = Acted {
+        cap,
+        totals: [by_cap, for_budget, crate::texheap::spare_cuts(), LAST[L_TRIMS].load(Relaxed)],
+    };
+    s.spares = crate::texheap::blocks().map_or(0, |b| b[3]);
     let a = crate::hostmem::now();
     if let Some(k) = crate::mips::kept_bytes_now() {
         *kept = k;
@@ -643,34 +712,102 @@ mod tests {
     }
 
     #[test]
-    fn notice_after_a_trim_at_most_every_ten_minutes() {
-        let mut w = Watch::new(WARN_MB_MIN, 90);
-        // Over 95% with no trim before: no notice yet.
-        let s = sample(60, 9700, 10000);
+    fn notice_after_a_trim_held_three_looks_at_most_every_ten_minutes() {
+        let mut w = Watch::new(WARN_MB_MIN, TRIM_PCT);
+        // Over the budget with no trim before: no notice yet.
+        let s = sample(60, 10200, 10000);
         assert!(!w.notice(&s));
-        assert_eq!(w.press(&s), Press::Hold(9700 * MB));
-        // The next look, still over 95%: shown.
-        assert!(w.notice(&sample(120, 9700, 10000)));
+        assert_eq!(w.press(&s), Press::Hold(10200 * MB));
+        // Still over after the trim: shown at the third look in a row.
+        assert!(!w.notice(&sample(120, 10200, 10000)));
+        assert!(!w.notice(&sample(180, 10200, 10000)));
+        assert!(w.notice(&sample(240, 10200, 10000)));
         // Not again within ten minutes.
-        assert!(!w.notice(&sample(180, 9800, 10000)));
-        assert!(!w.notice(&sample(659, 9800, 10000)));
-        assert!(w.notice(&sample(720, 9800, 10000)));
-        // After the release, 95% alone shows nothing.
-        let mut r = Watch::new(WARN_MB_MIN, 90);
-        r.press(&sample(60, 9700, 10000));
-        assert_eq!(r.press(&sample(120, 8000, 10000)), Press::Release);
-        assert!(!r.notice(&sample(180, 9600, 10000)));
+        assert!(!w.notice(&sample(300, 10300, 10000)));
+        assert!(!w.notice(&sample(839, 10300, 10000)));
+        assert!(w.notice(&sample(840, 10300, 10000)));
+        // A look under the budget starts the count again.
+        let mut r = Watch::new(WARN_MB_MIN, TRIM_PCT);
+        r.press(&sample(60, 10200, 10000));
+        assert!(!r.notice(&sample(120, 10200, 10000)));
+        assert!(!r.notice(&sample(180, 10200, 10000)));
+        assert!(!r.notice(&sample(240, 9900, 10000)));
+        assert!(!r.notice(&sample(300, 10200, 10000)));
+        // After the release, the use near the budget alone shows nothing.
+        let mut q = Watch::new(WARN_MB_MIN, TRIM_PCT);
+        q.press(&sample(60, 10200, 10000));
+        assert_eq!(q.press(&sample(120, 9400, 10000)), Press::Release);
+        for m in 3..8 {
+            assert!(!q.notice(&sample(m * 60, 9900, 10000)));
+        }
     }
 
     #[test]
-    fn notice_when_the_commit_nears_its_limit() {
-        let mut w = Watch::new(WARN_MB_MIN, 90);
+    fn an_8gb_card_full_by_design_is_left_alone() {
+        // 7.2-7.8 GB of a 7.9 GB budget for an hour: no trim, no notice.
+        let mut w = Watch::new(WARN_MB_MIN, TRIM_PCT);
+        for m in 1..=60 {
+            let s = sample(m * 60, 7200 + (m * 37) % 600, 7900);
+            assert_eq!(w.press(&s), Press::Keep, "minute {m}");
+            assert!(!w.notice(&s), "minute {m}");
+        }
+    }
+
+    #[test]
+    fn a_large_card_at_90_percent_is_left_alone_unless_asked() {
+        // The 4090 of larp-dilih 1.2.4's log: 20.0-20.5 GB of a 22.2 GB budget
+        // for an hour. No trim by default; LARP_MEM_TRIM_PCT=90 trims as before.
+        let mut w = Watch::new(WARN_MB_MIN, TRIM_PCT);
+        let mut old = Watch::new(WARN_MB_MIN, 90);
+        let mut old_trims = 0;
+        for m in 1..=60 {
+            let s = sample(m * 60, 20_000 + m * 8, 22_200);
+            assert_eq!(w.press(&s), Press::Keep, "minute {m}");
+            assert!(!w.notice(&s), "minute {m}");
+            old_trims += usize::from(matches!(old.press(&s), Press::Hold(_)));
+        }
+        assert_eq!(old_trims, 60);
+        // Past the budget it trims.
+        assert_eq!(w.press(&sample(3660, 22_300, 22_200)), Press::Hold(22_300 * MB));
+    }
+
+    #[test]
+    fn the_info_line_says_what_acted_over_its_window() {
+        let mut w = Watch::new(WARN_MB_MIN, TRIM_PCT);
+        let mut last = None;
+        for m in 1..=10 {
+            let mut s = sample(m * 60, 9000, 16000);
+            s.acted = Acted { cap: Some(640 * MB), totals: [m * 30 * MB, m * MB, m / 5, 0] };
+            s.spares = 2;
+            w.push(s);
+            last = w.line(&s).or(last);
+        }
+        let line = last.unwrap();
+        assert!(
+            line.contains(
+                "acted: kept textures dropped by their cap (640 MB) 270 MB, for the budget 9 MB; empty texture heaps \
+                 cut to 2 2 times; trims 0; empty texture heaps kept 2"
+            ),
+            "{line}"
+        );
+        let none = acted(&Acted::default(), &Acted::default());
+        assert!(none.starts_with("kept textures dropped by their cap (none) 0 MB"), "{none}");
+    }
+
+    #[test]
+    fn notice_when_the_commit_stays_near_its_limit() {
+        let mut w = Watch::new(WARN_MB_MIN, TRIM_PCT);
         let mut s = sample(60, 1000, 10000);
         s.commit = [92 * MB, 100 * MB];
         assert!(!w.notice(&s));
         s.commit = [93 * MB, 100 * MB];
+        for at in [120, 180] {
+            s.at = at;
+            assert!(!w.notice(&s));
+        }
+        s.at = 240;
         assert!(w.notice(&s));
-        s.at = 120;
+        s.at = 300;
         assert!(!w.notice(&s));
     }
 
