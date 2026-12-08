@@ -16,6 +16,8 @@
     blocks were given back, and the trims.
 - **TV screens and textures no longer flash green while loading** (setsumi-vrc, larpcity #1818): a texture not
   loaded yet shows plain grey instead.
+- **Phone photos are no longer black** (laranjeirajulianoo, larpcity #2259): the copy that saves a photo waits for the
+  finished picture.
 
 ## 1.2.4 (2026-12-07)
 - **Frame generation on every NVIDIA card:** RTX 20/30 get FSR frame generation with DLSS upscaling (and Ray

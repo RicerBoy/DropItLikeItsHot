@@ -441,3 +441,6 @@ GPU fixes for 1.2.5 (branch `fix/gpu-125`), read from each change's diff and por
   mid-grey stand-in for plain 2D texture views that wait for an upload or are unmade (`crates/larp-gpu/src/host/neutral.rs`,
   `crates/larp-gpu/src/descriptor/host.rs` `neutral_for`), instead of null views that read
   as green.
+- larpcity/larp #2259 by laranjeirajulianoo (head 8f4524d6c, GPL-3.0-or-later): the copy-source barrier around a
+  readback item's copy (`crates/larp-gpu/src/list.rs` `copy_into_block`, `barriers.rs` `resolve_subresource_layout`,
+  `host.rs` `layout_of_now`, `resource.rs` `layout_of`).
