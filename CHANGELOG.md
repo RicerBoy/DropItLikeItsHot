@@ -1,6 +1,6 @@
 ﻿# larp-dilih changelog
 
-## 1.2.4.2 (unreleased)
+## 1.2.4.2 (2026-12-08)
 - **Launcher: Skodar and DLSS frame generation are no longer forced back to FSR on RTX 20/30 cards with the MFG
   Unlocker on.** The game asks NVIDIA's driver, which says yes with the unlocker, and still falls back to FSR frame
   generation by itself when it says no. Before, the launcher reset the choice to Automatic by the card's name.
