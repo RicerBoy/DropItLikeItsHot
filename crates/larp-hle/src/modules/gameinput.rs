@@ -69,7 +69,7 @@ pub fn playstation_pad_present() -> bool {
 }
 
 /// Installs the DualSense hooks: the adaptive triggers, light bar, R2 notch and PS5 rumble curve
-/// (`ds_triggers`, on by default with a DualSense at the start) and the haptics (`ds_haptics`, off
+/// (`ds_triggers`, on by default while a DualSense is connected) and the haptics (`ds_haptics`, off
 /// by default), and a console handler so Ctrl+C or closing the console releases the triggers
 /// (larp 1.2.0, by way of larp-frontier).
 pub fn install_dualsense_triggers() {

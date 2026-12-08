@@ -386,6 +386,8 @@ struct Pad {
     /// A DualSense's trigger effects and light bar as last sent.
     triggers: super::playstation::Triggers,
     lightbar: Option<[u8; 3]>,
+    /// The trigger effects' sends in the log (#239).
+    send_log: super::playstation::SendLog,
     /// The trigger motors' speeds as last sent, and when.
     trigger_rumble: Option<((u16, u16), Instant)>,
 }
@@ -495,6 +497,8 @@ impl Thread<'_> {
         // SAFETY: SDL's call, on its thread.
         unsafe { (self.api.update_gamepads)() };
         self.plug();
+        let open = |kind| self.pads.iter().flatten().any(|pad| pad.kind == kind);
+        super::playstation::opened(super::playstation::Reader::Sdl, open(TYPE_PS5), open(TYPE_PS4));
         self.read();
         let releasing = super::playstation::releasing();
         self.rumble();
@@ -531,21 +535,34 @@ impl Thread<'_> {
                     pad.lightbar = lightbar;
                 }
             }
+            if pad.kind == TYPE_PS5 && !super::playstation::enabled() {
+                pad.send_log.note("SDL_SendGamepadEffect", false, false, None, "");
+            }
             if pad.kind == TYPE_PS5 && super::playstation::enabled() {
                 let wanted = super::playstation::triggers();
                 if wanted != pad.triggers {
                     let out = super::playstation::resolve_trigger_transition(pad.triggers, wanted);
                     let effect = super::playstation::sdl_effect(out);
-                    // SAFETY: an open gamepad; SDL copies the bytes.
-                    if effect[0] == 0
+                    let ok = effect[0] == 0
+                        // SAFETY: an open gamepad; SDL copies the bytes.
                         || unsafe {
                             (self.api.send_gamepad_effect)(
                                 pad.gamepad,
                                 effect.as_ptr().cast(),
                                 effect.len() as c_int,
                             )
-                        }
-                    {
+                        };
+                    if effect[0] != 0 {
+                        let error = if ok { String::new() } else { self.api.error() };
+                        pad.send_log.note(
+                            "SDL_SendGamepadEffect",
+                            true,
+                            super::playstation::carries_effect(out),
+                            Some(ok),
+                            &error,
+                        );
+                    }
+                    if ok {
                         pad.triggers = wanted;
                     }
                 }
@@ -634,6 +651,7 @@ impl Thread<'_> {
                 rumble: None,
                 triggers: Default::default(),
                 lightbar: None,
+                send_log: Default::default(),
                 trigger_rumble: None,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);

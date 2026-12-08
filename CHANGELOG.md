@@ -1,6 +1,11 @@
 ﻿# larp-dilih changelog
 
 ## 1.2.4.2 (2026-12-08)
+- **DualSense: adaptive triggers, R2 notch, PS5 rumble and the game's light bar also for a pad connected after the
+  start** (#239). They came on only when a DualSense was listed when the game started, so a pad plugged in later, or
+  a Bluetooth pad that woke late, got none. Now the hooks wait in standby and come on when a DualSense (USB or
+  Bluetooth) connects, and go off again when it goes. The log says once, and again on change, whether trigger
+  effects are sent and whether the write to the pad (HID or `SDL_SendGamepadEffect`) went out.
 - **Launcher: Skodar and DLSS frame generation are no longer forced back to FSR on RTX 20/30 cards with the MFG
   Unlocker on.** The game asks NVIDIA's driver, which says yes with the unlocker, and still falls back to FSR frame
   generation by itself when it says no. Before, the launcher reset the choice to Automatic by the card's name.
