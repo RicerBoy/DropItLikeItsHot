@@ -78,6 +78,9 @@
   shore started from that (DelusionFix v1.6.0, the clear by larp-dan). `LARP_NO_VIGNETTE=tint` leaves out the
   vignette's darkening but keeps its radial edge colour, the suspect for focus mode's missing waves with Vignette:
   Off (`1`, the launcher's Off, leaves out both as before).
+- **Store fix: an add-on or store query could read past a table and crash or misbehave** (Skodar, larp-dilih 1.2.2
+  Skodar build): the offline store now answers the five result calls it lacked (consumable balance and
+  fulfillment, purchase, redeem and product pages) with the store's offline error, as the calls before them do.
 - **Crash fix: lower resolutions no longer end the game at start** (a breakpoint, 0x80000003, at title+0x247af2d,
   seen in a player's crash log): the title's back-buffer pool breaks when smaller back buffers leave more than 2 MiB
   of it unused; that check is removed and the pool raised to 192 MiB (Bad3r, from larp-linux 9a1a24e).
