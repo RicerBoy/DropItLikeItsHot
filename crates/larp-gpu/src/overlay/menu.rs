@@ -33,6 +33,9 @@ pub struct MenuRow {
     pub value: String,
     /// The value can be stepped (arrows shown).
     pub arrows: bool,
+    /// The row can do nothing as the other rows stand: why, in a few words beside its label; the
+    /// row is drawn greyed out.
+    pub idle: Option<String>,
 }
 
 /// The pad whose prompts the bar shows.
@@ -179,7 +182,7 @@ pub(crate) fn raster(menu: &Menu, width: u32, height: u32) -> Option<Picture> {
         // The label, then its tags, as far as the value's arrow.
         let room = px(value_left - ARROW_W - 8.0);
         let label = text::fit(Face::Body, px(16.0), &row.label, 0.0, room - px(l + 15.0));
-        let mut x = p.text(Face::Body, px(16.0), px(l + 15.0), mid(Face::Body, 16.0, t, b), &label, BONE, 0.0);
+        let mut x = p.text(Face::Body, px(16.0), px(l + 15.0), mid(Face::Body, 16.0, t, b), &label, if row.idle.is_some() { ASH } else { BONE }, 0.0);
         for tag in &row.tags {
             let (word, colour) = match tag {
                 Tag::Restart => ("RESTART", PINK),
@@ -198,6 +201,13 @@ pub(crate) fn raster(menu: &Menu, width: u32, height: u32) -> Option<Picture> {
             p.fill(bx1 - line, by0, bx1, by1, colour, 1.0);
             p.text(Face::Title, px(11.0), bx0 + px(6.0), mid(Face::Title, 11.0, t, b), word, colour, 0.06);
             x = bx1;
+        }
+        // Why a greyed-out row does nothing, as far as the room goes.
+        if let Some(why) = &row.idle
+            && room - x > px(40.0)
+        {
+            let why = text::fit(Face::Body, px(13.0), why, 0.0, room - x - px(10.0));
+            p.text(Face::Body, px(13.0), x + px(10.0), mid(Face::Body, 13.0, t, b), &why, ASH, 0.0);
         }
         // ◀ value ▶
         let editing = on && menu.editing;
@@ -353,7 +363,7 @@ mod tests {
 
     #[test]
     fn rows_tabs_and_description_fit_between_the_header_and_the_prompts() {
-        assert!(tab_box(0)[1] >= HEADER && tab_box(7)[3] <= PROMPTS_TOP, "eight pages fit the rail");
+        assert!(tab_box(0)[1] >= HEADER && tab_box(9)[3] <= PROMPTS_TOP, "ten pages fit the rail");
         assert!(row_box(0)[1] > 118.0, "the first row is under the page's title");
         assert!(row_box(VISIBLE_ROWS - 1)[3] < DESC_TOP);
         // The description: a heading, ABOUT_LINES lines of 21 and the status line above the prompts.
@@ -381,7 +391,7 @@ mod tests {
             title: "Display".into(),
             hint: "Output and frame pacing".into(),
             rows: (0..9)
-                .map(|i| MenuRow { label: format!("Row {i}"), tags: vec![Tag::Restart, Tag::Untested], value: "default (title)".into(), arrows: i != 3 })
+                .map(|i| MenuRow { label: format!("Row {i}"), tags: vec![Tag::Restart, Tag::Untested], value: "default (title)".into(), arrows: i != 3, idle: (i == 3).then(|| "needs an upscaler".into()) })
                 .collect(),
             selected: 2,
             top: 1,
@@ -442,7 +452,7 @@ mod preview {
     #[ignore]
     fn preview() {
         let Some(dir) = std::env::var_os("LARP_OVERLAY_PREVIEW").map(std::path::PathBuf::from) else { return };
-        let row = |label: &str, tags: Vec<Tag>, value: &str, arrows: bool| MenuRow { label: label.into(), tags, value: value.into(), arrows };
+        let row = |label: &str, tags: Vec<Tag>, value: &str, arrows: bool| MenuRow { label: label.into(), tags, value: value.into(), arrows, idle: None };
         let menu = Menu {
             version: "1.2.4".into(),
             pages: ["Display", "Upscaling", "Ray tracing", "Detail", "Frame generation", "Controller", "Performance overlay", "About"]

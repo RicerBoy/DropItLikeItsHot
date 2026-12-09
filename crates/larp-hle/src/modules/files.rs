@@ -23,6 +23,9 @@ use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
 use crate::{HleExport, HleModule, hle_export};
 
+/// `LARP_FILES_BUFFERED`: the title's read opens through the file cache.
+mod opens;
+
 /// The host's own function: what the import would have been bound to.
 macro_rules! host {
     ($dll:literal, $name:literal: $ty:ty) => {{
@@ -262,6 +265,22 @@ pub extern "system" fn CreateFileW(
     flags: u32,
     template: Handle,
 ) -> Handle {
+    let given = opens::flags_for(access, flags, opens::buffered());
+    opens::note(access, flags, given);
+    open_w_as_given(path, access, share, security, disposition, given, template)
+}
+
+/// `CreateFileW` with the flags as given, never rewritten by
+/// `LARP_FILES_BUFFERED`: for our own opens (DirectStorage's).
+pub(crate) fn open_w_as_given(
+    path: *const u16,
+    access: u32,
+    share: u32,
+    security: *const c_void,
+    disposition: u32,
+    flags: u32,
+    template: Handle,
+) -> Handle {
     let p = wide(path);
     host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
@@ -283,6 +302,9 @@ pub extern "system" fn CreateFileA(
     flags: u32,
     template: Handle,
 ) -> Handle {
+    let given = opens::flags_for(access, flags, opens::buffered());
+    opens::note(access, flags, given);
+    let flags = given;
     match narrow(path) {
         Some(p) => {
             host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
@@ -317,6 +339,22 @@ pub extern "system" fn CreateFile2(
     disposition: u32,
     params: *const c_void,
 ) -> Handle {
+    use windows_sys::Win32::Storage::FileSystem::CREATEFILE2_EXTENDED_PARAMETERS;
+    // The flags are the params' `dwFileFlags`; a rewrite goes in a copy, the title's left as
+    // they were. Only params of the size we know are copied.
+    let mut own = None;
+    // SAFETY: the title's params begin with their size.
+    if !params.is_null() && unsafe { params.cast::<u32>().read_unaligned() } as usize == size_of::<CREATEFILE2_EXTENDED_PARAMETERS>() {
+        // SAFETY: the title's params, a struct of this layout and size.
+        let mut copy = unsafe { params.cast::<CREATEFILE2_EXTENDED_PARAMETERS>().read_unaligned() };
+        let given = opens::flags_for(access, copy.dwFileFlags, opens::buffered());
+        opens::note(access, copy.dwFileFlags, given);
+        if given != copy.dwFileFlags {
+            copy.dwFileFlags = given;
+            own = Some(copy);
+        }
+    }
+    let params = own.as_ref().map_or(params, |c| std::ptr::from_ref(c).cast());
     let p = wide(path);
     host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),

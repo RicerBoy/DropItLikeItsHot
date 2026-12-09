@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+#[allow(clippy::too_many_arguments)] // one per command-line option main passes
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -32,6 +33,22 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    // Old shader sets and pipeline folders, a few minutes in, on a background thread.
+    if execute {
+        larp_hle::modules::d3d12x::start_cache_prune(cfg.cache_dir.clone());
+    }
+    larp_hle::audio_watch::start();
+    // settings.ini's HDR tone mapping options before the replacement shaders' folder is read: it
+    // takes the tone mapping's replacements only where a tone mapper is asked for by then, and
+    // the whole file is loaded only after the title's DLLs are bound (issue #257). The same
+    // settings file as `settings::load`'s below (the title's id from its manifest).
+    {
+        let title_dir = exe.parent().unwrap_or(Path::new("."));
+        let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+        let title = larp_hle::runtime::Title::from_manifest(&manifest);
+        let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
+        larp_hle::settings::early_hdr(&larp_hle::runtime::Title { storage, ..title }.settings_file());
+    }
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.
@@ -194,7 +211,7 @@ pub fn run(
     if let Some(res) = larp_hle::settings::output_size() {
         let most = larp_hle::dlss::most_render_scale(res.0 as i32, res.1 as i32);
         if most < 1.0 {
-            println!("resolution     render size at most {:.0}% of {}x{} a side (4K's pixels: what the title's dispatches hold)", most * 100.0, res.0, res.1);
+            println!("resolution     render size at most {:.0}% of {}x{} a side, DLAA too (4K's width and pixels: what the title's lighting and dispatches hold)", most * 100.0, res.0, res.1);
         }
         if larp_hle::settings::resolution::native(res) {
             // SAFETY: the mapped image is live and no title thread has started.
@@ -208,6 +225,8 @@ pub fn run(
         }
     }
     larp_loader::report_crashes();
+    // `LARP_KEEP_AWAKE=1` (off by default): held until `run` returns.
+    let _awake = larp_hle::keepawake::hold();
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();
@@ -221,6 +240,7 @@ pub fn run(
     crate::hooks::constant_uploads(&hash, image.base());
     crate::tintfix::install(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
+    crate::hooks::spatial_audio_init(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -228,8 +248,14 @@ pub fn run(
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     larp_hle::mouselook::install_for(&hash, image.base());
+    // `LARP_CHUNKS` (on unless `0`): pipelines made ahead by where the player stands.
+    let at = larp_game::hooks::hooks(&hash).and_then(|h| h.player_position);
+    larp_hle::modules::d3d12x::chunks_install(image.base(), &hash, at.map(|a| (a.ped, a.position_at, a.vehicle, a.camera)));
     // Native keyboard and mouse (native-truekeys), only with LARP_NATIVE_INPUT=1.
     larp_hle::native_input::install(&hash, image.base());
+    // `LARP_JOIN_WAKE` (off): the main thread's task-graph joins wake the job workers for queued work.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::joinwake::install(&hash, image.base()) };
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
@@ -241,15 +267,27 @@ pub fn run(
         println!("gpu            {line}");
     }
     dlss(&hash, &image)?;
+    // Upscaler off: the game's TAA at the render scale chosen for it. After the ultrawide output,
+    // whose scale is then the default, and after the upscalers are readied, which says whether the
+    // title's own answers.
+    crate::temporal_scale::install(&hash, image.base());
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    crate::hooks::rt_clarity(&hash, image.base());
+    crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    crate::hooks::turn_limit(&hash, image.base());
     // The pause menu's Exit Game (`exit_game`, off by default; build 1.0.2.1).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::exitgame::install(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
-    crate::weather::install(&hash, image.base());
+    crate::weather::install(&hash, image.base(), image.info().size_of_image as usize);
+    // The World page's options (Skodar's): each site's bytes compared first.
+    crate::weather_pick::install(image.base(), image.info().size_of_image as usize);
+    crate::fov::install(image.base(), image.info().size_of_image as usize);
+    // The title's hidden Graphics / Dev tabs, first person in the View cycle (ReVIctory's).
+    crate::graphics_menu::install(image.base(), image.info().size_of_image as usize);
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());

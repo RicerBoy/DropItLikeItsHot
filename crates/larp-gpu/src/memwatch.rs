@@ -393,6 +393,11 @@ const L_NOTICES: usize = 11;
 static LAST: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 
 /// The memory in one line, from the last look: at exit and in crash reports.
+/// The card's use, its budget and the private bytes at the last look; `None` before one.
+pub(crate) fn last() -> Option<[u64; 3]> {
+    (LAST[L_MINUTES].load(Relaxed) > 0).then(|| [L_USED, L_BUDGET, L_PRIVATE].map(|i| LAST[i].load(Relaxed)))
+}
+
 fn summary() -> String {
     let l: [u64; 12] = std::array::from_fn(|i| LAST[i].load(Relaxed));
     if l[L_MINUTES] == 0 {
@@ -459,6 +464,11 @@ fn run(mut w: Watch) {
         w.push(s);
         let recent = w.since(s.at.saturating_sub(WINDOW));
         let [card, private] = Watch::slopes(&recent);
+        // The budget Windows gives moves with other programs' use of the card: said when it moves 5% or more.
+        let was = LAST[L_BUDGET].load(Relaxed);
+        if was > 0 && s.card[0] > 0 && s.card[0].abs_diff(was) >= was / 20 {
+            tracing::info!("memory watch: the card's budget changed: {} -> {} MB", was >> 20, s.card[0] >> 20);
+        }
         for (i, v) in [
             (L_BUDGET, s.card[0]),
             (L_USED, s.card[1]),

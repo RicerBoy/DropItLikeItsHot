@@ -35,6 +35,13 @@ static VENDOR: AtomicU32 = AtomicU32::new(0);
 static DEVICE: AtomicU32 = AtomicU32::new(0);
 /// The line [`at_device`] wrote.
 static LINE: OnceLock<String> = OnceLock::new();
+/// The host card's own memory, MiB; 0 until the device is made.
+static OWN_MB: AtomicU32 = AtomicU32::new(0);
+
+/// The host card's own (dedicated) memory, MiB; 0 until the device is made.
+pub fn own_mb() -> u32 {
+    OWN_MB.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// The maker's name for vendor id `id`.
 pub fn name(id: u32) -> &'static str {
@@ -79,6 +86,18 @@ pub(crate) fn rtx(device: u32) -> bool {
 /// (RTX 30, Ampere, ends below 0x2600), the cards DLSS frame generation runs on.
 pub(crate) fn ada_or_blackwell(vendor: u32, device: u32) -> bool {
     vendor == NVIDIA && (0x2680..=0x2fff).contains(&device)
+}
+
+/// An NVIDIA RTX 20 (Turing) or RTX 30 (Ampere) card: tensor cores ([`rtx`]) without the FP8 paths of
+/// RTX 40/50 ([`ada_or_blackwell`]), where DLSS's transformer models cost 3 to 5 times the CNN model
+/// (`crate::dlss`'s default preset). Later families (ids past RTX 50's) are not.
+pub(crate) fn turing_or_ampere(vendor: u32, device: u32) -> bool {
+    vendor == NVIDIA && rtx(device) && device < 0x2680
+}
+
+/// The host card's PCI device id (0: not known).
+pub(crate) fn device() -> u32 {
+    DEVICE.load(Relaxed)
 }
 
 /// The host card runs DLSS Super Resolution and Ray Reconstruction (for the settings menu): NGX
@@ -193,7 +212,10 @@ pub(crate) fn at_device(device: &ID3D12Device) {
         caps.rt_tier % 10,
         if caps.int64 { "yes" } else { "no" },
         if caps.upload_heaps { "yes" } else { "no" },
-        desc.DedicatedVideoMemory >> 20,
+        {
+            OWN_MB.store(u32::try_from(desc.DedicatedVideoMemory >> 20).unwrap_or(u32::MAX), std::sync::atomic::Ordering::Relaxed);
+            desc.DedicatedVideoMemory >> 20
+        },
         plan(desc.VendorId, wave >= 64),
     );
     let missing = caps.missing();
@@ -250,8 +272,11 @@ mod tests {
         ] {
             assert_eq!(rtx(id), sr, "{card} DLSS");
             assert_eq!(ada_or_blackwell(NVIDIA, id), fg, "{card} DLSS frame generation");
+            assert_eq!(turing_or_ampere(NVIDIA, id), sr && !fg, "{card} DLSS CNN preset");
         }
         assert!(!ada_or_blackwell(AMD, 0x2c02));
+        assert!(!turing_or_ampere(AMD, 0x2503));
+        assert!(!turing_or_ampere(NVIDIA, 0x3000));
     }
 
     #[test]

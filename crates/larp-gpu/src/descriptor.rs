@@ -12,6 +12,7 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 pub(crate) mod host;
 pub(crate) mod keptsweep;
+mod setnames;
 pub(crate) mod stage;
 
 /// Offline translation as on a host whose view heap ends in the null slot
@@ -509,6 +510,10 @@ struct Views {
     /// How many shapes of views of placed memory there are
     /// ([`SHAPE_PAGES`]; the number of each: [`SHAPE_INDEX`]).
     shapes: usize,
+    /// Table entries of views with no resource, oldest first, while
+    /// [`ownerless_cap`] is set: a placed view that no longer fits in a
+    /// record becomes one of these, and nothing else ever frees it.
+    ownerless: std::collections::VecDeque<(u32, u32)>,
 }
 
 static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
@@ -517,6 +522,7 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
     shapes: 0,
+    ownerless: std::collections::VecDeque::new(),
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
@@ -682,6 +688,36 @@ fn shape_number(shape: Shape) -> Option<u32> {
     Some(n)
 }
 
+/// The number of `shape`, whose hash is `h`, if it has one: from the
+/// thread's own list or [`SHAPE_INDEX`], with no lock and none numbered.
+fn shape_known(shape: &Shape, h: u64) -> Option<u32> {
+    let known = SHAPE_NUMBERS.with_borrow(|kept| match kept.get(h as usize % SHAPE_NUMBERS_KEPT) {
+        Some(Some((s, n))) if s == shape => Some(*n),
+        _ => None,
+    });
+    known.or_else(|| shape_indexed(shape, h).ok())
+}
+
+/// (`LARP_VIEW_SHAPES=1`, [`setnames`]) The record words of `view`, a
+/// placed buffer view of per-frame memory at `address` whose shape has no
+/// number and was not seen in earlier frames: a ring name. `None` for any
+/// other view (named by its shape's number as before).
+fn ring_words(view: &View, shape: &Shape) -> Option<[u32; 2]> {
+    let h = shape_hash(shape);
+    if shape_known(shape, h).is_some() || !stage::per_frame(view) || setnames::recurring(h) {
+        return None;
+    }
+    placed_words(setnames::FRAMED_SHAPE, setnames::name(view)?)
+}
+
+/// Whether the record words `i`, `generation` name a view by the ring of
+/// `LARP_VIEW_SHAPES` ([`setnames`]).
+fn is_ring_named(i: u32, generation: u32) -> bool {
+    generation >> KIND_SHIFT == PLACED
+        && (payload(i, generation) >> PLACED_ADDRESS_BITS) as u32 == setnames::FRAMED_SHAPE
+        && setnames::on()
+}
+
 /// Notes shape `n` used this minute (one relaxed store where it changes).
 fn stamp(n: u32) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -786,6 +822,9 @@ fn placed_words(shape: u32, address: u64) -> Option<[u32; 2]> {
 fn placed_of(i: u32, generation: u32) -> Option<View> {
     let payload = payload(i, generation);
     let bits = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+    if is_ring_named(i, generation) {
+        return setnames::view(bits);
+    }
     let address = if generation >> KIND_SHIFT == MIP { crate::mips::from_record(bits) } else { bits };
     let &(unordered, resource, rest) = shape_at((payload >> PLACED_ADDRESS_BITS) as usize)?;
     let mut desc = [0u32; 16];
@@ -803,6 +842,27 @@ fn mip_words(shape: u32, handle: u64) -> [u32; 2] {
     kind_words(MIP, u64::from(shape) << PLACED_ADDRESS_BITS | crate::mips::to_record(handle))
 }
 
+/// How many table entries of views without a resource are kept
+/// ([`Views::ownerless`]; `LARP_OWNERLESS_VIEWS`, off by default: all, as
+/// before). Once the shapes of placed views are full, every placed view the
+/// title writes becomes such an entry, some 15,000 a second; kept for the
+/// run they took 16.7 GB after 70 minutes and the frame time doubled. A
+/// descriptor names the view it was written with for a frame or a few, so
+/// the oldest of a million are long out of use. `1`: keep 1,048,576;
+/// `<n>`: keep `n`; `0` or unset: keep all. From larp frontier RC1.
+fn ownerless_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = match std::env::var("LARP_OWNERLESS_VIEWS").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+            Some(1) => 1 << 20,
+            Some(n) => n,
+            None => 0,
+        };
+        tracing::info!(cap, "views: entries of views without a resource kept (LARP_OWNERLESS_VIEWS; 0: all)");
+        cap
+    })
+}
+
 impl Views {
     /// The number of `shape`, a new one if it is not there yet; `None` when
     /// the shapes are full (the view is then a table entry).
@@ -812,7 +872,8 @@ impl Views {
             Ok(n) => return Some(n),
             Err(place) => place,
         };
-        if self.shapes >= SHAPES {
+        // (The last number is the ring's, `setnames::FRAMED_SHAPE`, while it is on.)
+        if self.shapes >= if setnames::on() { SHAPES - 1 } else { SHAPES } {
             return None;
         }
         let at = self.shapes;
@@ -830,7 +891,49 @@ impl Views {
 
     /// The record words of `view` as a table entry: its entry (a new or a
     /// freed one if the view is not there yet) and that entry's generation.
+    /// With [`ownerless_cap`] set, at most that many entries of views
+    /// without a resource are kept, the oldest freed.
     fn entry(&mut self, view: View) -> [u32; 2] {
+        self.entry_kept(view, ownerless_cap())
+    }
+
+    /// [`entry`](Self::entry), keeping at most `cap` entries of views
+    /// without a resource (0: all).
+    fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
+        let ownerless =
+            cap != 0 && view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..)) && !self.index.contains_key(&view);
+        let words = self.entry_made(view);
+        if ownerless {
+            self.ownerless.push_back((words[0], words[1]));
+            while self.ownerless.len() > cap {
+                let (i, generation) = self.ownerless.pop_front().expect("longer than cap");
+                self.free_ownerless(i, generation);
+            }
+        }
+        words
+    }
+
+    /// Frees entry `i` if it still holds the view it had at `generation`
+    /// (it may have been freed and made again for another view since).
+    /// A record still naming that generation reads as no view. The host
+    /// descriptor stays until the title writes the slot again: these are
+    /// the oldest of a million, and a placed view is rewritten within a
+    /// frame, so remaking them would null a slot the title has not replaced
+    /// yet.
+    fn free_ownerless(&mut self, i: u32, generation: u32) {
+        let Some((view, current)) = self.list.get(i as usize).cloned() else {
+            return;
+        };
+        if current != generation || self.index.get(&view) != Some(&i) {
+            return;
+        }
+        self.index.remove(&view);
+        self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        self.free.push(i);
+        stage::forgot(i, generation);
+    }
+
+    fn entry_made(&mut self, view: View) -> [u32; 2] {
         let i = match self.index.get(&view) {
             Some(&i) => i,
             None => {
@@ -873,6 +976,13 @@ fn words_for(view: View) -> [u32; 2] {
             {
                 return mip_words(shape, address);
             }
+            if setnames::on()
+                && address >> PLACED_ADDRESS_BITS == 0
+                && resource[0] == 1
+                && let Some(words) = ring_words(&view, &shape)
+            {
+                return words;
+            }
             match shape_number(shape).map(|shape| placed_words(shape, address)) {
                 Some(Some(words)) => {
                     #[cfg(feature = "diagnostics")]
@@ -892,8 +1002,9 @@ fn words_for(view: View) -> [u32; 2] {
 /// For the minute line (`crate::memline`), every build: the table's
 /// entries and their room, views of placed memory that became entries all
 /// the same since the start (address at or above 1 TiB, shape none), shapes
-/// numbered.
-pub(crate) fn table_figures() -> [u64; 5] {
+/// numbered, entries of views without a resource kept under
+/// [`ownerless_cap`] (0 while it is off).
+pub(crate) fn table_figures() -> [u64; 6] {
     use std::sync::atomic::Ordering::Relaxed;
     let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     [
@@ -902,6 +1013,7 @@ pub(crate) fn table_figures() -> [u64; 5] {
         PLACED_IN_TABLE[0].load(Relaxed),
         PLACED_IN_TABLE[1].load(Relaxed),
         views.shapes as u64,
+        views.ownerless.len() as u64,
     ]
 }
 
@@ -1416,6 +1528,29 @@ pub(crate) fn named(handle: u64) -> Named {
     view_at(i, generation).map_or(Named::Ended, Named::View)
 }
 
+/// A view a table of the bound pipeline names: the stage, root parameter,
+/// entry and the title's record.
+pub(crate) struct TableView {
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    pub(crate) stage: &'static str,
+    pub(crate) slot: u8,
+    pub(crate) entry: u32,
+    pub(crate) view: View,
+}
+
+/// The texture a view shows: the title's resource and whether it is
+/// unordered access.
+pub(crate) fn texture_of(view: &View) -> Option<(usize, bool)> {
+    let placed = crate::descriptor::host::placed_texture(view);
+    let view = placed.as_ref().unwrap_or(view);
+    let texture = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_none();
+    match view {
+        View::Shader(r, _) if texture(r) => Some((*r, false)),
+        View::Unordered(r, _, _) if texture(r) => Some((*r, true)),
+        _ => None,
+    }
+}
+
 /// The view recorded at `handle`, if one is (and its resource is alive).
 pub(crate) fn view(handle: u64) -> Option<View> {
     if handle == 0 {
@@ -1431,6 +1566,13 @@ pub(crate) fn view(handle: u64) -> Option<View> {
 /// The address in the record words `i` and `generation`, if they name a
 /// view of placed memory whole ([`placed_words`]).
 pub(crate) fn placed_address(i: u32, generation: u32) -> Option<u64> {
+    if is_ring_named(i, generation) {
+        // (The ring's view holds it: none once its slot is taken again.)
+        return match placed_of(i, generation)? {
+            View::Placed(_, _, desc) => Some(u64::from(desc[10]) | u64::from(desc[11]) << 32),
+            _ => None,
+        };
+    }
     (generation >> KIND_SHIFT == PLACED).then(|| payload(i, generation) & ((1 << PLACED_ADDRESS_BITS) - 1))
 }
 
@@ -1616,6 +1758,20 @@ fn placed_record(handle: u64, view: View) {
     let [i, generation] = words_for(view);
     let carried = stage::carry(&host, i, generation);
     write_words(handle, i, generation, Some(carried));
+    // With the padding cleared ([`canonical_placed`]) a view of a texture
+    // placed where one of the same shape was gets the record that view had,
+    // so the slot was taken for unchanged and kept the old texture's copy,
+    // which the old texture's release then made null (black squares). The
+    // title's create always makes the slot (gamingwithhomie/larp a398502ab,
+    // #939). `LARP_PLACED_REMAKE=0`: only a changed record makes it.
+    static REMAKE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *REMAKE.get_or_init(|| std::env::var_os("LARP_PLACED_REMAKE").is_none_or(|v| v != "0"))
+        && let Some((heap, index)) = shader_slot(handle)
+        && let Some(Some(host)) = heap.host.get()
+    {
+        host.remake(index, handle, host::By::Write);
+        return;
+    }
     mirror(handle, host::By::Write);
 }
 
@@ -1858,6 +2014,33 @@ mod placed_tests {
         assert_eq!((rc[0], rc[3], dc[0], dc[1], dc[5], dc[10]), (1, 4096, 42, 1, 1024, 0x2345_0000));
         let [i, generation] = words_for(ca.clone());
         assert_eq!(view_at(i, generation), Some(ca));
+    }
+
+    #[test]
+    fn ownerless_entries_past_the_cap_are_freed_oldest_first() {
+        let mut views = Views {
+            list: Vec::new(),
+            index: std::collections::BTreeMap::new(),
+            by_resource: std::collections::BTreeMap::new(),
+            free: Vec::new(),
+            shapes: 0,
+            ownerless: std::collections::VecDeque::new(),
+        };
+        let first = views.entry_kept(View::Constant(1 << 50, 256), 2);
+        let second = views.entry_kept(View::Constant(2 << 50, 256), 2);
+        // The same view again is no new entry.
+        assert_eq!(views.entry_kept(View::Constant(1 << 50, 256), 2), first);
+        let third = views.entry_kept(View::Constant(3 << 50, 256), 2);
+        assert_eq!(views.ownerless.len(), 2);
+        // The oldest went: its entry moved to a new generation and was reused.
+        assert_ne!(views.list[first[0] as usize].1, first[1]);
+        assert!(!views.index.contains_key(&View::Constant(1 << 50, 256)));
+        assert_eq!(views.index.get(&View::Constant(2 << 50, 256)), Some(&second[0]));
+        assert_eq!(views.index.get(&View::Constant(3 << 50, 256)), Some(&third[0]));
+        // A view of a resource is never counted; cap 0 keeps all.
+        views.entry_kept(View::Shader(0x1000, None), 2);
+        views.entry_kept(View::Constant(4 << 50, 256), 0);
+        assert_eq!(views.ownerless.len(), 2);
     }
 
     #[test]

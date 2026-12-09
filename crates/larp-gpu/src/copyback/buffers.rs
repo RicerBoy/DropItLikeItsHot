@@ -54,8 +54,11 @@
 //! and source; its copy of the item's level is recorded in the title's
 //! list at the title's `gctx_copy_from_texture_memory_q` ([`item_copy`],
 //! `crate::list::copy_into_block`), the texture's content at that place in
-//! the list, where the console's read in place found its content at the
-//! read.
+//! the list. That place can come before the draw of the picture the item
+//! is for (a phone photo's target), where the console's read in place found
+//! the drawn picture: so while the item lives its block is copied again
+//! behind each submission whose lists wrote its texture ([`items_written`];
+//! `LARP_PHOTO_COPY_BEHIND=0` leaves only the title's copy).
 //!
 //! **Released** with its texture (the title's release of the resource
 //! object, [`forget`]) or with its item (the title's
@@ -205,6 +208,10 @@ struct ItemBlock {
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     /// The footprint's rows (of blocks, for a block format).
     rows: u32,
+    /// The texture's host copy (its address): the item follows its writes.
+    copy: usize,
+    /// Copies of the texture into the block behind submissions.
+    behind: AtomicU64,
 }
 
 #[derive(Default)]
@@ -585,7 +592,8 @@ pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32
     add(MADE_BY + Case::Item as usize, 1);
     add(MADE_BYTES_BY + Case::Item as usize, block.size);
     add(ITEMS, 1);
-    kept_mut().items.insert(data, ItemBlock { block, resource, subresource, footprint, rows });
+    let copy = Arc::as_ptr(&copy) as usize;
+    kept_mut().items.insert(data, ItemBlock { block, resource, subresource, footprint, rows, copy, behind: AtomicU64::new(0) });
     Ok(data)
 }
 
@@ -616,9 +624,117 @@ pub fn item_free(block: usize) -> bool {
     let Some(b) = kept_mut().items.remove(&block) else {
         return false;
     };
+    said_freed(&b);
     add(ITEMS_FREED, 1);
     release(b.block);
     true
+}
+
+/// Whether an item's block follows its texture's writes behind each
+/// submission while the item lives (`LARP_PHOTO_COPY_BEHIND=0`: only the
+/// copy at the title's point in its list, as before).
+fn follow() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let on = !std::env::var("LARP_PHOTO_COPY_BEHIND").is_ok_and(|v| v.trim() == "0");
+        if !on {
+            tracing::info!("copies back: readback items are copied at the title's point only (LARP_PHOTO_COPY_BEHIND=0)");
+        }
+        on
+    });
+    *ON
+}
+
+/// Of `items` (block address, host copy address), those whose host copy is
+/// one of `wrote`'s, in address order.
+fn items_of(items: impl Iterator<Item = (usize, usize)>, wrote: &[usize]) -> Vec<usize> {
+    let mut found: Vec<usize> = items.filter(|(_, copy)| wrote.contains(copy)).map(|(block, _)| block).collect();
+    found.sort_unstable();
+    found
+}
+
+/// An item's block copied again behind a submission ([`items_written`]).
+pub(super) struct ItemBack {
+    buffer: ID3D12Resource,
+    subresource: u32,
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    pub(super) copy: Arc<HostTexture>,
+}
+
+/// The blocks of live items whose texture `runs`' lists wrote: copied
+/// again behind the submission. The console's reader reads the texture in
+/// place two or three frames after its request; the title's copy point
+/// (`item_copy`) can come before the draw of the picture it wants (a phone
+/// photo's target), which left the block with the target's old content.
+pub(super) fn items_written(runs: &[&HostList]) -> Vec<ItemBack> {
+    let kepts = kept();
+    if kepts.items.is_empty() || !follow() {
+        return Vec::new();
+    }
+    let wrote: Vec<(usize, Arc<HostTexture>)> = runs.iter().flat_map(|r| r.wrote()).collect();
+    let ptrs: Vec<usize> = wrote.iter().map(|(_, c)| Arc::as_ptr(c) as usize).collect();
+    items_of(kepts.items.iter().map(|(&at, b)| (at, b.copy)), &ptrs)
+        .into_iter()
+        .filter_map(|at| {
+            let b = kepts.items.get(&at)?;
+            let (_, copy) = wrote.iter().find(|(_, c)| Arc::as_ptr(c) as usize == b.copy)?;
+            b.behind.fetch_add(1, Relaxed);
+            Some(ItemBack { buffer: b.block.buffer.clone(), subresource: b.subresource, footprint: b.footprint, copy: copy.clone() })
+        })
+        .collect()
+}
+
+/// Records the copies of `items` ([`items_written`]) into `list`, the
+/// textures in a copy source layout (`super::behind`'s barriers).
+pub(super) fn record_items(list: &ID3D12GraphicsCommandList, items: &[ItemBack]) {
+    for item in items {
+        // SAFETY: an open list; the block's buffer and the texture are live
+        // (the work holds both, and the submission's last list keeps the
+        // buffer until it has run).
+        unsafe {
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&item.buffer),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: item.footprint },
+            };
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&item.copy.texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: item.subresource },
+            };
+            list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+        }
+    }
+}
+
+/// The submission's last list keeps the blocks it copies into until it has run.
+pub(super) fn keep_items(last: &HostList, items: &[ItemBack]) {
+    for item in items {
+        last.keep(&item.buffer);
+    }
+}
+
+/// A line for a freed item (the first 8, then each power of two): its
+/// level's size and format, whether the block the title read was all zeros
+/// (a black photo: WARN), the copies behind, HDR and frame generation.
+fn said_freed(b: &ItemBlock) {
+    static FREED: AtomicU64 = AtomicU64::new(0);
+    let n = FREED.fetch_add(1, Relaxed) + 1;
+    if n > 8 && !n.is_power_of_two() {
+        return;
+    }
+    // SAFETY: the block is mapped for its life and holds `size` bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(b.block.data as *const u8, b.block.size as usize) };
+    let zeros = bytes.iter().all(|&x| x == 0);
+    let f = b.footprint.Footprint;
+    let (format, hdr, fg, behind) =
+        (f.Format.0, crate::hdr::hdr_active(), crate::dlssfg::running().is_some(), b.behind.load(Relaxed));
+    if zeros {
+        tracing::warn!(n, width = f.Width, height = f.Height, format, hdr, fg, behind,
+            "copies back: a readback item (a phone photo) was all zeros when the title freed it: what it read was black");
+    } else {
+        tracing::info!(n, width = f.Width, height = f.Height, format, hdr, fg, behind,
+            "copies back: a readback item (a phone photo) held a picture when the title freed it");
+    }
 }
 
 // ----- The check (diagnostics) -----
@@ -767,4 +883,15 @@ pub(super) fn report(frames: f64) {
         ever[READ_LATE + 1],
         ever[READ_LATE + 4],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn items_follow_only_the_textures_written() {
+        let items = [(0x100, 7), (0x200, 8), (0x300, 7)];
+        assert_eq!(super::items_of(items.into_iter(), &[7, 9]), vec![0x100, 0x300]);
+        assert_eq!(super::items_of(items.into_iter(), &[8, 8]), vec![0x200]);
+        assert!(super::items_of(items.into_iter(), &[]).is_empty());
+    }
 }

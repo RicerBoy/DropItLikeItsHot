@@ -165,3 +165,66 @@ pub fn look_block() -> u64 {
 pub fn look_zoom() -> f32 {
     crate::mouselook::look_zoom()
 }
+
+/// The host pads' sticks as the title gets them (left x, y, right x, y; + right, + up), from
+/// `gameinput`'s poll. Native input's sources took the sticks' place in the game's mappings
+/// (`native_input::patch_seconds`: movement, camera, menus, aircraft axes), so the pad's
+/// sticks reach the game only through what `native_input` feeds those sources (issue 240:
+/// before 1.3 nothing, and a controller's sticks did nothing with native input on).
+static PAD_STICKS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+/// The largest pad stick value offered to the game's sources since the last diagnostic line.
+static PAD_FED_PEAK: AtomicU32 = AtomicU32::new(0);
+/// A resting stick's drift stays below this (XInput's left dead zone, 7849 / 32767): the
+/// game's own dead zone applied to the pad's source, not to these.
+const PAD_DEAD_ZONE: f32 = 0.24;
+
+pub(crate) fn set_pad_sticks(sticks: [f32; 4]) {
+    for (slot, v) in PAD_STICKS.iter().zip(sticks) {
+        slot.store(v.to_bits(), Relaxed);
+    }
+}
+
+/// The host pads' left or right stick for native input's sources, in this game's signs
+/// (+ right, + down), past a radial dead zone; at rest with `LARP_NATIVE_PAD_STICKS=0`.
+pub fn pad_stick(right: bool) -> [f32; 2] {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("LARP_NATIVE_PAD_STICKS").is_none_or(|v| v != "0"));
+    if !*ON {
+        return [0.0; 2];
+    }
+    let at = if right { 2 } else { 0 };
+    let [x, y] = [at, at + 1].map(|i| f32::from_bits(PAD_STICKS[i].load(Relaxed)));
+    let stick = dead_zone(x, -y);
+    let peak = stick[0].abs().max(stick[1].abs());
+    PAD_FED_PEAK.fetch_max(peak.to_bits(), Relaxed); // non-negative floats order as their bits
+    stick
+}
+
+/// The peak [`pad_stick`] gave since the last call.
+pub(crate) fn take_pad_fed_peak() -> f32 {
+    f32::from_bits(PAD_FED_PEAK.swap(0, Relaxed))
+}
+
+/// A radial dead zone, the rest scaled back to 0..1 (direction kept).
+fn dead_zone(x: f32, y: f32) -> [f32; 2] {
+    let r = x.hypot(y);
+    if r.is_nan() || r <= PAD_DEAD_ZONE {
+        return [0.0; 2];
+    }
+    let k = ((r - PAD_DEAD_ZONE) / (1.0 - PAD_DEAD_ZONE)).min(1.0) / r;
+    [x * k, y * k]
+}
+
+#[cfg(test)]
+mod pad_stick_tests {
+    #[test]
+    fn drift_is_rest_and_a_full_push_stays_full() {
+        assert_eq!(super::dead_zone(0.2, -0.1), [0.0, 0.0]);
+        assert_eq!(super::dead_zone(1.0, 0.0), [1.0, 0.0]);
+        let [x, y] = super::dead_zone(0.0, -0.62);
+        assert!(x == 0.0 && (y + 0.5).abs() < 1e-6, "half way past the dead zone, sign kept: {y}");
+        super::set_pad_sticks([0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(super::pad_stick(false), [0.0, -1.0], "pushed up is - in the game's signs");
+        assert_eq!(super::pad_stick(true), [0.0, 0.0]);
+        assert_eq!(super::take_pad_fed_peak(), 1.0);
+    }
+}

@@ -27,13 +27,14 @@ mod coherent;
 mod file;
 mod menu;
 pub mod resolution;
+mod script;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Extra, Kind, Perf, SETTINGS, Setting, Target, When, size, size_of};
+use larp_game::settings::{BLOCK_SIZE, DsKnob, Extra, Kind, Perf, RtKnob, SETTINGS, Setting, Target, When, World, size, size_of};
 
 pub use menu::{BACK, CONFIRM, DEFAULT, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input};
 
@@ -76,7 +77,9 @@ impl Opt {
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
             }
-            When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !larp_gpu::dlss::live() => {
+            When::Reset
+                if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale | Target::OwnScale) && !larp_gpu::dlss::live() =>
+            {
                 When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
             }
             w => w,
@@ -129,6 +132,18 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// A change waits for the manager's update: the one thing the update's
 /// hook reads while none does.
 static QUEUED: AtomicBool = AtomicBool::new(false);
+/// The title's settings manager update's condition was hooked: a change made while the title
+/// runs takes effect at once, and [`asking`] runs every frame (the LOD scale's hold rides on it).
+static LIVE: AtomicBool = AtomicBool::new(false);
+/// The world LOD scale the `lod_scale` option asked for, as f32 bits (`0` = nothing asked): the
+/// title's LOD start-up stores 1.0 over it and a subsystem init 0.0, and its per-frame consumer
+/// divides by it, so [`lod_scale_once`] puts the asked value back (larpcity/larp #1937, deebsy).
+static LOD_WANT: AtomicU32 = AtomicU32::new(0);
+/// Where the title keeps that scale in the image (the table's global; `0` until `apps/larp`
+/// `hooks.rs` `lod_scale` installed it).
+static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
+/// Corrections said so far, to the log's sixteen lines a run.
+static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -177,6 +192,64 @@ fn upscaler_scale_takes_a_mode_name() {
     assert_eq!(choice_named(s, "0.5"), None);
 }
 
+/// A World option's value from text (its variable; Skodar's spellings): a weather or season by
+/// its name, `0`, `off` or `game` for the game's own; an hour as `13`, `13:00` or `1300`;
+/// minutes (`5`, `5 min`) or a multiple (`0.5`, `0.5x`) as a choice's text, its first word or
+/// its number.
+fn world_value(s: &Setting, w: World, text: &str) -> Option<f64> {
+    let t = text.trim();
+    let named = || s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value);
+    let games = |words: &[&str]| words.iter().any(|g| t.eq_ignore_ascii_case(g));
+    match w {
+        World::Weather | World::Season if games(&["0", "off", "game", "the game's"]) => Some(0.0),
+        World::Weather | World::Season => named(),
+        World::TimeOfDay if games(&["off", "game", "the game's", "the game's clock"]) => Some(0.0),
+        World::TimeOfDay => {
+            let hour = if t.len() == 4 && !t.contains(':') { &t[..2] } else { t.split(':').next().unwrap_or("") };
+            hour.parse::<u32>().ok().filter(|h| *h < 24).map(|h| f64::from(h) + 1.0)
+        }
+        World::WeatherHold | World::DayLength | World::FieldOfView => {
+            let n = t.trim_end_matches(['x', 'X']).trim();
+            s.choices
+                .iter()
+                .find(|c| c.text.eq_ignore_ascii_case(t) || c.text.split(' ').next().is_some_and(|w| w.eq_ignore_ascii_case(t)))
+                .or_else(|| n.parse::<f64>().ok().and_then(|v| s.choices.iter().find(|c| (c.value - v).abs() < 1e-6)))
+                .map(|c| c.value)
+        }
+        World::HideCursor => named(),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn world_options_take_skodars_spellings() {
+    let of = |key: &str, text: &str| {
+        let s = SETTINGS.iter().find(|s| s.key == key).unwrap();
+        let Target::World(w) = s.target else { panic!("{key}") };
+        world_value(s, w, text)
+    };
+    assert_eq!(of("time_of_day", "13"), Some(14.0));
+    assert_eq!(of("time_of_day", "13:00"), Some(14.0));
+    assert_eq!(of("time_of_day", "1300"), Some(14.0));
+    assert_eq!(of("time_of_day", "0"), Some(1.0));
+    assert_eq!(of("time_of_day", "game"), Some(0.0));
+    assert_eq!(of("time_of_day", "24"), None);
+    assert_eq!(of("weather_hold", "5"), Some(5.0));
+    assert_eq!(of("weather_hold", "5 min"), Some(5.0));
+    assert_eq!(of("weather_hold", "until cleared"), Some(0.0));
+    assert_eq!(of("weather_hold", "7"), None);
+    assert_eq!(of("day_length", "0.5"), Some(0.5));
+    assert_eq!(of("day_length", "0.5x"), Some(0.5));
+    assert_eq!(of("day_length", "3"), None);
+    assert_eq!(of("field_of_view", "1.25x"), Some(1.25));
+    assert_eq!(of("field_of_view", "1.25"), Some(1.25));
+    assert_eq!(of("field_of_view", "1.5"), None);
+    assert_eq!(of("weather", "Rain"), Some(6.0));
+    assert_eq!(of("weather", "off"), Some(0.0));
+    assert_eq!(of("weather", "snow"), None);
+    assert_eq!(of("season", "winter"), Some(1.0));
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
@@ -190,8 +263,12 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     let value = match s.target {
         // A part of the output's size, or a mode's name (`quality`, `ultra_performance`, `dlaa`).
         Target::UpscalerScale => within(var, &text, 0.33, 1.0, true).or_else(|| choice_named(s, &text)),
-        // The frame rate cap.
-        Target::Field { .. } => within(var, &text, 1.0, 1000.0, true).map(f64::round),
+        // A part of the output's size (1 native), or a choice's text (`1/1`, `2/3`).
+        Target::OwnScale => {
+            s.choices.iter().find(|c| c.text == text.trim()).map(|c| c.value).or_else(|| within(var, &text, 0.33, 1.0, true))
+        }
+        // The frame rate cap: the choices' range (larp_gpu::frame's clock follows it above 60).
+        Target::Field { .. } => within(var, &text, 30.0, 300.0, true).map(f64::round),
         // One of the option's own values, by its text, or its number; off
         // also leaves the title's upscaler unhooked
         // (`larp_gpu::dlss::wanted`).
@@ -248,11 +325,14 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         // A multiplier from 0.1 to 5 (the launcher's rows, a script's own number).
         Target::Extra(Extra::MouseSens(_)) => within(var, &text, 0.1, 5.0, false),
-        Target::NvapiCvv | Target::Extra(Extra::ExitGame) | Target::MfgUnlock => match text.trim().to_ascii_lowercase().as_str() {
-            "0" | "off" | "false" | "no" => Some(0.0),
-            "1" | "on" | "true" | "yes" => Some(1.0),
-            _ => None,
-        },
+        Target::NvapiCvv | Target::Extra(Extra::ExitGame) | Target::MfgUnlock | Target::World(World::HideCursor) => {
+            match text.trim().to_ascii_lowercase().as_str() {
+                "0" | "off" | "false" | "no" => Some(0.0),
+                "1" | "on" | "true" | "yes" => Some(1.0),
+                _ => None,
+            }
+        }
+        Target::World(w) => world_value(s, w, &text),
         // What reads the pads' variables at the start takes their own spellings (`ps`, `#RRGGBB`, `2`):
         // any text goes, as one of the choices where it is one.
         Target::Pad(_) => Some(s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map_or(-1.0, |c| c.value)),
@@ -291,6 +371,18 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "0" | "off" => Some(0.0),
             _ => Some(1.0),
         },
+        Target::DualSense(knob) => ds_value(knob, &text),
+        Target::RtTuning(RtKnob::Clarity) => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" => Some(0.0),
+            "1" | "crisp" => Some(1.0),
+            "2" | "rr_passthrough" | "rr" => Some(2.0),
+            _ => None,
+        },
+        Target::RtTuning(RtKnob::HighPlus) => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(0.0),
+            "1" | "on" | "true" | "yes" => Some(1.0),
+            _ => None,
+        },
         // No variable.
         Target::Perf(_) | Target::Launcher => None,
     };
@@ -299,6 +391,61 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         None => {
             larp_core::sense::fixed(var, &text, &format!("not a value of {} ({})", s.key, file::values(s)), "settings.ini's");
             None
+        }
+    }
+}
+
+/// A DualSense page knob's variable (StrangerIX's spellings): `on`/`off`/`1`/`0` for a switch; a number
+/// (`+8 dB`, `-2`, `35%`) for the rest, where a percent row also takes a share without `%` (`0.35`).
+fn ds_value(knob: DsKnob, text: &str) -> Option<f64> {
+    let t = text.trim();
+    match knob {
+        DsKnob::MenuQuiet
+        | DsKnob::HapticsSoftening
+        | DsKnob::TriggerResistance
+        | DsKnob::TriggerBuzz
+        | DsKnob::SpeedLimiter
+        | DsKnob::BrakeClick
+        | DsKnob::DebugLog
+        | DsKnob::DebugPictures
+        | DsKnob::BtHaptics => match t.to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => Some(1.0),
+            "0" | "off" | "false" | "no" => Some(0.0),
+            _ => None,
+        },
+        DsKnob::HapticsBoost | DsKnob::Turbulence if t.eq_ignore_ascii_case("off") => Some(0.0),
+        DsKnob::Comfort | DsKnob::HapticsBoost | DsKnob::Turbulence | DsKnob::MotorRumble | DsKnob::RumbleBoost => {
+            let percent = t.ends_with('%');
+            let v = t.trim_end_matches('%').trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)?;
+            Some(if percent { v } else { v * 100.0 })
+        }
+        DsKnob::Strength | DsKnob::HapticsVolume | DsKnob::ClassForce(_) | DsKnob::FootForce => {
+            t.trim_end_matches("dB").trim().trim_start_matches('+').parse::<f64>().ok().filter(|v| v.is_finite())
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dualsense_variables_read_in_their_own_spellings() {
+    assert_eq!(ds_value(DsKnob::MenuQuiet, "0"), Some(0.0));
+    assert_eq!(ds_value(DsKnob::BtHaptics, "1"), Some(1.0));
+    assert_eq!(ds_value(DsKnob::BtHaptics, "off"), Some(0.0));
+    assert_eq!(ds_value(DsKnob::DebugLog, " 1 "), Some(1.0));
+    assert_eq!(ds_value(DsKnob::Comfort, "0.35"), Some(35.0));
+    assert_eq!(ds_value(DsKnob::Comfort, "35%"), Some(35.0));
+    assert_eq!(ds_value(DsKnob::Turbulence, "1"), Some(100.0));
+    assert_eq!(ds_value(DsKnob::HapticsVolume, "+8 dB"), Some(8.0));
+    assert_eq!(ds_value(DsKnob::FootForce, "-3"), Some(-3.0));
+    assert_eq!(ds_value(DsKnob::MotorRumble, "lots"), None);
+    assert_eq!(ds_value(DsKnob::RumbleBoost, "150%"), Some(150.0));
+    assert_eq!(ds_value(DsKnob::RumbleBoost, "2"), Some(200.0));
+    // Every choice of every DualSense row reads back as its own value.
+    for s in SETTINGS.iter() {
+        if let Target::DualSense(knob) = s.target {
+            for choice in s.choices {
+                assert_eq!(ds_value(knob, choice.text), Some(choice.value), "{} {}", s.key, choice.text);
+            }
         }
     }
 }
@@ -324,16 +471,17 @@ fn numbers_from_the_environment_are_held_to_their_range() {
     assert_eq!(within("LARP_UPSCALER_SCALE", "0.1", 0.33, 1.0, true), Some(0.33));
     assert_eq!(within("LARP_UPSCALER_SCALE", "2", 0.33, 1.0, true), Some(1.0));
     assert_eq!(within("LARP_UPSCALER_SCALE", "0", 0.33, 1.0, true), None);
-    assert_eq!(within("LARP_FRAME_RATE", "-30", 1.0, 1000.0, true), None);
-    assert_eq!(within("LARP_FRAME_RATE", "5000", 1.0, 1000.0, true), Some(1000.0));
+    assert_eq!(within("LARP_FRAME_RATE", "-30", 30.0, 300.0, true), None);
+    assert_eq!(within("LARP_FRAME_RATE", "5000", 30.0, 300.0, true), Some(300.0));
+    assert_eq!(within("LARP_FRAME_RATE", "10", 30.0, 300.0, true), Some(30.0));
     assert_eq!(within("LARP_EXPOSURE", "-9", -2.0, 2.0, false), Some(-2.0));
     assert_eq!(within("LARP_SHARPENING", "nan", 0.0, 1.0, false), None);
     assert_eq!(within("LARP_SHARPENING", "lots", 0.0, 1.0, false), None);
 }
 
 /// The layer's options that depend on each other made coherent ([`coherent::coherent`]) from what
-/// the file and the environment ask: frame generation runs off while the upscaler is off, and as
-/// asked again once it is on. With `apply` (a change in F10) a changed value goes to the layer.
+/// the file and the environment ask (frame generation runs with the upscaler off too, from the game's
+/// TAA, larp-dilih 1.3). With `apply` (a change in F10) a changed value goes to the layer.
 /// shortcut: a frame generation fixed by the environment and turned off here comes back as the
 /// file's value, not the variable's, when the upscaler is turned on again in F10; keep the
 /// variable's apart if that ever matters.
@@ -385,6 +533,7 @@ fn ours(target: Target, value: Option<f64>) {
         }
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
+        Target::OwnScale => larp_gpu::dlss::ask_own_scale(value),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
@@ -413,12 +562,25 @@ fn ours(target: Target, value: Option<f64>) {
             Some(v) if v >= 30.0 => Some(format!("{v}")),
             _ => None,
         }),
-        Target::FramePacing => larp_gpu::framecap::ask_smooth(value == Some(1.0)),
+        // Smooth unless `cap` is chosen: "default" (None) is smooth since 1.3 (owner).
+        Target::FramePacing => larp_gpu::framecap::ask_smooth(value != Some(0.0)),
         Target::HdrTonemap { field } => larp_gpu::tonemap::ask(field, value),
         Target::VramLimit => larp_gpu::cardmem::ask_percent(value.map_or(0, |v| v as u32)),
         Target::KeptTextures => larp_gpu::mips::ask_kept(value.filter(|v| *v >= 0.0).map(|v| v as u64)),
         Target::KeptAutoCap => larp_gpu::mips::ask_auto_cap(value != Some(0.0)),
         // Read at the start ([`chosen`]); the launcher's, by the launcher.
+        Target::World(w) => match w {
+            World::Weather => crate::world::ask_weather(value),
+            World::Season => crate::world::ask_season(value),
+            World::WeatherHold => crate::world::ask_hold(value),
+            World::TimeOfDay => crate::world::ask_time(value),
+            World::DayLength => crate::world::ask_day(value),
+            World::FieldOfView => crate::world::ask_fov(value),
+            World::HideCursor => crate::modules::gameinput::mnk::HIDE_CURSOR.store(value == Some(1.0), Ordering::Relaxed),
+        },
+        Target::DualSense(knob) => crate::modules::gameinput::ds_knob(knob, value),
+        Target::RtTuning(RtKnob::Clarity) => crate::rt_clarity::set(crate::rt_clarity::Mode::from_u8(value.unwrap_or(0.0) as u8)),
+        Target::RtTuning(RtKnob::HighPlus) => crate::rt_clarity::set_high_plus(value == Some(1.0)),
         Target::Pad(_) | Target::Launcher | Target::Extra(Extra::ExitGame) | Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -430,6 +592,7 @@ fn ours_status(target: Target) -> String {
         Target::Reflex => larp_gpu::reflex::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
+        Target::OwnScale => larp_gpu::dlss::own_scale_status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
@@ -437,7 +600,13 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } | Target::Perf(_) | Target::Pad(_) => String::new(),
-        Target::Extra(_) | Target::Launcher => String::new(),
+        Target::DualSense(_) => String::new(),
+        Target::RtTuning(_) => crate::rt_clarity::status(),
+        Target::Extra(_) | Target::Launcher | Target::World(World::HideCursor) => String::new(),
+        Target::World(World::Weather | World::Season | World::WeatherHold) => crate::world::status(crate::world::Line::Weather),
+        Target::World(World::TimeOfDay) => crate::world::status(crate::world::Line::Time),
+        Target::World(World::DayLength) => crate::world::status(crate::world::Line::Day),
+        Target::World(World::FieldOfView) => crate::world::status(crate::world::Line::Fov),
         Target::MfgUnlock => larp_gpu::mfg_unlock::status(),
         Target::Monitor
         | Target::FrameCap
@@ -452,6 +621,46 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
     let new = path.with_extension("ini.new");
     std::fs::write(&new, text)?;
     std::fs::rename(&new, path)
+}
+
+/// The HDR tone mapping's options (`hdr_tonemap`, `hdr_peak_nits`, the
+/// grading) from the settings file at `path`, ahead of [`load`]: the
+/// replacement shaders' folder is read before the title's settings are
+/// (`larp_gpu::shader_replace`, `run.rs`), and whether it takes the tone
+/// mapping's `<hash>.<stage>.hdr.dxil` is decided there, once
+/// (`larp_gpu::tonemap::wanted`). Without this a tone mapper chosen in
+/// settings.ini (the launcher, F10) came too late and never turned on; only
+/// `LARP_HDR_TONEMAP` did (issue #257). Gives them to `larp_gpu::tonemap`
+/// as [`load`] does later (it gives them again, with the same values); an
+/// option a variable fixes is left to it (`LARP_HDR_TONEMAP` wins over the
+/// file), and the tone mapping still runs only with HDR (`LARP_HDR=1`). A
+/// file that is not there or not read: nothing (the load says why).
+pub fn early_hdr(path: &Path) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let file = file::File::parse(&text);
+    let mut given = Vec::new();
+    for def in SETTINGS.iter().filter(|d| matches!(d.target, Target::HdrTonemap { .. })) {
+        if def.at_launch() || env(def).is_some() {
+            continue;
+        }
+        let Some(value) = file.entries().filter(|e| e.key == def.key).last().map(|e| e.value) else {
+            continue;
+        };
+        let Some(Some(i)) = parse(def, value) else {
+            continue;
+        };
+        ours(def.target, Some(def.choices[i].value));
+        given.push(format!("{}={}", def.key, def.choices[i].text));
+    }
+    if !given.is_empty() {
+        tracing::info!(
+            file = %path.display(),
+            options = %given.join(", "),
+            "settings: the HDR tone mapping's options read ahead of the replacement shaders' folder"
+        );
+    }
 }
 
 /// Reads the settings file at `path`, writing it with its defaults first
@@ -486,6 +695,7 @@ pub fn load(path: PathBuf) {
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
         .map(|def| resolution::setting(def, file.entries().filter(|e| e.key == def.key).last().map(|e| e.value)))
+        .map(unlocked)
         .map(|def| Opt {
             def,
             wanted: None,
@@ -539,6 +749,14 @@ pub fn load(path: PathBuf) {
         }
     }
     for o in &mut opts {
+        // The frame-rate cap set in the file (F10, the launcher) wins over `LARP_FRAME_RATE`
+        // (a launcher's or script's), which holds only while the file says default.
+        if o.def.key == "frame_rate"
+            && o.wanted.is_some()
+            && let Some((text, _)) = o.env.take()
+        {
+            println!("frame rate     the settings file's cap wins over LARP_FRAME_RATE={text}");
+        }
         o.running = o.wanted;
         // The output size at default is auto, its first choice.
         if matches!(o.def.target, Target::OutputSize { .. }) {
@@ -595,6 +813,7 @@ pub fn load(path: PathBuf) {
         };
         resolution::report(&given, &from, o.written().map(size_of));
     }
+    fingerprint(&opts);
     *state() = Some(State {
         path,
         file,
@@ -604,6 +823,29 @@ pub fn load(path: PathBuf) {
         live: false,
         applied: false,
     });
+    script::start();
+}
+
+/// `def` as this run offers it: in a developer's run (`LARP_DEV=1`, `larp_core::sense::locked`) with
+/// every value the title takes ([`Setting::all_choices`]), so settings.ini and F10 can ask for the ones
+/// the safe settings hold back ([`floor`] then lets them through); else as it is.
+fn unlocked(def: &'static Setting) -> &'static Setting {
+    static TABLE: std::sync::OnceLock<Vec<Setting>> = std::sync::OnceLock::new();
+    if larp_core::sense::locked(def.key) || def.all_choices() == def.choices {
+        return def;
+    }
+    let table = TABLE.get_or_init(|| SETTINGS.iter().map(|s| Setting { choices: s.all_choices(), ..*s }).collect());
+    table.iter().find(|s| s.key == def.key).unwrap_or(def)
+}
+
+/// A short mark of the values in effect (the file's or the environment's), which the heartbeat line names
+/// (`larp_gpu::heartbeat`); said when it changes, so a heartbeat's mark leads back to the settings lines above it.
+fn fingerprint(opts: &[Opt]) {
+    let text: String = opts.iter().map(|o| format!("{}={:?};", o.def.key, o.written())).collect();
+    let mark = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)) as u32;
+    if larp_gpu::heartbeat::set_settings(mark) {
+        println!("settings       fingerprint {mark:08x}");
+    }
 }
 
 /// The settings file's choice for `key` this run (its text), for what reads
@@ -641,6 +883,7 @@ pub fn output_size() -> Option<(u32, u32)> {
 /// The title's settings manager is hooked: its apply always, its update's
 /// condition if `live` (else every change waits for the next start).
 pub fn hooked(manager: &'static SettingsManager, live: bool) {
+    LIVE.store(live, Ordering::Relaxed);
     if let Some(s) = state().as_mut() {
         s.manager = Some(manager);
         s.live = live;
@@ -649,6 +892,69 @@ pub fn hooked(manager: &'static SettingsManager, live: bool) {
     if live {
         let _ = count::TABLE.set(manager);
         larp_gpu::on_report(count::report);
+    }
+}
+
+/// Whether the title's update's condition is hooked: a change made while the title runs takes
+/// effect at once, and [`asking`] (with the LOD scale's hold in it) runs every frame.
+pub fn live() -> bool {
+    LIVE.load(Ordering::Relaxed)
+}
+
+/// Where the title keeps its world LOD scale, in the image (`larp_game::hooks::LodScale`).
+pub fn lod_scale_at(at: usize) {
+    LOD_SCALE_AT.store(at, Ordering::Relaxed);
+}
+
+/// The value the `lod_scale` option asks this run for, `None` for the title's own (`0` = nothing
+/// asked).
+fn lod_want(want: Option<f64>) {
+    LOD_WANT.store(want.map_or(0, |v| (v as f32).to_bits()), Ordering::Relaxed);
+}
+
+/// One look at the title's world LOD scale and its correction: the value found before the
+/// write, when it wrote. Nothing is touched while nothing is asked for, and an equal value is not
+/// written again.
+fn lod_hold(want: u32, at: usize) -> Option<u32> {
+    if want == 0 || at == 0 {
+        return None;
+    }
+    // SAFETY: the global the table names, in the image at `at` (the caller stored the table's
+    // RVA plus the base, before the title ran): a f32, read and written here as the u32 the
+    // title's own store makes it.
+    let was = unsafe { (at as *const u32).read_volatile() };
+    if was == want {
+        return None;
+    }
+    // SAFETY: as above; the same width and alignment the title stores it with.
+    unsafe { (at as *mut u32).write_volatile(want) };
+    Some(was)
+}
+
+/// Whether a correction may be said: sixteen lines a run, then silence.
+fn lod_say(said: &AtomicU8) -> bool {
+    let n = said.load(Ordering::Relaxed);
+    if n >= 16 {
+        return false;
+    }
+    said.store(n + 1, Ordering::Relaxed);
+    true
+}
+
+/// One hold of the title's world LOD scale: what the `lod_scale` option asked for is put back
+/// whenever the title has replaced it. Called at the entry of the settings manager update's
+/// condition (every frame in the world), or from a thread's loop when that is not watched.
+pub fn lod_scale_once() {
+    let want = LOD_WANT.load(Ordering::Relaxed);
+    let Some(was) = lod_hold(want, LOD_SCALE_AT.load(Ordering::Relaxed)) else {
+        return;
+    };
+    if lod_say(&LOD_SAID) {
+        tracing::info!(
+            "settings: object detail distance put back to {} (the title's LOD start-up stored {})",
+            f32::from_bits(want),
+            f32::from_bits(was)
+        );
     }
 }
 
@@ -784,6 +1090,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
                 read(block, height_at, Kind::U32) as u32,
             )),
             Target::UpscalerScale
+            | Target::OwnScale
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
@@ -806,7 +1113,10 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::VramLimit
             | Target::KeptTextures
             | Target::KeptAutoCap
-            | Target::Launcher => None,
+            | Target::Launcher
+            | Target::World(_)
+            | Target::DualSense(_)
+            | Target::RtTuning(_) => None,
         }
     }
 }
@@ -827,6 +1137,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                 write(block, height_at, Kind::U32, f64::from(h));
             }
             Target::UpscalerScale
+            | Target::OwnScale
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
@@ -849,8 +1160,65 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::VramLimit
             | Target::KeptTextures
             | Target::KeptAutoCap
-            | Target::Launcher => {}
+            | Target::Launcher
+            | Target::World(_)
+            | Target::DualSense(_)
+            | Target::RtTuning(_) => {}
         }
+    }
+}
+
+/// [`put`], and whether the block changed: a value it holds already (as the field's kind stores
+/// it) is no change, given to the title as none, so it asks for no frame reset ([`asking`]).
+///
+/// # Safety
+/// As [`put`].
+unsafe fn put_changed(block: *mut u8, target: Target, v: f64) -> bool {
+    // SAFETY: the caller's block, as `put` and `get` ask.
+    unsafe {
+        let was = get(block, target);
+        put(block, target, v);
+        get(block, target) != was
+    }
+}
+
+/// A tone mapper chosen in the file reaches `larp_gpu::tonemap` before the
+/// replacement shaders' folder is read (issue #257: it came only with the
+/// whole file's load, after the folder).
+#[cfg(test)]
+#[test]
+fn the_file_tone_mapper_is_read_ahead_of_the_shaders() {
+    if std::env::var_os("LARP_HDR_TONEMAP").is_some() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("larp-early-hdr-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("settings.ini");
+    std::fs::write(&path, "hdr_tonemap = aces\n").unwrap();
+    early_hdr(&path);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(larp_gpu::tonemap::asked_in_file());
+}
+
+#[cfg(test)]
+#[test]
+fn a_value_the_block_holds_already_is_no_change() {
+    let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+    let block = copy.as_mut_ptr().cast::<u8>();
+    let taa = Target::Field { at: 0x4CC, kind: Kind::I32 };
+    let blur = Target::Field { at: 0x56C, kind: Kind::Bool };
+    let scale = Target::Field { at: 0x574, kind: Kind::F32 };
+    // SAFETY: our block, BLOCK_SIZE bytes; the offsets are the table's.
+    unsafe {
+        assert!(put_changed(block, taa, 1.0));
+        assert!(!put_changed(block, taa, 1.0), "the same again");
+        assert!(put_changed(block, taa, 2.0));
+        assert!(!put_changed(block, blur, 0.0), "the block's own false");
+        assert!(put_changed(block, blur, 1.0));
+        assert!(put_changed(block, scale, 0.5));
+        assert!(!put_changed(block, scale, 0.5));
+        // One of the layer's own options is never in the block.
+        assert!(!put_changed(block, Target::UpscalerScale, 0.77));
     }
 }
 
@@ -867,14 +1235,29 @@ pub unsafe fn applying(block: *mut u8) {
     let first = !s.applied;
     s.applied = true;
     let mut ours = Vec::new();
+    // The title's own changes (its settings pages) to options the file leaves at default.
+    let mut changed = Vec::new();
     let taa_off = bypass_game_taa() && larp_gpu::dlss::external_active();
     for o in &mut s.opts {
+        if o.def.key == "lod_scale" {
+            lod_want(o.written());
+        }
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        match floor(o.def.key, bypass_taa(o.def.key, o.written(), was, taa_off), was) {
-            None => o.title = Some(was),
+        let floored = floor(o.def.key, bypass_taa(o.def.key, o.written(), was, taa_off), was);
+        // The cap above 60 reaches the layer's clock; at default (0) the title's interval runs.
+        if o.def.key == "frame_rate" {
+            larp_gpu::frame::ask_frame_rate(floored.map_or(0, |v| v as u32));
+        }
+        match floored {
+            None => {
+                if let Some(before) = o.title.filter(|&t| !first && t != was) {
+                    changed.push(format!("{} {} -> {}", o.def.key, o.number(before), o.number(was)));
+                }
+                o.title = Some(was);
+            }
             Some(v) => {
                 if first {
                     o.title = Some(was);
@@ -897,8 +1280,18 @@ pub unsafe fn applying(block: *mut u8) {
             }
         }
     }
+    // `LARP_RATE_FLOOR`: the frame clock's least interval from the cap applied.
+    if let Some(o) = s.opts.iter().find(|o| o.def.key == "frame_rate")
+        // SAFETY: the caller's block.
+        && let Some(fps) = unsafe { get(block, o.def.target) }
+    {
+        larp_gpu::frame::set_rate_floor(fps as u32);
+    }
     // SAFETY: the caller's block, writable.
     unsafe { ui_layout(block, first) };
+    if !changed.is_empty() {
+        println!("settings       game menu: {}", changed.join(", "));
+    }
     if first {
         println!(
             "settings       the title's first settings apply: {}",
@@ -944,23 +1337,61 @@ fn taa_goes_off_only_when_left_at_default_under_an_upscaler() {
 /// shadows Low drew clean (N12-sb-hi / N12-sb-lo), so they are no longer limited. Defaults (owner:
 /// "N12-sb-lo is best for defaults"): left at "default", soft shadows and the ray-tracing structures run
 /// at Low (the title's own: High); local shadows are the title's own Low already.
+///
+/// A developer's run (`LARP_DEV=1`, owner 2026-12-09): a written value runs as written, every limit
+/// here let through with a line ([`larp_core::sense::refuse`]); left at "default" the defaults are as
+/// a player's, but for soft shadows and global illumination, which keep the title's own to test them.
 fn floor(key: &str, written: Option<f64>, title: f64) -> Option<f64> {
+    const HIGH: f64 = 2.0;
     const MEDIUM: f64 = 1.0;
     const LOW: f64 = 0.0;
     let value = written.unwrap_or(title);
+    // Whether a limit holds `written` back for `safe` (`why`): always the title's own value left at
+    // default; a written one unless the guards' one check lets it through (`LARP_DEV=1`).
+    let holds = |why: &str, safe: f64| written.is_none_or(|w| larp_core::sense::refuse(key, quality(w), why, quality(safe)));
+    let locked = || larp_core::sense::locked(key);
     match key {
         "rt_directional_shadows" if value < MEDIUM => {
-            larp_core::sense::blocked(key, quality(value), "the sun's shadows: blocky tiles (run N12-122-sunLow)", "medium");
-            Some(MEDIUM)
+            const WHY: &str = "the sun's shadows: blocky tiles (run N12-122-sunLow)";
+            if written.is_none() {
+                larp_core::sense::blocked(key, quality(value), WHY, "medium");
+            }
+            if holds(WHY, MEDIUM) { Some(MEDIUM) } else { written }
         }
-        "shadow_soft_shadows" | "bvh_quality" if written.is_none() && title > LOW => Some(LOW),
+        // Lamp (local) shadows: Medium only (owner 2026-12-08: Medium at least; 2026-12-09: "dont allow
+        // anything other than medium"), whatever is written or the title's default: at Low hair loses its
+        // self-shadow (over-bright backlit hair); above Medium a playtest saw intermittent 16 x 16 light
+        // blocks. The trails behind moving people and cars are fixed by the shadow atlas layout.
+        "rt_local_shadows" if value != MEDIUM => {
+            let why = if value < MEDIUM { "hair loses its shadows below Medium" } else { "intermittent 16 x 16 light blocks above Medium" };
+            if holds(why, MEDIUM) { Some(MEDIUM) } else { written }
+        }
+        // Soft shadows: Low only (owner 2026-12-08), whatever is written: above Low the 16 x 16 shadow
+        // blocks came back for players (#180). A developer's run (`LARP_DEV=1`) keeps the title's own
+        // (High) to test them.
+        "shadow_soft_shadows" if value > LOW && (written.is_some() || locked()) => {
+            if holds("the shadows: 16 x 16 blocks above Low (#180)", LOW) { Some(LOW) } else { written }
+        }
+        "bvh_quality" if written.is_none() && title > LOW => Some(LOW),
+        // Global illumination: High at most, whatever is written or the title's own. Its Ultra (3)
+        // makes the reflections full resolution: an 8 x 8 black/purple grid on cars and glass at
+        // 1440p and up (past the 65,535 groups of an indirect dispatch), aliased UAVs, and a
+        // division by zero in the reflections' constants (PR #248, sov87). A developer's run
+        // (`LARP_DEV=1`) keeps the title's own to test it.
+        "global_illumination_quality" if value > HIGH && (written.is_some() || locked()) => {
+            if holds("reflections: an 8 x 8 grid on cars and glass (PR #248)", HIGH) { Some(HIGH) } else { written }
+        }
+        // Sync interval left at default: 1 with variable refresh. The title's 2 is the console's 30
+        // at 60 Hz; the layer presents without waiting for the refresh there, so 2 only halves the
+        // title's own rate (cuddlyblanket/larp-frontier fe826c2). `LARP_NO_TEARING=1` keeps the title's.
+        "sync_interval" if written.is_none() && title > 1.0 && larp_gpu::variable_refresh() => Some(1.0),
         _ => written,
     }
 }
 
 /// The title's quality level `v` by name, as its menu says it (a number past them).
 fn quality(v: f64) -> String {
-    ["low", "medium", "high", "ultra"].get(v as usize).filter(|_| v >= 0.0 && v.fract() == 0.0).map_or_else(|| v.to_string(), |n| (*n).to_owned())
+    ["low", "medium", "high", "ultra", "ultra+"].get(v as usize).filter(|_| v >= 0.0 && v.fract() == 0.0).map_or_else(|| v.to_string(), |n| (*n).to_owned())
 }
 
 #[cfg(test)]
@@ -977,10 +1408,40 @@ mod floor_tests {
     }
 
     #[test]
-    fn rt_local_shadows_are_not_limited() {
-        assert_eq!(floor("rt_local_shadows", None, 0.0), None); // the title's Low stays
-        assert_eq!(floor("rt_local_shadows", Some(0.0), 2.0), Some(0.0));
-        assert_eq!(floor("rt_local_shadows", Some(2.0), 0.0), Some(2.0));
+    fn rt_local_shadows_never_below_medium() {
+        // Medium only (owner 2026-12-09): Low and the title's Low are raised, High and Ultra lowered.
+        assert_eq!(floor("rt_local_shadows", None, 0.0), Some(1.0)); // the title's Low is raised
+        assert_eq!(floor("rt_local_shadows", Some(0.0), 2.0), Some(1.0));
+        assert_eq!(floor("rt_local_shadows", None, 1.0), None);
+        assert_eq!(floor("rt_local_shadows", Some(1.0), 3.0), Some(1.0));
+        assert_eq!(floor("rt_local_shadows", Some(2.0), 0.0), Some(1.0));
+        assert_eq!(floor("rt_local_shadows", Some(3.0), 0.0), Some(1.0));
+        assert_eq!(floor("rt_local_shadows", None, 2.0), Some(1.0)); // the title's High is lowered
+    }
+
+    #[test]
+    fn global_illumination_never_above_high() {
+        assert_eq!(floor("global_illumination_quality", Some(3.0), 2.0), Some(2.0)); // Ultra asked
+        assert_eq!(floor("global_illumination_quality", None, 3.0), Some(2.0)); // the title's own Ultra
+        assert_eq!(floor("global_illumination_quality", Some(2.0), 3.0), Some(2.0));
+        assert_eq!(floor("global_illumination_quality", Some(1.0), 3.0), Some(1.0));
+        assert_eq!(floor("global_illumination_quality", None, 2.0), None);
+        assert_eq!(floor("global_illumination_quality", Some(0.0), 0.0), Some(0.0));
+    }
+
+    #[test]
+    fn bvh_ultra_plus_is_kept_when_chosen_and_never_a_default() {
+        assert_eq!(floor("bvh_quality", Some(4.0), 0.0), Some(4.0));
+        assert_eq!(floor("bvh_quality", None, 4.0), Some(0.0));
+        assert_eq!(super::quality(4.0), "ultra+");
+    }
+
+    #[test]
+    fn a_chosen_sync_interval_stays() {
+        // (Left at default with the title's 2 it is 1 on a screen of variable refresh.)
+        assert_eq!(floor("sync_interval", Some(2.0), 2.0), Some(2.0));
+        assert_eq!(floor("sync_interval", Some(1.0), 2.0), Some(1.0));
+        assert_eq!(floor("sync_interval", None, 1.0), None);
     }
 
     #[test]
@@ -1007,11 +1468,66 @@ mod floor_tests {
         assert_eq!(opt("bvh_quality", 2.0).text(None), "default (low)");
     }
 
+    /// `floor` with the developer override (`LARP_DEV=1`) on or off, on this test's thread alone.
+    fn floor_dev(dev: bool, key: &str, written: Option<f64>, title: f64) -> Option<f64> {
+        larp_core::sense::dev_for_this_thread(Some(dev));
+        let runs = floor(key, written, title);
+        larp_core::sense::dev_for_this_thread(None);
+        runs
+    }
+
     #[test]
-    fn soft_shadows_default_to_low_but_a_chosen_value_stays() {
+    fn the_developer_override_lets_every_written_value_through() {
+        // Lamp shadows: High stays High with the override, Medium without.
+        assert_eq!(floor_dev(true, "rt_local_shadows", Some(2.0), 0.0), Some(2.0));
+        assert_eq!(floor_dev(false, "rt_local_shadows", Some(2.0), 0.0), Some(1.0));
+        assert_eq!(floor_dev(true, "rt_local_shadows", Some(0.0), 0.0), Some(0.0));
+        assert_eq!(floor_dev(true, "rt_local_shadows", Some(3.0), 0.0), Some(3.0));
+        // Sun shadows Low.
+        assert_eq!(floor_dev(true, "rt_directional_shadows", Some(0.0), 2.0), Some(0.0));
+        assert_eq!(floor_dev(false, "rt_directional_shadows", Some(0.0), 2.0), Some(1.0));
+        // Soft shadows High.
+        assert_eq!(floor_dev(true, "shadow_soft_shadows", Some(2.0), 2.0), Some(2.0));
+        assert_eq!(floor_dev(false, "shadow_soft_shadows", Some(2.0), 2.0), Some(0.0));
+        // Global illumination Ultra.
+        assert_eq!(floor_dev(true, "global_illumination_quality", Some(3.0), 2.0), Some(3.0));
+        assert_eq!(floor_dev(false, "global_illumination_quality", Some(3.0), 2.0), Some(2.0));
+        // Ray-tracing structures: a written value always stays.
+        assert_eq!(floor_dev(true, "bvh_quality", Some(4.0), 0.0), Some(4.0));
+    }
+
+    #[test]
+    fn the_developer_override_leaves_the_defaults_alone() {
+        // Left at default, the defaults are a player's ...
+        assert_eq!(floor_dev(true, "rt_local_shadows", None, 0.0), Some(1.0));
+        assert_eq!(floor_dev(true, "rt_directional_shadows", None, 0.0), Some(1.0));
+        assert_eq!(floor_dev(true, "bvh_quality", None, 2.0), Some(0.0));
+        // ... but soft shadows and global illumination keep the title's own, as before.
+        assert_eq!(floor_dev(true, "shadow_soft_shadows", None, 2.0), None);
+        assert_eq!(floor_dev(true, "global_illumination_quality", None, 3.0), None);
+        assert_eq!(floor_dev(false, "shadow_soft_shadows", None, 2.0), Some(0.0));
+    }
+
+    #[test]
+    fn a_developers_run_reads_the_held_back_values_from_settings_ini() {
+        let def = larp_game::settings::SETTINGS.iter().find(|d| d.key == "rt_local_shadows").unwrap();
+        larp_core::sense::dev_for_this_thread(Some(false));
+        assert_eq!(super::parse(super::unlocked(def), "high"), None, "a player's run: not one of its values");
+        larp_core::sense::dev_for_this_thread(Some(true));
+        let open = super::unlocked(def);
+        larp_core::sense::dev_for_this_thread(None);
+        assert_eq!(open.choices.iter().map(|c| c.text).collect::<Vec<_>>(), ["low", "medium", "high", "ultra"]);
+        assert_eq!(super::parse(open, "high").map(|p| p.map(|i| open.choices[i].value)), Some(Some(2.0)));
+    }
+
+    #[test]
+    fn soft_shadows_low_only() {
         assert_eq!(floor("shadow_soft_shadows", None, 2.0), Some(0.0)); // the title's High -> Low
         assert_eq!(floor("shadow_soft_shadows", None, 0.0), None);
-        assert_eq!(floor("shadow_soft_shadows", Some(2.0), 2.0), Some(2.0)); // a chosen High stays
+        assert_eq!(floor("shadow_soft_shadows", Some(2.0), 2.0), Some(0.0)); // a chosen High -> Low too (owner 12-08)
+        assert_eq!(floor("shadow_soft_shadows", Some(1.0), 0.0), Some(0.0)); // Medium -> Low
+        assert_eq!(floor("shadow_soft_shadows", Some(0.0), 2.0), Some(0.0)); // Low stays
+        assert_eq!(floor("bvh_quality", Some(2.0), 2.0), Some(2.0)); // a chosen BVH quality still stays
     }
 }
 
@@ -1097,6 +1613,8 @@ pub unsafe fn updating(manager: usize) {
 /// `manager` must be the title's settings manager, at the entry of its
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
+    // (the world LOD scale's hold, before any return: [`lod_scale_once`])
+    lod_scale_once();
     #[cfg(feature = "diagnostics")]
     count::asked();
     if !QUEUED.load(Ordering::Acquire) {
@@ -1125,7 +1643,7 @@ pub unsafe fn asking(manager: usize) {
     unsafe {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
-    let mut given = Vec::new();
+    let (mut given, mut same) = (Vec::new(), Vec::new());
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
@@ -1134,14 +1652,18 @@ pub unsafe fn asking(manager: usize) {
         if o.def.target.in_block()
             && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
         {
+            let said = format!("{}={}", o.def.key, o.number(v));
             // SAFETY: our copy, BLOCK_SIZE bytes.
-            unsafe { put(block, o.def.target, v) };
-            given.push(format!("{}={}", o.def.key, o.number(v)));
+            if unsafe { put_changed(block, o.def.target, v) } { given.push(said) } else { same.push(said) }
         }
     }
     QUEUED.store(false, Ordering::Release);
     drop(guard);
     if given.is_empty() {
+        // What the title holds already: no set, so no frame reset for a field of its restart list.
+        if !same.is_empty() {
+            println!("settings       not given to the title, which holds them already: {}", same.join(", "));
+        }
         return;
     }
     // SAFETY: the manager's vtable and its set slot (the table); the set
@@ -1173,4 +1695,25 @@ fn thread() -> String {
     // SAFETY: a plain query.
     let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     format!("thread {id}")
+}
+
+#[cfg(test)]
+mod lod_tests {
+    use std::sync::atomic::AtomicU8;
+
+    use super::{lod_hold, lod_say};
+
+    /// The hold writes only an asked value that differs, and says sixteen corrections at most.
+    #[test]
+    fn the_lod_scale_hold_writes_only_a_change() {
+        let mut scale = 1.0f32.to_bits();
+        let at = &raw mut scale as usize;
+        assert_eq!(lod_hold(0, at), None, "nothing asked");
+        assert_eq!(lod_hold(2.0f32.to_bits(), 0), None, "no global");
+        assert_eq!(lod_hold(2.0f32.to_bits(), at), Some(1.0f32.to_bits()));
+        assert_eq!(f32::from_bits(scale), 2.0);
+        assert_eq!(lod_hold(2.0f32.to_bits(), at), None, "already held");
+        let said = AtomicU8::new(0);
+        assert_eq!((0..20).filter(|_| lod_say(&said)).count(), 16);
+    }
 }

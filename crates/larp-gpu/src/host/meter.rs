@@ -62,6 +62,9 @@ impl Meter {
         let now = std::time::Instant::now();
         if let Some(before) = self.presented.replace(now) {
             self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            crate::hitch::presented(now, now - before);
+            crate::heartbeat::presented(now, now - before);
+            crate::nancount::presented();
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -197,6 +200,7 @@ impl Meter {
                 c[COPY_SIGNAL_COUNT],
             );
             scatter::line(frames);
+            mipstat::line(frames);
         }
         late_line(frames);
         crate::submitzones::times_line(frames);
@@ -222,6 +226,8 @@ impl Meter {
         crate::nullviews::line(frames);
         crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
         crate::hostmem::second();
+        crate::texlinks::second();
+        crate::texplaces::second();
         crate::drivercache::second();
         crate::memwatch::start();
         super::objects_line();
@@ -262,6 +268,7 @@ impl Meter {
             crate::pager::line(frames);
             crate::mips::line(frames);
             crate::slotfree::line(frames);
+            crate::viewpass::line(frames);
             #[cfg(feature = "diagnostics")]
             crate::shows::line();
             #[cfg(feature = "diagnostics")]
@@ -287,6 +294,8 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            // Over the frames of the 5 s, as the presents' times count them.
+            opensend::line(self.intervals.len().max(1) as f64);
             self.intervals_line();
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
@@ -339,6 +348,8 @@ impl Meter {
             crate::made::log(frames);
             crate::allocators::log(frames);
             crate::rt::log_switches(frames);
+            crate::queue::submit_line::log(frames);
+            crate::submitahead::line(frames);
             {
                 let why = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / frames);
                 let freed = [0, 1].map(|i| crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -399,6 +410,7 @@ impl Meter {
             crate::copyslab::report(); // `LARP_COPY_SLABS`, `LARP_ONE_MAKER`
             crate::heaps::ahead_report(); // `LARP_HEAP_AHEAD`
             crate::posfetch::report(frames);
+            crate::rtbuilds::report(frames);
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }

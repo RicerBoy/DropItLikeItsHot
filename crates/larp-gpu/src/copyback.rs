@@ -4,7 +4,8 @@
 //! the title's CPU reads, a readback buffer of the layer's that the title's
 //! readers read directly, filled by a copy behind each submission that
 //! wrote the texture ([`behind`]; an item's block, by its copy in the
-//! title's list). The host keeps what it writes into a texture on the
+//! title's list and behind each submission that wrote its texture while it
+//! lives). The host keeps what it writes into a texture on the
 //! host, so the texture's title memory holds what it held before; nothing
 //! is landed there. The title reaches a buffer two ways:
 //! - by address: the water's targets and the readback items over a texture
@@ -228,15 +229,17 @@ pub(crate) fn behind(
     let last = runs.last()?;
     // The textures read through a buffer that the runs' lists wrote.
     let kept = buffers::written(runs);
+    // The live readback items whose texture the runs' lists wrote.
+    let items = buffers::items_written(runs);
     // The readback objects the runs' lists wrote, and the check's compares.
     let buffer_copies = readbacks::copies(host, runs, number);
-    if kept.is_empty() && buffer_copies.is_empty() {
+    if kept.is_empty() && items.is_empty() && buffer_copies.is_empty() {
         return None;
     }
     let frame = crate::frame::current();
     // Every host texture copied, once.
     let mut sources: Vec<&Arc<HostTexture>> = Vec::new();
-    for (_, copy) in &kept {
+    for copy in kept.iter().map(|(_, c)| c).chain(items.iter().map(|i| &i.copy)) {
         if !sources.iter().any(|s| Arc::ptr_eq(s, copy)) {
             sources.push(copy);
         }
@@ -258,6 +261,7 @@ pub(crate) fn behind(
         // The textures are live (the runs and the work hold them).
         crate::barriers::record_textures(list, &to);
         buffers::record(list, &kept);
+        buffers::record_items(list, &items);
         crate::barriers::record_textures(list, &from);
         readbacks::record(list, &buffer_copies);
     });
@@ -267,6 +271,7 @@ pub(crate) fn behind(
         return None;
     };
     readbacks::recorded(last, buffer_copies, frame);
+    buffers::keep_items(last, &items);
     buffers::sent(&kept, frame);
     if !kept.is_empty() {
         last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());

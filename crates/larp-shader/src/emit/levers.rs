@@ -17,6 +17,11 @@
 //! - `LARP_LEGACY_NEUTRAL`: a legacy multiply (`v_mul_legacy_f32` and kin) by a finite
 //!   constant other than 0 is a plain product; elsewhere one `min(|a|, |b|) == 0` test
 //!   (Darner 6f070e3, `rdna::NEUTRAL`). A zero may be -0 where the console gives +0.
+//! - `LARP_LEGACY_MUL=fast`: every legacy multiply as a plain product whose NaN result is 0
+//!   (Darner #304, `rdna::NEUTRAL`, via larp-frontier v2026.12.08-exp1): one compare. The same
+//!   as the rule where it matters (0 times an infinity or a NaN); differs for a NaN times a
+//!   number that is not 0 (NaN on the console, 0 here) and the sign of a zero product.
+//!   Taken before the two below.
 //! - `LARP_LEGACY_FINITE`: constant buffer, texture and buffer reads, and float sums,
 //!   products and selects of them, are taken as finite there: two such factors give a
 //!   plain product, one such factor is tested alone (Darner de329bf,
@@ -60,14 +65,21 @@ macro_rules! once {
     }};
 }
 
-/// `LARP_ISA_EXACT=1`: see the module comment (larpcity/larp #2095).
-pub(super) fn isa_exact() -> bool {
-    once!("LARP_ISA_EXACT")
+/// Whether `name` is not `0`: the picture fixes on by default.
+fn on_unless_zero(name: &str) -> bool {
+    !std::env::var_os(name).is_some_and(|v| v == "0")
 }
 
-/// `LARP_W32_DST_READS=1`: see the module comment (larpcity/larp #2096).
+/// `LARP_ISA_EXACT` (on; `=0` turns it off): see the module comment (larpcity/larp #2095).
+pub(super) fn isa_exact() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_unless_zero("LARP_ISA_EXACT"))
+}
+
+/// `LARP_W32_DST_READS` (on; `=0` turns it off): see the module comment (larpcity/larp #2096).
 pub(super) fn w32_dst_reads() -> bool {
-    once!("LARP_W32_DST_READS")
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_unless_zero("LARP_W32_DST_READS"))
 }
 
 /// Whether the maximum or minimum of `a` and `b` needs no two-zeros test
@@ -222,6 +234,13 @@ impl Lower<'_> {
     /// = +0) of `a` and `b` with fewer tests ([`zero_test`]); `None`: the lowering's own
     /// form. A zero may come out as -0 where the console gives +0.
     pub(super) fn legacy_mul_lever(&mut self, a: V, b: V) -> Option<V> {
+        if legacy_mul_fast() {
+            let c = self.cur;
+            let m = self.s.m.bin(c, Bin::Mul, a, b);
+            let zero = self.s.m.f32(0);
+            let nan = self.s.m.cmp(c, pred::UNO, m, m);
+            return Some(self.s.m.select(c, nan, zero, m));
+        }
         let (neutral, finite) = (once!("LARP_LEGACY_NEUTRAL"), once!("LARP_LEGACY_FINITE"));
         if !neutral && !finite {
             return None;
@@ -248,6 +267,12 @@ impl Lower<'_> {
         let z = self.s.m.cmp(c, pred::OEQ, tested, zero);
         Some(self.s.m.select(c, z, zero, m))
     }
+}
+
+/// `LARP_LEGACY_MUL=fast` (read once; in `crate::SWITCHES`).
+fn legacy_mul_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_LEGACY_MUL").is_ok_and(|v| v.trim().eq_ignore_ascii_case("fast")))
 }
 
 /// `LARP_BARRIER_UAV=1`: the `s_barrier`s of a program that writes UAVs (`writes`) that

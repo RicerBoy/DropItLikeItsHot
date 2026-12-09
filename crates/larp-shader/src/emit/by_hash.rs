@@ -79,8 +79,32 @@ fn no_lens_flare() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_NO_LENS_FLARE").is_some_and(|v| v == "1"))
 }
 
-/// The rules of [`CODE`] (and, switched on, [`NO_VIGNETTE`], [`NO_SCREEN_GRADIENT_DM`] and
-/// [`NO_LENS_FLARE`]) for a program's GFX10 code as stored, on this host, in the table's order: a
+/// `LARP_SHADOW_ATLAS_LAYOUT=1`: entries of [`CODE`]'s kind that make the two translated writers of
+/// the ray-traced local shadows' atlas store `round(63 sqrt(v)) << 2 | class` (see the file); the
+/// replacements of the same atlas take their `.atlas` variants with it (`larp_gpu::shader_replace`).
+/// Off, as [`NO_VIGNETTE`].
+const SHADOW_ATLAS: &[Code] = include!("by_hash/shadow_atlas.rs");
+
+/// Whether the shadow atlas layout is on (by default; `LARP_SHADOW_ATLAS_LAYOUT=0` turns it off):
+/// [`SHADOW_ATLAS`] and the replacements' `.atlas` variants.
+pub fn shadow_atlas_layout() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("LARP_SHADOW_ATLAS_LAYOUT").is_some_and(|v| v == "0"))
+}
+
+/// `LARP_FOG_TILE_BOUNDS` (on unless `=0`): entries of [`CODE`]'s kind that keep the padding lanes
+/// of the fog reconstruction's tile classifier out of its work lists (sky-coloured rectangles left
+/// on foreground objects while panning past a bright sky); see the file. larpcity/larp PR #2998.
+const FOG_TILE_BOUNDS: &[Code] = include!("by_hash/fog_tile_bounds.rs");
+const FOG_TILE_GUARD: &[u32] = include!("by_hash/fog_tile_guard.rs");
+
+fn fog_tile_bounds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_FOG_TILE_BOUNDS").is_none_or(|v| v != "0"))
+}
+
+/// The rules of [`CODE`] (and, switched on, [`NO_VIGNETTE`], [`NO_SCREEN_GRADIENT_DM`],
+/// [`NO_LENS_FLARE`] and [`SHADOW_ATLAS`]) for a program's GFX10 code as stored, on this host, in the table's order: a
 /// program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
@@ -89,6 +113,8 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
         (asked.vignette || super::postfx::vignette_tint_only(), NO_VIGNETTE),
         (asked.gradient, NO_SCREEN_GRADIENT_DM),
         (no_lens_flare(), NO_LENS_FLARE),
+        (shadow_atlas_layout(), SHADOW_ATLAS),
+        (fog_tile_bounds(), FOG_TILE_BOUNDS),
     ];
     CODE.iter()
         .chain(opt_in.into_iter().filter(|&(on, _)| on).flat_map(|(_, entries)| entries))
@@ -292,7 +318,22 @@ pub(super) fn idle_lds_reads(c: &Container) -> bool {
 }
 
 fn idle_lds_reads_of(h: u64) -> bool {
-    IDLE_LDS_READS.contains(&h)
+    IDLE_LDS_READS.contains(&h) || (WATER_LDS_GUARDS.contains(&h) && water_lds_guards())
+}
+
+/// More of [`IDLE_LDS_READS`]' kind, each for a captured fault, on unless `LARP_WATER_LDS_GUARD=0`:
+/// CS_CullWaterPatchesUsingCalmingInfo (three LDS reads that run for lanes outside EXEC; an NVIDIA
+/// Xid 109 report) and the plane shot's program (an out-of-range LDS read caught by Nsight
+/// Aftermath). larpcity/larp PR #3531 (BeegSchmooze, carrying #2404 and #2410 by vanya890).
+const WATER_LDS_GUARDS: &[u64] = &[
+    0xcbf9b65f2249ba96, // CS_CullWaterPatchesUsingCalmingInfo
+    0xbad01f53f53248e5, // the plane shot (131-dword LDS array)
+];
+
+fn water_lds_guards() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // Off by default since the 1.3 playtest (water reports); `=1` guards the reads again.
+    *ON.get_or_init(|| std::env::var_os("LARP_WATER_LDS_GUARD").is_some_and(|v| v == "1"))
 }
 
 /// Programs that are one console wave per group and keep wave-uniform data in VGPRs: the
@@ -377,6 +418,8 @@ pub(super) struct Lowering {
     pub ordered_views: bool,
     /// [`EXCHANGED_ADDS`].
     pub exchanged_adds: bool,
+    /// Table view containing a scalar unsigned UAV: user-data index and table dword.
+    pub uint_buffer: Option<(u8, u32)>,
 }
 
 /// The lowering details of the program in `c`.
@@ -394,6 +437,9 @@ fn lowering_of(h: u64) -> Lowering {
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
+        // The shadow and raster classifiers access packed tile flags through R32_UINT.
+        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
+            .then_some((4, 480)),
     }
 }
 
@@ -409,6 +455,7 @@ thread_local! {
             own_barriers: None,
             ordered_views: false,
             exchanged_adds: false,
+            uint_buffer: None,
         }) };
 }
 
@@ -463,7 +510,79 @@ pub(super) const LOOPS_OPEN: &[u64] = &[
 
 /// Whether the program in `c` is one of [`LOOPS_OPEN`].
 pub(super) fn loops_open(c: &Container) -> bool {
-    LOOPS_OPEN.contains(&hash(c))
+    loops_open_of(hash(c))
+}
+
+fn loops_open_of(h: u64) -> bool {
+    LOOPS_OPEN.contains(&h) && !(HAIR_SHADOWS.contains(&h) && hair_shadows() != HairShadows::Stripped) && !pairs_of(h)
+}
+
+/// The hair's tiled self-shadow programs, for over-bright hair in the sun (backlit). Leaving
+/// them out makes the hair brighter still (larp-frontier, RTX 5090), so they shadow, but maybe
+/// not enough in their stripped form. `LARP_HAIR_SHADOWS` picks their form for an A/B; each
+/// choice changes the cache key of these two only ([`rules_for`]). From larp-frontier
+/// v2026.12.08-exp1 (GPL-3.0-or-later).
+const HAIR_SHADOWS: &[u64] = &[
+    0xb4b0427232707598, // CS_ShadowRenderTiledMiscHairPPPC
+    0xabd7a22106898c66, // CS_ShadowRenderTiledMiscHairAlphaPPPC
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HairShadows {
+    /// The default (`stripped`, or `0`): stripped, the stall guard's cautious half left out ([`LOOPS_OPEN`]).
+    Stripped,
+    /// `guarded`: stripped, the cautious half of the stall guard kept.
+    Guarded,
+    /// `pairs`: two console lanes to a host thread (the whole console wave), not stripped.
+    Pairs,
+}
+
+fn hair_shadows_of(value: Option<&str>) -> HairShadows {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("guarded") => HairShadows::Guarded,
+        Some("pairs") => HairShadows::Pairs,
+        _ => HairShadows::Stripped,
+    }
+}
+
+/// The tiled shadow programs larpcity/larp PR #2586 (aptenstudio) gives lane pairs on 32-lane
+/// hosts (two console lanes to a host thread, so a wave's votes count both halves), as #3121
+/// (shapeaep) and clancy-larp b5ee4888a (ka1qux) also do for most of them: there their stripped
+/// form drew 16 x 16 stair steps or flickering tile blocks. Here the stripped form is what ended
+/// the blocks (RTX 4080, 2026-12-05), so lane pairs are an A/B, `LARP_TILED_SHADOWS=pairs`, off by
+/// default; each choice changes the cache key of these eleven only ([`rules_for`]).
+const TILED_PAIRS: &[u64] = &[
+    0x65de113e23fa4fdd, // CS_ShadowRenderTiledMisc
+    0x466ec41d3f9d24c0, // CS_ShadowRenderTiledMiscPPPC
+    0x56f3bf2d9388e5a7, // CS_ShadowRenderTiledMiscCBPPPC
+    0x31d703207b51549a, // CS_ShadowRenderTiledMiscAlpha
+    0x240cb516c1af0bc3, // CS_ShadowRenderTiledMiscHair
+    0x1d44a723bdebbf27, // CS_ShadowRenderTiledMiscHairAlpha
+    0xb4b0427232707598, // CS_ShadowRenderTiledMiscHairPPPC
+    0xabd7a22106898c66, // CS_ShadowRenderTiledMiscHairAlphaPPPC
+    0xab5455fc6abb804f, // CS_ShadowRenderTiledCascadesAlpha
+    0xd7db57731ada919b, // CS_ShadowRenderTiledCascadesAlphaPPPC
+    0x804b342cb4b9d1e9, // CS_ShadowRenderTiledMiscCB (lane pairs on larpcity's main, #1249)
+];
+
+fn tiled_pairs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_TILED_SHADOWS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("pairs"))
+    })
+}
+
+/// Whether the program with hash `h` takes lane pairs by a switch (`LARP_HAIR_SHADOWS=pairs`,
+/// `LARP_TILED_SHADOWS=pairs`) instead of its stripped form.
+fn pairs_of(h: u64) -> bool {
+    (hair_shadows() == HairShadows::Pairs && HAIR_SHADOWS.contains(&h))
+        || (tiled_pairs() && TILED_PAIRS.contains(&h))
+}
+
+/// `LARP_HAIR_SHADOWS` (read once): `stripped` (default), `guarded` or `pairs`.
+fn hair_shadows() -> HairShadows {
+    static MODE: std::sync::OnceLock<HairShadows> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| hair_shadows_of(std::env::var("LARP_HAIR_SHADOWS").ok().as_deref()))
 }
 
 /// Clean-up passes held to these bits for these programs (`by_hash/opt_passes.rs`).
@@ -480,6 +599,9 @@ pub(super) fn stripped_gone(c: &Container) -> bool {
 }
 
 fn stripped_gone_of(h: u64) -> bool {
+    if pairs_of(h) {
+        return false;
+    }
     STRIPPED_GONE.contains(&h)
 }
 
@@ -494,8 +616,58 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
     rule_of(hash(c))
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_RULE: std::cell::Cell<Option<Rule>> = const { std::cell::Cell::new(None) };
+}
+
 fn rule_of(h: u64) -> Option<Rule> {
+    #[cfg(test)]
+    if let Some(rule) = TEST_RULE.get() {
+        return Some(rule);
+    }
+    if pairs_of(h) {
+        return Some(Rule::LanePairs);
+    }
+    if h == LOCAL_SHADOW_CLASSIFIER && local_shadow_classifier() {
+        return Some(Rule::WaveWide);
+    }
+    if h == RESOLVE_VOLUMETRICS && resolve_volumetrics_whole() {
+        return Some(Rule::WaveWide);
+    }
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
+}
+
+/// shadowmask:CS_RTConstantCostShadowsTileClassificationNormalCones (15 x 9 groups over the
+/// 120 x 68 grid of 16 x 16-pixel tiles, one console wave an 8 x 8 block of tiles). It decides
+/// per tile whether the local shadow is traced or taken flat, builds the trace passes' tile
+/// lists and writes the per-light grid (11520 x 136, R32) they and the light passes read.
+/// Without a rule it was taken last of all, as two host waves each with its own results, so
+/// each 8 x 4 half of the block decided for itself: flat 16 px blocks in horizontal bands in
+/// local-light shadows (frame capture on an RTX 4070 Ti, on a tree with larpcity/larp #432, which
+/// larp-dilih has). [`Rule::WaveWide`] unless `LARP_LOCAL_SHADOW_CLASSIFIER=0`; tried first, the
+/// translation goes on as before if it does not take. larpcity/larp PR #2941 (BenjaminEmag).
+const LOCAL_SHADOW_CLASSIFIER: u64 = 0x2620_6188_6907_2a85;
+
+fn local_shadow_classifier() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_LOCAL_SHADOW_CLASSIFIER").is_none_or(|v| v != "0"))
+}
+
+/// CS_ResolveVolumetrics (8 x 8 x 1, one console wave a tile): the volumetrics (fog, sky haze)
+/// resolved to the screen. 0x2280-0x22d0 OR the lanes' 3D fog-volume mask words over the wave
+/// (`s_or_saveexec_b64 .., -1`, DPP `v_or_b32` rows, `v_permlanex16_b32`, `v_readlane_b32` of
+/// lanes 32 and 0) and 0x22f8-0x25b4 walk the OR's bits (`s_ff1_i32_b32`) with every lane in
+/// EXEC blending each volume, two words (0x2260-0x25c0). The only program of the sky's and
+/// atmosphere's that a host of 32-lane waves takes in an approximate form (each 8 x 4 half of a
+/// tile with its own OR; the lanes weigh each volume by their own position, so it should show
+/// little). [`Rule::WaveWide`] with `LARP_RESOLVE_VOLUMETRICS_WHOLE=1`; off by default until a
+/// run compares the sky with it.
+const RESOLVE_VOLUMETRICS: u64 = 0x89ed_0b98_1f99_573c;
+
+fn resolve_volumetrics_whole() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_RESOLVE_VOLUMETRICS_WHOLE").is_some_and(|v| v == "1"))
 }
 
 /// [`rules_for`] of a program no table names.
@@ -515,13 +687,17 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let Ok(c) = Container::parse(container) else {
         return NO_RULES;
     };
-    let h = hash(&c);
+    let program = super::translated_program(&c).ok();
+    rules_for_program(&c, program.as_ref())
+}
+
+pub(super) fn rules_for_program(c: &Container, program: Option<&crate::native::NativeProgram>) -> [u8; 32] {
+    let h = hash(c);
     let mut f = Feed(blake3::Hasher::new());
     let mut any = false;
     // [`CODE`], by the code of the program `translate` builds from
     // (`NativeProgram::patched_code`), on this host
-    let program = super::translated_program(&c).ok();
-    for rule in program.iter().flat_map(|p| code_rules(&p.code)) {
+    for rule in program.into_iter().flat_map(|p| code_rules(&p.code)) {
         let Code { len, fnv, from, to, words, every_host } = rule;
         f.u64(1);
         f.usize(*len);
@@ -533,7 +709,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         any = true;
     }
     // [`TABLE`], by the code's key
-    let r = rules(&c);
+    let r = rules(c);
     if r != Rules::default() {
         let Rules { swizzle_exec, unread } = r;
         f.u64(2);
@@ -561,8 +737,9 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // the lowering lists
     let l = lowering_of(h);
     if l != Lowering::default() {
-        let Lowering { alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds } =
-            l;
+        let Lowering {
+            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, uint_buffer,
+        } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
             f.bool(on);
@@ -576,6 +753,11 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         }
         f.bool(ordered_views);
         f.bool(exchanged_adds);
+        if let Some((user_data, dword)) = uint_buffer {
+            f.u64(8);
+            f.u64(u64::from(user_data));
+            f.u32(dword);
+        }
         any = true;
     }
     if idle_lds_reads_of(h) {
@@ -592,6 +774,11 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     if let Some(passes) = opt_passes_of(h) {
         f.u64(9);
         f.u32(passes);
+        any = true;
+    }
+    // the stall guard's cautious half kept (`LARP_HAIR_SHADOWS`, tag 10)
+    if LOOPS_OPEN.contains(&h) && !loops_open_of(h) {
+        f.u64(10);
         any = true;
     }
     // the PostFX words of the picture switches that are on (`super::postfx`)
@@ -790,5 +977,21 @@ mod tests {
             .map(|e| format!("{:016x}", e.0))
             .collect();
         assert!(both.is_empty(), "WHOLE and STRIPPED_GONE both name {both:?}");
+    }
+
+    /// `LARP_HAIR_SHADOWS` only changes programs that are stripped, keep their loops open and
+    /// have no whole-program rule of their own; unknown values keep the default.
+    #[test]
+    fn hair_shadow_forms() {
+        for h in HAIR_SHADOWS {
+            assert!(LOOPS_OPEN.contains(h) && STRIPPED_GONE.contains(h), "{h:016x}");
+            assert!(!WHOLE.iter().any(|e| e.0 == *h), "{h:016x}");
+        }
+        assert!(hair_shadows_of(None) == HairShadows::Stripped);
+        assert!(hair_shadows_of(Some("x")) == HairShadows::Stripped);
+        assert!(hair_shadows_of(Some("stripped")) == HairShadows::Stripped);
+        assert!(hair_shadows_of(Some("0")) == HairShadows::Stripped);
+        assert!(hair_shadows_of(Some(" Guarded ")) == HairShadows::Guarded);
+        assert!(hair_shadows_of(Some("pairs")) == HairShadows::Pairs);
     }
 }

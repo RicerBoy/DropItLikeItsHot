@@ -249,7 +249,7 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
     // (ALL names every stage: no other bit goes with it. NONE goes with no
     // access.)
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
-    match layout {
+    let (layout, access, sync) = match layout {
         LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
         LAYOUT_UNORDERED_ACCESS if depth_unordered => {
             if access == ACCESS_NO_ACCESS {
@@ -267,7 +267,11 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
             }
         }
         _ => (layout, access, sync),
-    }
+    };
+    // The enhanced barriers' rules: NONE goes with no access only, and ALL stands alone. A title
+    // scope that breaks them is widened to ALL (larpcity/larp #2389; GPL-3.0-or-later).
+    let sync = if sync & SYNC_ALL != 0 || (sync == SYNC_NONE && access != ACCESS_NO_ACCESS) { SYNC_ALL } else { sync };
+    (layout, access, sync)
 }
 
 /// The layout a title texture's host texture is made in for the layout the
@@ -1971,5 +1975,29 @@ mod tests {
         assert_eq!(at(3), Some(LAYOUT_SHADER_RESOURCE));
         assert_eq!(at(12), None);
         assert_eq!(resolve_subresource_layout(shape, LAYOUT_COPY_DEST, [], 5), Some(LAYOUT_COPY_DEST));
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    #[test]
+    fn sync_none_is_kept_only_with_no_access() {
+        let (_, access, sync) = side(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_NONE, false);
+        assert_ne!(access, ACCESS_NO_ACCESS);
+        assert_eq!(sync, SYNC_ALL);
+        let (_, _, sync) = side(LAYOUT_UNORDERED_ACCESS, ACCESS_COMMON, SYNC_NONE, true);
+        assert_eq!(sync, SYNC_ALL);
+        assert_eq!(
+            side(LAYOUT_SHADER_RESOURCE, ACCESS_NO_ACCESS, SYNC_NONE, false),
+            (LAYOUT_GENERIC_READ, ACCESS_NO_ACCESS, SYNC_NONE),
+        );
+    }
+
+    #[test]
+    fn sync_all_is_never_combined_with_other_scopes() {
+        let (_, _, sync) = side(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_ALL | SYNC_COPY, false);
+        assert_eq!(sync, SYNC_ALL);
     }
 }

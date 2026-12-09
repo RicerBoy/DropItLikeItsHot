@@ -159,12 +159,17 @@ const fn rs(d: Dir) -> Out {
 }
 use Dir::{Down as Dn, Left as Lf, Right as Rt, Up};
 
-// The pad side follows the game's Classic control scheme (Settings > Controls), as
-// larp-frontier's classic.ini: run A, jump X, crouch L3, melee B. Where a comment names
-// "the game's actions", the pad input is that action's in ShirkNeko1/larp's
-// `keymap_default.tsv` (made from the title's own control data, build 1.0.2.1; its
-// Default scheme, whose D-pad, shoulders, triggers and vehicle buttons this layout
-// shares). "Assumed": no source yet. `pad_*` and `dpad_*` ([`RAW`]) bind any pad input
+// The pad side follows the game's default control scheme (Settings > Controls > Control
+// scheme as the game starts; 1.3, the owner's choice: most players never change it): run L3,
+// jump A, crouch B (rest: B held), melee and reload X. Sources: ShirkNeko1/larp's
+// `keymap_default.tsv` (made from the title's own control data, build 1.0.2.1, its Default
+// scheme) and its controls page (Sprint L3, Jump A, Crouch B, Melee X), and a player's report
+// on 1.2.4.2 (on the default scheme Shift, then A, jumped; Ctrl, L3, ran; V, B, crouched; R and
+// Mouse1 held, B, rested; Space, X, did melee). Where a comment names "the game's actions",
+// the pad input is that action's in `keymap_default.tsv`. Up to 1.2.4.2 the tables followed
+// the Classic scheme (larp-frontier's classic.ini: run A, jump X, crouch L3, melee B); the
+// buttons that differ are [`CLASSIC`], kept for `control_scheme = classic`. The D-pad,
+// shoulders, triggers, Y and the vehicles' buttons are the same on both. "Assumed": no source yet. `pad_*` and `dpad_*` ([`RAW`]) bind any pad input
 // directly, in every section. [general]'s pad_a (Enter) and pad_b (Backspace) confirm and go
 // back on the phone and keypads, which are no situation of their own (#231).
 const GENERAL: &[Action] = &[
@@ -215,13 +220,13 @@ const FOOT: &[Action] = &[
     a(&["move_back", "move_down"], ls(Dn)),
     a(&["move_left"], ls(Lf)),
     a(&["move_right"], ls(Rt)),
-    a(&["run", "sprint"], P(A)),
-    a(&["jump"], P(X)),
-    a(&["crouch"], P(LEFT_STICK)),
-    a(&["rest"], P(LEFT_STICK)), // assumed: L3 held
+    a(&["run", "sprint"], P(LEFT_STICK)), // INPUT_SPRINT; seen in play (1.2.4.2's crouch key ran)
+    a(&["jump"], P(A)),                    // INPUT_JUMP; seen in play
+    a(&["crouch"], P(B)),                  // INPUT_DUCK; seen in play (tapped)
+    a(&["rest"], P(B)),                    // INPUT_DYNAMIC_REST_SCENARIO; seen in play (held)
     a(&["interact", "enter_exit", "enter_vehicle"], P(Y)),
-    a(&["melee"], P(B)),
-    a(&["reload"], P(B)),
+    a(&["melee"], P(X)),  // INPUT_MELEE_ATTACK; seen in play
+    a(&["reload"], P(X)), // INPUT_RELOAD; from the control data, not yet seen in play
     a(&["aim", "aim_key"], LT),
     a(&["shoot", "shoot_key"], RT),
     a(&["cover"], P(RIGHT_SHOULDER)),
@@ -250,15 +255,16 @@ const VEHICLE: &[Action] = &[
     a(&["enter_exit"], P(Y)),
     // GTA VI's vehicle layout: fire RB (larp-frontier's and Darner's vehicle keys).
     a(&["shoot"], P(RIGHT_SHOULDER)),
-    a(&["melee"], P(B)),
     a(&["look_behind"], P(RIGHT_STICK)),
     // B tapped: the game's VEH_HEADLIGHT_NEXT, held VEH_DUCK. Night6767's native-truekeys
     // found in play that VEH_HEADLIGHT (D-pad Right) does not switch the headlights.
     a(&["headlights"], P(B)),
     a(&["duck"], P(B)),
     // X: the petrol pump's refuel / repair (#230: its prompt named [foot]'s X key, Space,
-    // and no [vehicle] key pressed X).
+    // and no [vehicle] key pressed X). Before melee (X too on the default scheme), so an X
+    // prompt at the pump shows refuel's key.
     a(&["refuel"], P(X)),
+    a(&["melee"], P(X)), // INPUT_VEHICLE_MELEE (Classic: B)
 ];
 const PHONE: &[Action] = &[
     a(&["close"], P(B)),
@@ -319,11 +325,11 @@ const BICYCLE: &[Action] = &[
     a(&["lean_forward"], ls(Up)),
     a(&["lean_back"], ls(Dn)),
     a(&["sprint"], P(A)),
-    a(&["bunnyhop"], P(X)), // assumed (the game's Default scheme: B)
+    a(&["bunnyhop"], P(B)), // INPUT_VEH_PUSHBIKE_JUMP (Classic: X, assumed)
     a(&["bell"], P(LEFT_STICK)),
     a(&["dismount"], P(Y)),
     a(&["shoot"], P(RIGHT_SHOULDER)),
-    a(&["melee"], P(B)),
+    a(&["melee"], P(X)), // INPUT_VEHICLE_MELEE (Classic: B)
     a(&["look_behind"], P(RIGHT_STICK)),
 ];
 const SWIM: &[Action] = &[
@@ -331,12 +337,14 @@ const SWIM: &[Action] = &[
     a(&["move_back"], ls(Dn)),
     a(&["move_left"], ls(Lf)),
     a(&["move_right"], ls(Rt)),
-    a(&["swim_faster"], P(A)),
-    a(&["surface"], P(X)),
-    a(&["dive"], P(LEFT_STICK)),
+    // Assumed, as on foot: faster INPUT_SPRINT, surface the jump button, dive the crouch button
+    // ([swim] is not told apart from [foot] yet).
+    a(&["swim_faster"], P(LEFT_STICK)),
+    a(&["surface"], P(A)),
+    a(&["dive"], P(B)),
     a(&["aim"], LT),
     a(&["shoot"], RT),
-    a(&["melee"], P(B)),
+    a(&["melee"], P(X)),
     a(&["look_behind"], P(RIGHT_STICK)),
 ];
 const PARACHUTE: &[Action] = &[
@@ -399,6 +407,49 @@ const MENU_KEYS: &[Action] = &[
     a(&["view"], P(VIEW)),
     a(&["menu"], P(MENU)),
 ];
+
+/// The game's control scheme the stand-in pad is laid out for (`control_scheme` in controls.ini,
+/// `LARP_CONTROL_SCHEME`): larp can neither read nor set the game's own setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Scheme {
+    /// The game's default scheme (the tables above), 1.3's default.
+    Default,
+    /// The game's Classic scheme, as up to 1.2.4.2 ([`CLASSIC`]).
+    Classic,
+}
+
+/// `control_scheme`: `default` (also `standard`, the default) or `classic`.
+pub(super) fn scheme(value: Option<&str>) -> Scheme {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("" | "default" | "standard") => Scheme::Default,
+        Some("classic") => Scheme::Classic,
+        Some(other) => {
+            tracing::warn!("controls.ini: control_scheme = {other}: not default or classic; default");
+            Scheme::Default
+        }
+    }
+}
+
+/// The pad buttons that differ on the game's Classic scheme (the tables up to 1.2.4.2), for
+/// `control_scheme = classic`.
+const CLASSIC: &[(Ctx, &str, Out)] = {
+    use Ctx::*;
+    &[
+        (Foot, "run", P(A)),
+        (Foot, "jump", P(X)),
+        (Foot, "crouch", P(LEFT_STICK)),
+        (Foot, "rest", P(LEFT_STICK)), // assumed: L3 held
+        (Foot, "melee", P(B)),
+        (Foot, "reload", P(B)),
+        (Vehicle, "melee", P(B)),
+        (Bicycle, "bunnyhop", P(X)), // assumed
+        (Bicycle, "melee", P(B)),
+        (Swim, "swim_faster", P(A)),
+        (Swim, "surface", P(X)),
+        (Swim, "dive", P(LEFT_STICK)),
+        (Swim, "melee", P(B)),
+    ]
+};
 
 /// What a binding is to the native keyboard and mouse (`crate::native_input`, Night6767's
 /// native-truekeys, `LARP_NATIVE_INPUT=1`), in its bindings file's words: a pad line (the keys
@@ -725,6 +776,7 @@ const SETTINGS: &[&str] = &[
     "vehicle_auto_center",
     "keyboard_driving",
     "melee_on_mouse1",
+    "control_scheme",
     "aim_sensitivity",
     "vehicle_sensitivity",
     "aircraft_sensitivity",
@@ -804,7 +856,9 @@ impl Binds {
                     default_mode = default_mode.or(m);
                 }
                 let values = value(&user, ctx, action.names);
-                if values.is_empty() && i >= own {
+                // A pad input the section has no action for (`pad_*`, `dpad_*`): only where a file binds it,
+                // the keymap's own lines too ([general]'s D-pad arrows, 1.3).
+                if values.is_empty() && i >= own && default_keys.is_empty() {
                     continue;
                 }
                 if values.is_empty() {
@@ -862,6 +916,17 @@ impl Binds {
             mouse.insert(ctx, mode);
         }
         (Binds { list, long: Duration::from_millis(long), mouse, stick_speed }, problems)
+    }
+
+    /// The pad buttons of the game's `scheme`: the tables' (the default scheme's) or [`CLASSIC`]'s.
+    pub(super) fn use_scheme(&mut self, scheme: Scheme) {
+        if scheme == Scheme::Classic {
+            for b in &mut self.list {
+                if let Some(&(_, _, out)) = CLASSIC.iter().find(|(c, n, _)| *c == b.ctx && *n == b.name) {
+                    b.out = out;
+                }
+            }
+        }
     }
 
     /// `melee_on_mouse1 = separate`: [foot]'s melee lets Mouse1 go (left to shoot), on its
@@ -1160,13 +1225,54 @@ mod tests {
             assert_eq!((got.keys, got.mode), (want, mode.unwrap_or(Mode::Held)), "[{s}] {key}");
             n += 1;
         }
-        assert_eq!(n, 169);
+        assert_eq!(n, 176);
         assert_eq!(keys(&b, Ctx::Aim, "scope_in"), vec![Key { vk: WHEEL_UP, with: 0x10 }]);
         assert_eq!(keys(&b, Ctx::Vehicle, "accelerate"), ks(&["W"]));
         assert_eq!(b.mouse_mode(Ctx::TabMenu), MouseMode::Point);
         assert_eq!(b.mouse_mode(Ctx::Minigame), MouseMode::Hold);
         assert_eq!(b.mouse_mode(Ctx::Foot), MouseMode::Camera);
         assert_eq!((b.long, b.stick_speed), (Duration::from_millis(600), 1.0));
+    }
+
+    /// 1.3: the simple controller layout's keys of then (bindings.txt, Classic's) merged into the keymap where they pressed the
+    /// same pad input and take no situation's own key; its look keys (I K J L) are not the keymap's.
+    #[test]
+    fn the_merged_keymap_has_the_simple_layouts_keys() {
+        let b = binds("");
+        assert_eq!(keys(&b, Ctx::General, "pad_y"), ks(&["F"]));
+        assert_eq!(keys(&b, Ctx::General, "pad_rb"), ks(&["Q"]));
+        assert_eq!(keys(&b, Ctx::General, "pad_ls"), ks(&["Ctrl"]));
+        assert_eq!(keys(&b, Ctx::General, "map"), ks(&["M", "V"]));
+        for (name, key) in [("dpad_up", "Up"), ("dpad_down", "Down"), ("dpad_left", "Left"), ("dpad_right", "Right")] {
+            assert_eq!(keys(&b, Ctx::General, name), ks(&[key]), "{name}");
+        }
+        assert_eq!(keys(&b, Ctx::Vehicle, "handbrake"), ks(&["Space", "Shift"]));
+        // Unchanged: detonate J, the look keys unbound, the situations' own keys.
+        assert_eq!(keys(&b, Ctx::General, "detonate"), ks(&["J"]));
+        for look in ["look_up", "look_down", "look_left", "look_right"] {
+            assert!(keys(&b, Ctx::General, look).is_empty(), "{look}");
+        }
+        assert_eq!(keys(&b, Ctx::Aircraft, "pitch_down"), ks(&["I"]));
+        assert_eq!(keys(&b, Ctx::Vehicle, "refuel"), ks(&["Q"]));
+        assert_eq!(keys(&b, Ctx::Foot, "melee"), ks(&["Mouse1", "V"]));
+        // A 1.2 controls.ini (the keymap of then, whole) has no lines for the new [general] inputs: the
+        // keymap's come in; its own map and handbrake lines stay as they are.
+        let general = KEYMAP.find("[general]").unwrap();
+        let foot = KEYMAP.find("[foot]").unwrap();
+        let old_general: String = KEYMAP[general..foot]
+            .lines()
+            .filter(|l| !(l.starts_with("pad_y") || l.starts_with("pad_rb") || l.starts_with("pad_ls") || l.starts_with("dpad_")))
+            .map(|l| format!("{}\n", if l.starts_with("map =") { "map = M | held" } else { l }))
+            .collect();
+        let old = format!("{}{}{}", &KEYMAP[..general], old_general, &KEYMAP[foot..]).replace("handbrake = Space, Shift |", "handbrake = Space |");
+        let o = binds(&old);
+        assert_eq!(keys(&o, Ctx::General, "pad_y"), ks(&["F"]));
+        assert_eq!(keys(&o, Ctx::General, "dpad_left"), ks(&["Left"]));
+        assert_eq!(keys(&o, Ctx::General, "map"), ks(&["M"]));
+        assert_eq!(keys(&o, Ctx::Vehicle, "handbrake"), ks(&["Space"]));
+        // A key the file binds in [general] leaves the new line there: F as its phone.
+        let mine = binds("[general]\nphone = F | tap\n");
+        assert!(keys(&mine, Ctx::General, "pad_y").is_empty());
     }
 
     #[test]
@@ -1202,7 +1308,7 @@ mod tests {
         assert_eq!(at(&b, &mut s, Ctx::Foot, &["W"], t).left, [0.0, 1.0]);
         let p = at(&b, &mut s, Ctx::Vehicle, &["W"], t);
         assert_eq!((p.left, p.right_trigger), ([0.0, 0.0], 1.0));
-        assert_eq!(at(&b, &mut s, Ctx::Foot, &["R"], t).buttons, B);
+        assert_eq!(at(&b, &mut s, Ctx::Foot, &["R"], t).buttons, X);
         // R driving: the radio / vehicle menu (D-pad Left).
         assert_eq!(at(&b, &mut s, Ctx::Vehicle, &["R"], t).buttons, LEFT);
         // Mouse1: fire (RB) driving.
@@ -1236,20 +1342,24 @@ mod tests {
 
     #[test]
     fn tap_and_long_on_one_key() {
-        // Ctrl: crouch on a short press (at its release), rest once held 600 ms; both L3.
-        let b = binds("");
-        let t0 = Instant::now();
-        let ms = |n: u64| t0 + Duration::from_millis(n);
-        let mut s = State::new();
-        let l3 = |s: &mut State, down: &[&str], t| at(&b, s, Ctx::Foot, down, t).buttons & LEFT_STICK;
-        assert_eq!(l3(&mut s, &["Ctrl"], ms(0)), 0);
-        assert_eq!(l3(&mut s, &[], ms(100)), LEFT_STICK);
-        assert_eq!(l3(&mut s, &[], ms(250)), 0);
-        assert_eq!(l3(&mut s, &["Ctrl"], ms(1000)), 0);
-        assert_eq!(l3(&mut s, &["Ctrl"], ms(1500)), 0);
-        assert_eq!(l3(&mut s, &["Ctrl"], ms(1650)), LEFT_STICK);
-        // Released after the long press: no tap.
-        assert_eq!(l3(&mut s, &[], ms(1700)), 0);
+        // Ctrl: crouch on a short press (at its release), rest once held 600 ms; both B on the
+        // game's default scheme ([general]'s Ctrl, L3, is not [foot]'s), both L3 on Classic.
+        for (scheme, button) in [(Scheme::Default, B), (Scheme::Classic, LEFT_STICK)] {
+            let mut b = binds("");
+            b.use_scheme(scheme);
+            let t0 = Instant::now();
+            let ms = |n: u64| t0 + Duration::from_millis(n);
+            let mut s = State::new();
+            let pressed = |s: &mut State, down: &[&str], t| at(&b, s, Ctx::Foot, down, t).buttons;
+            assert_eq!(pressed(&mut s, &["Ctrl"], ms(0)), 0);
+            assert_eq!(pressed(&mut s, &[], ms(100)), button);
+            assert_eq!(pressed(&mut s, &[], ms(250)), 0);
+            assert_eq!(pressed(&mut s, &["Ctrl"], ms(1000)), 0);
+            assert_eq!(pressed(&mut s, &["Ctrl"], ms(1500)), 0);
+            assert_eq!(pressed(&mut s, &["Ctrl"], ms(1650)), button);
+            // Released after the long press: no tap.
+            assert_eq!(pressed(&mut s, &[], ms(1700)), 0);
+        }
     }
 
     #[test]
@@ -1325,15 +1435,16 @@ mod tests {
         assert_eq!(out(Ctx::Vehicle, "headlights"), P(B));
         // #230: Q at the petrol pump presses X, and the car's prompt for X names it.
         assert_eq!(out(Ctx::Vehicle, "refuel"), P(X));
-        assert_eq!(b.keys_in(Ctx::Vehicle, P(X)), vec![b'Q']);
+        assert_eq!(b.keys_in(Ctx::Vehicle, P(X)), vec![b'Q', b'V']);
         // #231: Q switches the wheel's tab (RB); Enter and Backspace are A and B everywhere.
         assert_eq!(out(Ctx::TabMenu, "switch_tab"), P(RIGHT_SHOULDER));
         assert_eq!(at(&b, &mut State::new(), Ctx::Foot, &["Enter"], Instant::now()).buttons, A);
         assert_eq!(at(&b, &mut State::new(), Ctx::Foot, &["Backspace"], Instant::now()).buttons, B);
-        // pad_* and dpad_* read in every section, and only a bound one joins the list.
+        // pad_* and dpad_* read in every section, and only a bound one joins the list ([general]'s D-pad
+        // arrows are the keymap's own since 1.3).
         let (mine, problems) = Binds::parse("[bicycle]
 pad_rt = W
-[general]
+[foot]
 dpad_right = Right
 ");
         assert!(problems.is_empty(), "{problems:?}");
@@ -1358,6 +1469,80 @@ dpad_right = Right
         assert_eq!(none, ["quick_nav"]);
     }
 
+    /// 1.3: the keys press the game's default control scheme's buttons (a player's report on 1.2.4.2
+    /// and the game's control data); `control_scheme = classic` the Classic scheme's, as up to 1.2.4.2.
+    #[test]
+    fn the_keys_press_the_game_schemes_buttons() {
+        assert_eq!(scheme(None), Scheme::Default);
+        assert_eq!(scheme(Some(" Standard ")), Scheme::Default);
+        assert_eq!(scheme(Some("default")), Scheme::Default);
+        assert_eq!(scheme(Some("CLASSIC")), Scheme::Classic);
+        assert_eq!(scheme(Some("modern")), Scheme::Default);
+        let t = Instant::now();
+        let press = |b: &Binds, ctx: Ctx, key: &str| at(b, &mut State::new(), ctx, &[key], t).buttons;
+        // Default: Shift runs (L3), Space jumps (A), V is melee and R reload (X), E interacts (Y), Q is
+        // cover (RB); C crouches and Z rests (B, at the release of a tap / once held).
+        let mut b = binds("");
+        b.separate_melee();
+        for (key, button) in [("Shift", LEFT_STICK), ("Space", A), ("V", X), ("R", X), ("E", Y), ("Q", RIGHT_SHOULDER)] {
+            assert_eq!(press(&b, Ctx::Foot, key), button, "{key}");
+        }
+        // C shares crouch with Ctrl, whose long press is rest: the tap comes at the release.
+        let mut s = State::new();
+        at(&b, &mut s, Ctx::Foot, &["C"], t);
+        assert_eq!(at(&b, &mut s, Ctx::Foot, &[], t + Duration::from_millis(50)).buttons, B);
+        let mut s = State::new();
+        at(&b, &mut s, Ctx::Foot, &["Z"], t);
+        assert_eq!(at(&b, &mut s, Ctx::Foot, &["Z"], t + Duration::from_millis(700)).buttons, B);
+        let out = |b: &Binds, ctx: Ctx, name: &str| bind(b, ctx, name).out;
+        assert_eq!(out(&b, Ctx::Foot, "rest"), P(B));
+        // The other sections: melee X in a car and on a bicycle, Space bunnyhops (B); swimming as on foot.
+        assert_eq!(press(&b, Ctx::Vehicle, "V"), X);
+        assert_eq!(press(&b, Ctx::Bicycle, "Space"), B);
+        assert_eq!(press(&b, Ctx::Bicycle, "V"), X);
+        assert_eq!([press(&b, Ctx::Swim, "Shift"), press(&b, Ctx::Swim, "Space"), press(&b, Ctx::Swim, "Ctrl")], [LEFT_STICK, A, B]);
+        // The same on both: the vehicles' handbrake (A), headlights (B), refuel (X, Q its prompt's key).
+        assert_eq!(press(&b, Ctx::Vehicle, "Space"), A);
+        assert_eq!(b.keys_in(Ctx::Vehicle, P(X)), vec![b'Q', b'V']);
+        // The prompts' key caps follow: A is Space on foot, L3 Shift, X V then R, B Ctrl.
+        assert_eq!(b.keys_in(Ctx::Foot, P(A))[0], 0x20);
+        assert_eq!(b.keys_in(Ctx::Foot, P(LEFT_STICK))[0], 0x10);
+        assert_eq!(b.keys_in(Ctx::Foot, P(X)), vec![b'V', b'R']);
+        assert_eq!(b.keys_in(Ctx::Foot, P(B))[0], 0x11);
+        // Classic: as up to 1.2.4.2.
+        let mut c = binds("");
+        c.use_scheme(Scheme::Classic);
+        c.separate_melee();
+        for (key, button) in [("Shift", A), ("Space", X), ("V", B), ("R", B), ("E", Y), ("Q", RIGHT_SHOULDER)] {
+            assert_eq!(press(&c, Ctx::Foot, key), button, "{key}");
+        }
+        assert_eq!((out(&c, Ctx::Foot, "crouch"), out(&c, Ctx::Foot, "rest")), (P(LEFT_STICK), P(LEFT_STICK)));
+        assert_eq!((press(&c, Ctx::Vehicle, "V"), press(&c, Ctx::Bicycle, "Space"), press(&c, Ctx::Bicycle, "V")), (B, X, B));
+        assert_eq!([press(&c, Ctx::Swim, "Shift"), press(&c, Ctx::Swim, "Space")], [A, X]);
+        // Only those actions differ.
+        let differ: Vec<(Ctx, &str)> = b.list.iter().zip(&c.list).filter(|(d, k)| d.out != k.out).map(|(d, _)| (d.ctx, d.name)).collect();
+        assert_eq!(differ.len(), CLASSIC.len(), "{differ:?}");
+        // 1.2.4.2's controls.ini for the default scheme (its tables were Classic's): its lines give the keys
+        // to the actions whose Classic button does the wanted thing, and carry control_scheme = classic,
+        // so 1.3 reads it as 1.2.4.2 did; the keys then press what 1.3's default does.
+        let workaround = "[mouse]\ncontrol_scheme = classic\n[foot]\nrun = Space\njump = V, R\ncrouch = Shift\nrest =\n\
+                          melee = Ctrl, C | tap\nreload = Ctrl, Z | long\n[vehicle]\nmelee =\npad_x = V\n\
+                          [bicycle]\nbunnyhop = V\nmelee = Space\n";
+        let ini = parse_ini(workaround);
+        let mut w = binds(workaround);
+        w.use_scheme(scheme(ini.get("control_scheme").map(String::as_str)));
+        w.separate_melee();
+        for (ctx, key) in [(Ctx::Foot, "Shift"), (Ctx::Foot, "Space"), (Ctx::Foot, "V"), (Ctx::Foot, "R"), (Ctx::Vehicle, "V"), (Ctx::Bicycle, "Space"), (Ctx::Bicycle, "V")] {
+            assert_eq!(press(&w, ctx, key), press(&b, ctx, key), "{ctx:?} {key}");
+        }
+        let mut s = State::new();
+        at(&w, &mut s, Ctx::Foot, &["C"], t);
+        assert_eq!(at(&w, &mut s, Ctx::Foot, &[], t + Duration::from_millis(50)).buttons, B);
+        let mut s = State::new();
+        at(&w, &mut s, Ctx::Foot, &["Z"], t);
+        assert_eq!(at(&w, &mut s, Ctx::Foot, &["Z"], t + Duration::from_millis(700)).buttons, B);
+    }
+
     #[test]
     fn melee_on_mouse1() {
         // Separate unless with_shoot is asked for.
@@ -1365,16 +1550,16 @@ dpad_right = Right
         assert!(!melee_separate(Some(" With_Shoot ")));
         assert!(melee_separate(Some("separate")));
         assert!(melee_separate(Some("sometimes")));
-        // The owner's keymap: a left click on foot is melee (B) and shoot (RT) together.
+        // The owner's keymap: a left click on foot is melee (X) and shoot (RT) together.
         let mut b = binds("");
         let t = Instant::now();
         let p = at(&b, &mut State::new(), Ctx::Foot, &["Mouse1"], t);
-        assert_eq!((p.buttons & B, p.right_trigger), (B, 1.0));
+        assert_eq!((p.buttons & X, p.right_trigger), (X, 1.0));
         // Separate: Mouse1 shoots alone, V is melee.
         b.separate_melee();
         assert_eq!(keys(&b, Ctx::Foot, "melee"), ks(&["V"]));
         let p = at(&b, &mut State::new(), Ctx::Foot, &["Mouse1"], t);
-        assert_eq!((p.buttons & B, p.right_trigger), (0, 1.0));
+        assert_eq!((p.buttons & X, p.right_trigger), (0, 1.0));
         // A file whose melee is Mouse1 alone: melee goes to F.
         let mut b = binds("[foot]\nmelee = Mouse1\n");
         b.separate_melee();

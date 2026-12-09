@@ -9,7 +9,8 @@ $out = Join-Path $repo 'target\launcher'
 New-Item -ItemType Directory -Force $out | Out-Null
 $exe = Join-Path $out 'launcher-tests.exe'
 $keymap = Join-Path $repo 'crates\larp-hle\src\modules\gameinput\keymap.txt'
-& $csc -nologo -platform:x64 "-out:$exe" -main:Larp.LauncherTests "-resource:$keymap,keymap.txt" -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll -r:System.IO.Compression.dll -r:System.Management.dll (Join-Path $repo 'launcher\*.cs') (Join-Path $repo 'launcher\tests\*.cs')
+$bindings = Join-Path $repo 'crates\larp-hle\src\modules\gameinput\bindings.txt'
+& $csc -nologo -platform:x64 "-out:$exe" -main:Larp.LauncherTests "-resource:$keymap,keymap.txt" "-resource:$bindings,bindings.txt" -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll -r:System.IO.Compression.dll -r:System.Management.dll (Join-Path $repo 'launcher\*.cs') (Join-Path $repo 'launcher\tests\*.cs')
 if ($LASTEXITCODE -ne 0) { throw 'the launcher tests did not compile' }
 & $exe $repo
 if ($LASTEXITCODE -ne 0) { throw 'launcher tests failed' }

@@ -28,10 +28,21 @@ static ON: AtomicBool = AtomicBool::new(false);
 /// The mode is ours, and what the title's was.
 static HELD: AtomicBool = AtomicBool::new(false);
 static SAVED: AtomicU32 = AtomicU32::new(0);
+/// The option was switched off and the camera selector has not looked since: at its next look the
+/// view is given back once, even when larp never held it (the title can come up in first person on
+/// its own, e.g. from a session that saved in it, and then there is no mode of the title's to give
+/// back; a player reported being stuck in first person).
+static OFF_PENDING: AtomicBool = AtomicBool::new(false);
+/// The view given back when larp holds no mode of the title's: its third person (the mode a fresh
+/// start has).
+const THIRD_PERSON: u32 = 1;
 
 /// The option's value (`crate::settings`).
 pub fn set(on: bool) {
-    ON.store(on, Ordering::Release);
+    let was = ON.swap(on, Ordering::AcqRel);
+    if was && !on {
+        OFF_PENDING.store(true, Ordering::Release);
+    }
 }
 
 pub fn on() -> bool {
@@ -168,7 +179,7 @@ pub unsafe fn install_fov(base: usize, rva: usize, entry: &[u8], vfov_at: usize,
 pub unsafe fn selecting(mode: *mut u32) {
     // SAFETY: the caller's view mode.
     let now = unsafe { mode.read_unaligned() };
-    if on() {
+    if on() && !settling() {
         if now != FIRST_PERSON {
             if !HELD.swap(true, Ordering::Relaxed) {
                 SAVED.store(now, Ordering::Relaxed);
@@ -177,9 +188,36 @@ pub unsafe fn selecting(mode: *mut u32) {
             unsafe { mode.write_unaligned(FIRST_PERSON) };
         }
     } else if HELD.swap(false, Ordering::Relaxed) {
+        OFF_PENDING.store(false, Ordering::Release);
         // SAFETY: as above.
         unsafe { mode.write_unaligned(SAVED.load(Ordering::Relaxed)) };
+    } else if !on() && OFF_PENDING.swap(false, Ordering::AcqRel) && now == FIRST_PERSON {
+        // Switched off while the title's own mode was first person and larp held nothing: once,
+        // at the switch, third person (the phone's own first-person camera in a car later is the
+        // title's and is left alone: this runs only at the switch).
+        tracing::info!("first person: switched off with the game's own view in first person; third person given back");
+        // SAFETY: as above.
+        unsafe { mode.write_unaligned(THIRD_PERSON) };
     }
+}
+
+/// How long the title's own view is kept after the player's vehicle state changed.
+const SETTLE: std::time::Duration = std::time::Duration::from_millis(2500);
+
+/// Whether the player is getting in or out of a vehicle: either of its two states
+/// (`crate::vehicle::seat`) changed less than [`SETTLE`] ago. The first-person camera, inside
+/// the head, swings with the get-in and get-out animations, which the title films from outside;
+/// meanwhile its own view is kept (Skodar's). Each change is logged.
+fn settling() -> bool {
+    static LAST: std::sync::Mutex<(Option<(bool, bool)>, Option<std::time::Instant>)> = std::sync::Mutex::new((None, None));
+    let seat = crate::vehicle::seat();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.0.is_some_and(|was| was != seat) {
+        tracing::info!("first person: vehicle state {:?} -> {seat:?}; the game's own view for {} ms", last.0.unwrap_or_default(), SETTLE.as_millis());
+        last.1 = Some(std::time::Instant::now());
+    }
+    last.0 = Some(seat);
+    last.1.is_some_and(|at| at.elapsed() < SETTLE)
 }
 
 #[cfg(test)]
@@ -188,20 +226,32 @@ mod tests {
 
     #[test]
     fn holds_first_person_and_gives_the_titles_mode_back() {
-        let mut mode = 1u32;
         // SAFETY: a u32 of the test's own.
-        let mut select = || unsafe {
-            selecting(&mut mode);
-            mode
+        let select = |mode: &mut u32| unsafe {
+            selecting(mode);
+            *mode
         };
-        assert_eq!(select(), 1);
+        let mut mode = 1u32;
+        assert_eq!(select(&mut mode), 1);
         set(true);
-        assert_eq!(select(), FIRST_PERSON);
+        assert_eq!(select(&mut mode), FIRST_PERSON);
         // Held: a second look does not take 2 for the title's mode.
-        assert_eq!(select(), FIRST_PERSON);
+        assert_eq!(select(&mut mode), FIRST_PERSON);
         set(false);
-        assert_eq!(select(), 1);
-        assert_eq!(select(), 1);
+        assert_eq!(select(&mut mode), 1);
+        assert_eq!(select(&mut mode), 1);
+
+        // A start in the title's own first person (e.g. a session saved in it) with the option on:
+        // switching it off gives third person back once, and later first person of the title's own
+        // (the phone in a car) is left alone (owner 2026-12-09: a player stuck in first person).
+        // In this test, not one of its own: the option and the held mode are the process's.
+        let mut own = FIRST_PERSON;
+        set(true);
+        assert_eq!(select(&mut own), FIRST_PERSON);
+        set(false);
+        assert_eq!(select(&mut own), THIRD_PERSON);
+        own = FIRST_PERSON; // the title's own, later
+        assert_eq!(select(&mut own), FIRST_PERSON);
     }
 
     #[test]

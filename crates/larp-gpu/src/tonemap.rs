@@ -164,6 +164,12 @@ pub(crate) fn wanted() -> bool {
     })
 }
 
+/// Whether the settings file asked for a tone mapper (not off) so far
+/// ([`ask`]); for `larp_hle::settings::early_hdr`'s test.
+pub fn asked_in_file() -> bool {
+    FILE_ON.load(Relaxed)
+}
+
 /// The constants for a draw of a replacement that binds them.
 pub(crate) fn constants() -> [u32; LAYER_CONSTANTS_DWORDS as usize] {
     start();

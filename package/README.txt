@@ -11,7 +11,7 @@ What is new compared to CNF's larp (larp-dilih 1.2.2; full list in CHANGELOG.md)
 - Shaders prepared before play (launcher button + automatic step), a pipeline cache, no compile freezes.
 - DirectStorage: decoded data kept in a bounded disk cache across runs.
 - The larp launcher: vignette off by default, CAS / luma sharpen / vibrance (off by default), low-end
-  auto-scaling, keyboard and mouse (controls.ini), audio stutter fix.
+  auto-scaling, keyboard and mouse (controls.ini; a simple controller layout in bin\bindings.ini), audio stutter fix.
 Same in-game menus as CNF's larp (F9, F10), same folders, same scripts.
 
 Start, with the launcher

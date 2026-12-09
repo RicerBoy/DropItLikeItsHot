@@ -299,3 +299,39 @@ fn wine_preserves_existing_blob_paths_and_reads() {
         driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     }
 }
+
+#[test]
+fn blob_only_never_compiles_and_says_so() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let compiled = std::cell::Cell::new(0);
+    let ask = |on: bool| {
+        blob_only(on, || {
+            let made = pipeline_in(
+                Some(&store),
+                PSO,
+                "mesh",
+                |cached| {
+                    if cached.is_none() {
+                        compiled.set(compiled.get() + 1);
+                    }
+                    Ok(Arc::<[u8]>::from(BLOB_A))
+                },
+                |pso| Ok(pso.clone()),
+            );
+            (made.is_ok(), passed_over())
+        })
+    };
+    // No entry: left unmade, passed over (not a refusal), nothing compiled.
+    assert_eq!(ask(true), ((false, true), true));
+    assert_eq!(compiled.get(), 0);
+    assert_eq!(take_scratch(), None);
+    // Off: compiled from scratch, said as such, its blob kept.
+    assert_eq!(ask(false), ((true, false), false));
+    assert_eq!(compiled.get(), 1);
+    assert_eq!(take_scratch().map(|(kind, _)| kind), Some("mesh"));
+    assert_eq!(take_scratch(), None);
+    // With its blob there: made from it under blob_only too.
+    assert_eq!(ask(true), ((true, false), false));
+    assert_eq!(compiled.get(), 1);
+}

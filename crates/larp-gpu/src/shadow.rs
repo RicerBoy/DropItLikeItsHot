@@ -142,17 +142,23 @@ pub(crate) struct Shadow {
     /// `LARP_COPY_SLABS`: a small committed card copy a card slab would
     /// serve, counted alive (`crate::copyslab::card_made`).
     card_small: bool,
+    /// `LARP_OWNED_SLABS`: its place in a heap shared with other copies of
+    /// memory the GPU owns (`crate::ownedslab`): counted until the copy goes.
+    shared: Option<crate::ownedslab::Placed>,
 }
 
 /// The host heap a copy's buffer is placed over, whole, and the buffers
 /// placed in it from a later 64 KiB line on ([`Shadow::on_element`]).
 struct Lines {
     heap: windows::Win32::Graphics::Direct3D12::ID3D12Heap,
-    /// The heap's bytes: the copy's buffer's.
+    /// The copy's buffer's bytes; it lies `lead` 64 KiB lines into the heap
+    /// (`crate::fedlead`).
     bytes: u64,
-    /// By line: the buffer from that line to the heap's end. Made at the
-    /// first view that needs the line and kept while the copy stands.
-    made: Mutex<Vec<(u64, ID3D12Resource)>>,
+    lead: u64,
+    /// By line (below 0: in the lead): the buffer from that line to the
+    /// heap's end. Made at the first view that needs the line and kept while
+    /// the copy stands.
+    made: Mutex<Vec<(i64, ID3D12Resource)>>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -717,7 +723,21 @@ fn pooled(n: usize) -> Vec<u8> {
 
 /// Returns a snapshot buffer to the pool: at most 8 kept, the largest, and
 /// of those the largest one and the next ones up to `KEPT` bytes in all.
+/// With [`snapshot_pool_capped`], at most 64 MiB in all and no buffer over
+/// it, dropped outside the pool's lock.
 fn give_back(v: Vec<u8>) {
+    if snapshot_pool_capped() {
+        if v.capacity() > SNAPSHOT_POOL_CAPPED {
+            return;
+        }
+        let dropped = {
+            let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            pool.push(v);
+            trim_pool(&mut pool, SNAPSHOT_POOL_CAPPED)
+        };
+        drop(dropped);
+        return;
+    }
     const KEPT: usize = 512 << 20;
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
@@ -729,6 +749,49 @@ fn give_back(v: Vec<u8>) {
         total = total.saturating_add(v.capacity());
         seen == 1 || total <= KEPT
     });
+}
+
+/// (`LARP_SNAPSHOT_POOL_CAP`) The 8 largest of `pool` and of those, each
+/// that still fits under `kept` bytes in all; what is taken out.
+fn trim_pool(pool: &mut Vec<Vec<u8>>, kept: usize) -> Vec<Vec<u8>> {
+    pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
+    let mut out = if pool.len() > 8 { pool.split_off(8) } else { Vec::new() };
+    let mut total = 0usize;
+    for v in std::mem::take(pool) {
+        let next = total.saturating_add(v.capacity());
+        if next <= kept {
+            total = next;
+            pool.push(v);
+        } else {
+            out.push(v);
+        }
+    }
+    out
+}
+
+/// `LARP_SNAPSHOT_POOL_CAP=1` (off by default): the snapshot pool keeps
+/// 64 MiB at most instead of 512 MB with the largest buffer always (from
+/// larp frontier RC1, after DelusionFix 1.4.0: the pool's RAM no longer
+/// grows over a long session).
+fn snapshot_pool_capped() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_SNAPSHOT_POOL_CAP").is_some_and(|v| v == "1");
+        tracing::info!(on, "snapshot pool kept to 64 MiB (LARP_SNAPSHOT_POOL_CAP)");
+        on
+    })
+}
+const SNAPSHOT_POOL_CAPPED: usize = 64 << 20;
+
+#[cfg(test)]
+#[test]
+fn the_snapshot_pool_keeps_the_largest_up_to_its_cap() {
+    let mut pool: Vec<Vec<u8>> = [40usize, 30, 20, 1].iter().map(|&mb| Vec::with_capacity(mb << 20)).collect();
+    let out = trim_pool(&mut pool, 64 << 20);
+    let mb = |p: &[Vec<u8>]| p.iter().map(|v| v.capacity() >> 20).collect::<Vec<_>>();
+    assert_eq!((mb(&pool), mb(&out)), (vec![40, 20, 1], vec![30]));
+    let mut pool: Vec<Vec<u8>> = (0..10).map(|_| Vec::with_capacity(1 << 20)).collect();
+    assert_eq!(trim_pool(&mut pool, 64 << 20).len(), 2, "8 buffers at most");
 }
 
 const NOT_WATCHED: u8 = 2;
@@ -1678,6 +1741,18 @@ impl Shadow {
         self.owned
     }
 
+    /// The buffer object whose copy this is (`crate::bufobj`), if it is one.
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    pub(crate) fn uploaded_object(&self) -> Option<&Arc<crate::bufobj::Object>> {
+        self.uploaded.as_ref()
+    }
+
+    /// `asked` bytes at `address`, cut at the copy's end (as [`Shadow::refresh`] does).
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    pub(crate) fn clamp_len(&self, address: u64, asked: u64) -> u64 {
+        asked.min(self.start + self.len - address)
+    }
+
     /// An ask of `list` for `asked` bytes at `address` (by `ask`) of a copy
     /// whose card buffer is the layer's ([`Shadow::only_held`]): nothing to
     /// bring up to date; the copy, and with it its buffer, lives until the
@@ -1782,6 +1857,7 @@ impl Shadow {
             held: Default::default(),
             slab: None,
             card_small: false,
+            shared: None,
         }
     }
 
@@ -1830,6 +1906,7 @@ impl Shadow {
         let counting = crate::copyslab::card_counting();
         let mut card_made = None;
         let mut slab = None;
+        let mut shared = None;
         let buffer = match pooled {
             Some(buffer) => {
                 if counting {
@@ -1845,10 +1922,26 @@ impl Shadow {
                     buffer
                 }
                 None => {
-                    let at = counting.then(std::time::Instant::now);
-                    let buffer = host()?.owned_title_buffer(size, None)?;
-                    card_made = at.map(|at| at.elapsed().as_nanos() as u64);
-                    buffer
+                    // `LARP_OWNED_SLABS=1`: placed with other copies in a heap made already
+                    // (`crate::ownedslab`): microseconds, where a committed buffer of its own is a
+                    // kernel call of 1 to 3 ms on the render thread. A range of such a heap is
+                    // placed once only, so the copy starts zeroed as a committed one does.
+                    let placed = crate::ownedslab::place(size).and_then(|(heap, offset, placed)| {
+                        let buffer = host()?.owned_title_buffer(size, Some((&heap, offset)))?;
+                        crate::poolheap::hold(&buffer, &heap).then_some((buffer, placed))
+                    });
+                    match placed {
+                        Some((buffer, placed)) => {
+                            shared = Some(placed);
+                            buffer
+                        }
+                        None => {
+                            let at = counting.then(std::time::Instant::now);
+                            let buffer = host()?.owned_title_buffer(size, None)?;
+                            card_made = at.map(|at| at.elapsed().as_nanos() as u64);
+                            buffer
+                        }
+                    }
                 }
             },
         };
@@ -1860,6 +1953,7 @@ impl Shadow {
         shadow.window = window;
         shadow.owned = true;
         shadow.slab = slab;
+        shadow.shared = shared;
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         if let Some(ns) = card_made {
             if window {
@@ -1908,7 +2002,8 @@ impl Shadow {
     /// the copies of memory the GPU owns.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
+        let lead = crate::fedlead::lead_lines();
+        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, lead << 16)?;
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -1916,7 +2011,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
-        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
+        shadow.lines = Some(Lines { heap, bytes: size, lead, made: Mutex::new(Vec::new()) });
         Some(shadow)
     }
 
@@ -1964,31 +2059,26 @@ impl Shadow {
             return None;
         }
         let offset = address.checked_sub(self.start)?;
-        let line = 1u64 << 16;
-        // 65,536 mod `element` repeats within `element` lines; line 0 is the
-        // copy's own buffer.
-        let k = (1..element).find(|&k| k * line <= offset && (offset - k * line).is_multiple_of(element))?;
-        let from = k * line;
-        if from >= lines.bytes {
-            return None;
-        }
-        let bytes = lines.bytes - from;
+        // Line 0 is the copy's own buffer; below 0, the lead (`crate::fedlead`).
+        let k = crate::fedlead::line_for(offset, element, lines.bytes, lines.lead)?;
+        let from = k * (1 << 16);
+        let (at, bytes) = ((offset as i64 - from) as u64, (lines.bytes as i64 - from) as u64);
         let mut made = lines.made.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(buffer) = made.iter().find(|m| m.0 == k) {
-            return Some((buffer.1.clone(), offset - from, bytes));
+            return Some((buffer.1.clone(), at, bytes));
         }
-        let buffer = host()?.uav_buffer_from(&lines.heap, from, bytes)?;
+        let buffer = host()?.uav_buffer_from(&lines.heap, ((lines.lead << 16) as i64 + from) as u64, bytes)?;
         crate::host::name(&buffer, || {
-            format!("the title's graphics heap fed in the card's memory from {from:#x}, for typed views on an element")
+            format!("the title's graphics heap fed in the card's memory from line {k}, for typed views on an element")
         });
         tracing::debug!(
-            "fed graphics heap: a buffer of {} MB placed at {from:#x} of its host heap of {} MB for typed buffer views of \
+            "fed graphics heap: a buffer of {} MB placed at line {k} of its host copy of {} MB for typed buffer views of \
              {element}-byte elements on its element grid",
             bytes >> 20,
             lines.bytes >> 20
         );
         made.push((k, buffer.clone()));
-        Some((buffer, offset - from, bytes))
+        Some((buffer, at, bytes))
     }
 
     /// `LARP_COPY_SLABS=verify|1`: a reused card piece's width, which the
@@ -2700,10 +2790,10 @@ impl Shadow {
         }
         // Final ranges there (`crate::finals`): taken once per generation,
         // never asked about; the rest as below.
-        if crate::finals::touches(from, to) {
-            if let Some(bytes) = self.update_final(&outside(from, to, busy.clone())) {
-                return bytes;
-            }
+        if crate::finals::touches(from, to)
+            && let Some(bytes) = self.update_final(&outside(from, to, busy.clone()))
+        {
+            return bytes;
         }
         if !busy.is_empty() {
             // Around ranges shaders are writing: the gaps, each as below
@@ -3313,6 +3403,7 @@ static OPENED: AtomicU64 = AtomicU64::new(0);
 /// `from` to `until` the buffers that start at or below the address are the
 /// same ones in the same order, and those passed over before the holder end
 /// at or below `from`, so they hold no ask that begins there.
+#[allow(clippy::redundant_allocation)] // the Rc counts on this thread alone; the Arc's shared count stays untouched
 struct Kept {
     opened: u64,
     from: u64,
@@ -3327,6 +3418,7 @@ struct Kept {
 /// one line of memory all of them write at every view made and every
 /// address looked up. [`Found::shared`] takes the copy's own count, for
 /// what outlives the ask or leaves the thread.
+#[allow(clippy::redundant_allocation)] // the Rc counts on this thread alone; the Arc's shared count stays untouched
 pub(crate) enum Found {
     Kept(std::rc::Rc<Arc<Shadow>>),
     Shared(Arc<Shadow>),
@@ -3695,6 +3787,19 @@ static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     sends: Vec::new(),
     staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
 });
+
+/// (`LARP_UPLOAD_TRIM`) Gives back spare buffer-upload arenas idle for 5 s
+/// (from larp frontier RC1, after DelusionFix 1.4.0).
+pub(crate) fn trim_uploads(finished: u64, now: u64) {
+    let released = match OWNED_SENDS.try_lock() {
+        Ok(mut sends) => sends.staging.trim(finished, now),
+        Err(_) => return,
+    };
+    if !released.is_empty() {
+        tracing::debug!(arenas = released.len(), "buffer objects: released idle upload arenas");
+    }
+}
+
 /// Whether [`OWNED_SENDS`] may hold any (asked at every submission).
 static OWNED_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -3900,6 +4005,16 @@ fn slab_fill_held(
 /// submission ([`owned_sends`]).
 pub(crate) fn owned_sends_waiting() -> bool {
     OWNED_WAITING.load(Ordering::Acquire)
+}
+
+/// (`LARP_EARLY_COPY_KICK`) The bytes of the uploads waiting that are not
+/// readback objects', not taken.
+pub(crate) fn owned_pending_bytes() -> u64 {
+    if !owned_sends_waiting() {
+        return 0;
+    }
+    let s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    s.sends.iter().filter(|send| send.copy.readback().is_none()).fold(0u64, |acc, send| acc.saturating_add(send.len))
 }
 
 /// The uploads waiting, in the order they were made, taken by submission

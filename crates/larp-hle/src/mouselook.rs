@@ -60,6 +60,18 @@ pub const DEFAULT_SENS: f32 = 0.0015;
 const STALE_US: u64 = 100_000;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// The image of [`BUILD`] even when the look hook is not in (a pad only), for
+/// [`menu_or_paused`] and [`radial_wheel_active`]: a DualSense goes quiet on
+/// menus (StrangerIX).
+static STATE_BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// [`BASE`], else [`STATE_BASE`].
+fn state_base() -> usize {
+    match BASE.load(Ordering::Acquire) {
+        0 => STATE_BASE.load(Ordering::Acquire),
+        b => b,
+    }
+}
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
@@ -96,6 +108,9 @@ pub fn installed() -> bool {
 /// `NativeAim` not off and the image (`blake3_hex`) is [`BUILD`]. Call
 /// before the title runs.
 pub fn install_for(blake3_hex: &str, base: usize) {
+    if blake3_hex == BUILD {
+        STATE_BASE.store(base, Ordering::Release);
+    }
     let Some(aim) = crate::modules::gameinput::aim_settings().or_else(crate::modules::gameinput::direct_aim) else {
         return;
     };
@@ -185,7 +200,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         // the engine clock lies in the image's data.
         unsafe {
             let zoom = |at: usize| (block as *const u8).add(at).cast::<f32>().read_unaligned();
-            let (dh, dp) = look_delta(dx, dy, sens, (zoom(0x30), zoom(0x34)), INVERT_Y.load(Ordering::Relaxed));
+            let zoom = first_person_car(zoom(0x30), zoom(0x34));
+            let (dh, dp) = look_delta(dx, dy, sens, zoom, INVERT_Y.load(Ordering::Relaxed));
             let heading = (block as *mut u8).cast::<f32>();
             let pitch = (block as *mut u8).add(0x04).cast::<f32>();
             let (h, p) = (heading.read_unaligned(), pitch.read_unaligned());
@@ -198,6 +214,21 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             (block as *mut u8).add(0x94).write(1);
         }
     });
+}
+
+/// The look's zoom scales as the turn uses them: the camera's own, but in a vehicle with the
+/// first-person option on (`crate::firstperson`) none below 1, so the car's first-person camera
+/// turns as fast as the camera on foot (Skodar's). The first values seen there are logged once.
+fn first_person_car(heading: f32, pitch: f32) -> (f32, f32) {
+    if !crate::firstperson::on() || crate::vehicle::seat_kind().is_none() {
+        return (heading, pitch);
+    }
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!("mouse aiming: first person in a vehicle: the camera's zoom scales {heading} {pitch}, none below 1 used");
+    }
+    let lift = |z: f32| if z.is_finite() && z < 1.0 { 1.0 } else { z };
+    (lift(heading), lift(pitch))
 }
 
 /// The look block the title's look last filled (0 before its first run), and how often it ran.
@@ -295,6 +326,7 @@ pub fn captured() -> bool {
 /// Captures the mouse (`on`) for the look in `hwnd`, or lets it go: held in
 /// the client area while captured. Called every poll; the counts gathered
 /// while not captured are dropped.
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // `hwnd` is only handed to Win32 as a handle, never dereferenced
 pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
@@ -321,8 +353,30 @@ pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
             return;
         }
         let clip = RECT { left: tl.x + 1, top: tl.y + 1, right: br.x - 1, bottom: br.y - 1 };
+        // `LARP_CLIP_ONCE` (on by default): set only when Windows does not hold this clip already (this runs at
+        // every poll of the title's input; a clip set again each time is a trip into win32k).
+        if clip_once() {
+            let mut now = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            if windows_sys::Win32::UI::WindowsAndMessaging::GetClipCursor(&mut now) != 0
+                && (now.left, now.top, now.right, now.bottom) == (clip.left, clip.top, clip.right, clip.bottom)
+            {
+                return;
+            }
+        }
         ClipCursor(&clip);
     }
+}
+
+/// `LARP_CLIP_ONCE` (on by default since 1.3, `0` sets the clip at every poll as before; larp-frontier
+/// RC6): [`set_captured`] skips the clip Windows already holds.
+fn clip_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| clip_once_of(std::env::var("LARP_CLIP_ONCE").ok().as_deref()))
+}
+
+/// [`clip_once`] for the variable's text: on unless `0` / `off`.
+fn clip_once_of(given: Option<&str>) -> bool {
+    given.map(str::trim).is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
 }
 
 /// A window message for the look: raw input registered for the window the
@@ -353,8 +407,15 @@ fn register_raw(hwnd: *mut std::ffi::c_void) {
     if unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) } == 0 {
         tracing::warn!(error = %std::io::Error::last_os_error(), "mouse aiming: raw mouse input not registered");
     } else {
+        crate::modules::gameinput::raw_registered();
         tracing::info!("mouse aiming: raw mouse input registered on the game window");
     }
+}
+
+/// Raw mouse input is registered again at the next message to a window in front (focus gained, or
+/// raw input gone quiet: `gameinput::kbmwatch`).
+pub fn forget_raw_window() {
+    RAW_WINDOW.store(0, Ordering::Relaxed);
 }
 
 fn raw_input(lparam: isize) {
@@ -378,12 +439,18 @@ fn raw_input(lparam: isize) {
     // SAFETY: a mouse's input.
     let mouse = unsafe { &raw.data.mouse };
     // Relative motion only (a tablet's absolute positions are left out).
-    if mouse.usFlags & MOUSE_MOVE_ABSOLUTE as u16 == 0 {
+    if mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0 {
         RAW_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
         RAW_DY.fetch_add(mouse.lLastY, Ordering::Relaxed);
-        if mouse.lLastX.unsigned_abs() + mouse.lLastY.unsigned_abs() > 2 {
-            MOVED_US.store(now_us(), Ordering::Relaxed);
-        }
+        note_motion(mouse.lLastX, mouse.lLastY);
+    }
+}
+
+/// Relative mouse motion from either keyboard and mouse, for [`moved_lately`] (`controls.ini`'s
+/// counts did not count before 1.3: its mouse alone never turned the prompts to the keyboard's).
+pub fn note_motion(dx: i32, dy: i32) {
+    if dx.unsigned_abs() + dy.unsigned_abs() > 2 {
+        MOVED_US.store(now_us(), Ordering::Relaxed);
     }
 }
 
@@ -455,11 +522,11 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
 
 /// The weapon / equipment / radio wheel shows (and no pause or shop menu).
 pub fn radial_wheel_active() -> bool {
-    let base = BASE.load(Ordering::Acquire);
+    let base = state_base();
     if base == 0 || map_active() {
         return false;
     }
-    // SAFETY: `BASE` is set only for the image of [`BUILD`].
+    // SAFETY: `BASE` and `STATE_BASE` are set only for the image of [`BUILD`].
     unsafe {
         let byte = |rva: usize| *((base + rva) as *const u8);
         if byte(UI_FRONTEND_ACTIVE) != 0
@@ -482,14 +549,14 @@ pub fn radial_wheel_active() -> bool {
 /// pause, no player yet, the pause or shop menu, a modal; `None` in the
 /// world (the weapon wheel included).
 pub fn menu_or_paused() -> Option<&'static str> {
-    let base = BASE.load(Ordering::Acquire);
+    let base = state_base();
     if base == 0 {
         return None;
     }
     if map_active() {
         return Some("map");
     }
-    // SAFETY: `BASE` is set only for the image of [`BUILD`].
+    // SAFETY: `BASE` and `STATE_BASE` are set only for the image of [`BUILD`].
     unsafe {
         let byte = |rva: usize| *((base + rva) as *const u8);
         if byte(UI_FRONTEND_ACTIVE) != 0 {
@@ -1310,6 +1377,14 @@ unsafe fn install_menus(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clip_once_is_on_unless_turned_off() {
+        assert!(clip_once_of(None));
+        assert!(clip_once_of(Some("1")));
+        assert!(!clip_once_of(Some("0 ")));
+        assert!(!clip_once_of(Some("off")));
+    }
 
     #[test]
     fn counts_turn_the_look_linearly() {

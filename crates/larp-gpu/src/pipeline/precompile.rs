@@ -39,6 +39,17 @@ const STAMP: &str = "precompiled.txt";
 /// in place of the console bar: for the launcher's window (`--progress`).
 pub static PROGRESS_LINES: AtomicBool = AtomicBool::new(false);
 
+/// Whether the last whole precompile made every listed pipeline's blob
+/// (its stamp's `mode all`), not the used ones' alone. Read once.
+pub(crate) fn covers_all() -> bool {
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALL.get_or_init(|| {
+        super::blobs::dir()
+            .and_then(|dir| std::fs::read_to_string(dir.join(STAMP)).ok())
+            .is_some_and(|stamp| stamp.lines().any(|l| l.trim() == "mode all"))
+    })
+}
+
 /// What a precompile has to do, by the stamp of the last whole one.
 #[derive(Debug, PartialEq, Eq)]
 enum Need {
@@ -49,13 +60,50 @@ enum Need {
     All,
 }
 
-/// The stamp a precompile of these inputs writes when it ends.
-fn stamp(key: &str, larp: &str, files: &str, folder: &str, listed: usize, used: usize, used_only: bool) -> String {
+/// The stamp a precompile of these inputs writes when it ends: `counts` of
+/// the listed, the used and the quad list's keys.
+fn stamp(key: &str, larp: &str, files: &str, folder: &str, counts: [usize; 3], used_only: bool) -> String {
+    let [listed, used, quad] = counts;
     format!(
-        "translation {key}\nlarp {larp}\nfiles {files}\nblobs {folder}\nlisted {listed}\nused {used}\nmode {}\n",
+        "translation {key}\nlarp {larp}\nfiles {files}\nblobs {folder}\nlisted {listed}\nused {used}\nquad {quad}\nmode {}\n",
         if used_only { "used" } else { "all" }
     )
 }
+
+/// What a pipeline draws to, for its quad mask variant ([`variant_targets`]):
+/// whether it has a mesh stage, and its render targets' formats.
+type Targets = (bool, Vec<i32>);
+
+fn targets_of(shaders: &[(&'static str, String)], g: &super::host::GraphicsState) -> Targets {
+    let n = (g.targets.NumRenderTargets as usize).min(8);
+    (shaders.iter().any(|(stage, _)| *stage == "mesh"), g.targets.RTFormats[..n].iter().map(|f| f.0).collect())
+}
+
+/// The targets whose every pipeline gets its quad mask variant made, of the
+/// listed pipelines' (`None`: compute) and whether a draw asked for a
+/// variant of each: those of [`VARIANT_TARGETS_MIN`] or more asked-for
+/// pipelines, and of one in a hundred of theirs or more. The title asks for
+/// variants for the dithered fades of its world's materials: 359 of the 393
+/// asked for so far draw to the G-buffer's six targets, 5 % of the 6,881
+/// listed mesh pipelines that do; 18 to depth alone, 0.1 % of 16,470.
+/// Of 154 variants new in three sessions, these and the used pipelines'
+/// covered 151 (the used alone 68).
+fn variant_targets<'a>(pipelines: impl Iterator<Item = (Option<&'a Targets>, bool)>) -> HashSet<Targets> {
+    let mut seen: std::collections::HashMap<&Targets, [usize; 2]> = std::collections::HashMap::new();
+    for (targets, asked) in pipelines {
+        if let Some(t) = targets {
+            let n = seen.entry(t).or_default();
+            n[0] += 1;
+            n[1] += usize::from(asked);
+        }
+    }
+    seen.into_iter()
+        .filter(|&(_, [all, asked])| asked >= VARIANT_TARGETS_MIN && asked * 100 >= all)
+        .map(|(t, _)| t.clone())
+        .collect()
+}
+
+const VARIANT_TARGETS_MIN: usize = 10;
 
 /// What to do for stamp `new`, the last whole precompile's being `old`
 /// (`None`: none yet, a first install). Without `if_needed`, everything.
@@ -66,7 +114,7 @@ fn need(old: Option<&str>, new: &str, if_needed: bool) -> Need {
         return Need::Nothing;
     }
     let inputs = |s: &str| -> Vec<String> {
-        s.lines().filter(|l| !["listed ", "used ", "mode "].iter().any(|p| l.starts_with(p))).map(str::to_owned).collect()
+        s.lines().filter(|l| !["listed ", "used ", "quad ", "mode "].iter().any(|p| l.starts_with(p))).map(str::to_owned).collect()
     };
     if inputs(old) == inputs(new) { Need::Pipelines } else { Need::All }
 }
@@ -145,12 +193,15 @@ pub fn pipelines(
     containers: impl FnOnce() -> Vec<Vec<u8>>,
 ) -> Result<Done, String> {
     let began = Instant::now();
+    // Every entry written: a full writer queue (`LARP_BLOB_QUEUE_MB`) is waited on, not passed over.
+    super::blobs::wait_for_room();
     let (key, folder) = key().ok_or("no host device or no cache folder")?;
     let dir = super::blobs::dir().ok_or("no cache folder")?;
     progress("list", 0, 0, 0.0);
     let list = super::created::list();
     let used = super::created::keys(super::created::USED);
-    let stamp = stamp(&key, &larp_build(), files, &folder, list.len(), used.len(), used_only);
+    let with_variant = super::created::keys(super::created::QUAD);
+    let stamp = stamp(&key, &larp_build(), files, &folder, [list.len(), used.len(), with_variant.len()], used_only);
     eprintln!("precompile: translation key {key}\nprecompile: blobs into {}", dir.join(&folder).display());
     let need = need(std::fs::read_to_string(dir.join(STAMP)).ok().as_deref(), &stamp, if_needed);
     if need == Need::Nothing {
@@ -172,19 +223,32 @@ pub fn pipelines(
     let order = ordered(&list, &used, used_only);
     let bytes = super::created::container_bytes();
     let mut stored = super::created::ListedShaders::new(&bytes);
-    let with_variant = super::created::keys(super::created::QUAD);
+    // The quad mask variants: every used graphics pipeline's (as the game's
+    // start makes them), and those of the pipelines that draw to the targets
+    // variants are asked for on ([`variant_targets`]). Only the variants a
+    // draw of some run asked for had a blob before: in play the others were
+    // compiled from scratch at their first ask, a mesh variant up to 14 s in
+    // the driver, other pipelines' loads stalled behind it (2026-12-08).
+    let keys: Vec<String> = list.iter().map(super::created::Listed::key).collect();
+    let targets: Vec<Option<Targets>> = list.iter().map(|l| l.graphics().map(|g| targets_of(&l.shaders, &g))).collect();
+    let wanted = variant_targets(targets.iter().zip(&keys).map(|(t, k)| (t.as_ref(), with_variant.contains(k))));
     let mut todo: Vec<Arc<Pending>> = Vec::new();
+    let mut variants = 0usize;
     for &i in &order {
         let l = &list[i];
         let shaders: Option<Vec<_>> = l.shaders.iter().map(|(stage, hash)| stored.resolve(stage, hash)).collect();
         let Some(shaders) = shaders else { continue };
         let p = Arc::new(Pending::new(shaders, l.graphics()));
-        // As the game's start does: the variants a draw of some run asked for.
-        if p.graphics.is_some() && with_variant.contains(p.key()) {
+        let key = &keys[i];
+        if p.graphics.is_some()
+            && (used.contains(key) || with_variant.contains(key) || targets[i].as_ref().is_some_and(|t| wanted.contains(t)))
+        {
             todo.push(Arc::new(Pending::quad_of(&p)));
+            variants += 1;
         }
         todo.push(p);
     }
+    eprintln!("precompile: {variants} of them quad mask variants ({} asked for in runs so far)", with_variant.len());
     drop(stored);
     drop(bytes);
     let [made0, loaded0, passed0] = counts();
@@ -304,7 +368,7 @@ fn line(what: &str, n: usize, total: usize, rate: f64, left: f64, extra: &str) -
 
 #[cfg(test)]
 mod tests {
-    use super::{Need, line, need, progress_line, stamp};
+    use super::{Need, Targets, line, need, progress_line, stamp, variant_targets};
 
     #[test]
     fn the_progress_line_reads() {
@@ -314,7 +378,7 @@ mod tests {
 
     #[test]
     fn the_stamp_says_what_is_stale() {
-        let s = stamp;
+        let s = |k, l, f, b, listed, used, used_only| stamp(k, l, f, b, [listed, used, 5], used_only);
         let now = s("k1", "9 1", "f1", "blobs-windows-v1-a-d1", 100, 10, false);
         // First install: no stamp yet.
         assert_eq!(need(None, &now, true), Need::All);
@@ -333,12 +397,35 @@ mod tests {
         // New pipelines the last session listed or drew with: the list alone.
         assert_eq!(need(Some(now.as_str()), &s("k1", "9 1", "f1", "blobs-windows-v1-a-d1", 120, 10, false), true), Need::Pipelines);
         assert_eq!(need(Some(now.as_str()), &s("k1", "9 1", "f1", "blobs-windows-v1-a-d1", 100, 12, false), true), Need::Pipelines);
+        // New quad mask variants asked for: the list alone; a stamp from before the variants were
+        // widened (no quad line) too, once.
+        assert_eq!(
+            need(Some(now.as_str()), &stamp("k1", "9 1", "f1", "blobs-windows-v1-a-d1", [100, 10, 6], false), true),
+            Need::Pipelines
+        );
+        assert_eq!(need(Some(now.replace("quad 5\n", "").as_str()), &now, true), Need::Pipelines);
         // All made stands for the used ones; not the other way.
         let used = s("k1", "9 1", "f1", "blobs-windows-v1-a-d1", 100, 10, true);
         assert_eq!(need(Some(now.as_str()), &used, true), Need::Nothing);
         assert_eq!(need(Some(used.as_str()), &now, true), Need::Pipelines);
         // A stamp of the earlier format (no larp, no files line).
         assert_eq!(need(Some("translation k1\nblobs blobs-windows-v1-a-d1\nlisted 100\nused 10\nmode all\n"), &now, true), Need::All);
+    }
+
+    #[test]
+    fn variants_go_to_the_targets_they_are_asked_on() {
+        let gbuffer = (true, vec![29, 28, 28, 28, 34, 28]);
+        let depth = (true, vec![]);
+        let menu = (false, vec![28]);
+        // 12 of 200 G-buffer pipelines asked for (6 %); 12 of 2,000 depth-only ones (0.6 %); 3 of 3 menu ones (under 10).
+        let mut all: Vec<(Option<&Targets>, bool)> = Vec::new();
+        all.extend((0..200).map(|i| (Some(&gbuffer), i < 12)));
+        all.extend((0..2000).map(|i| (Some(&depth), i < 12)));
+        all.extend((0..3).map(|_| (Some(&menu), true)));
+        all.extend((0..50).map(|_| (None, false)));
+        let wanted = variant_targets(all.into_iter());
+        assert_eq!(wanted.len(), 1);
+        assert!(wanted.contains(&gbuffer));
     }
 
     #[test]

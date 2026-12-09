@@ -158,6 +158,10 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     if !allowed {
         problems.push("file type not on the allowlist".to_owned());
     }
+    // The Atlas tables are made from the game's files: built into the program only (LARP_ATLAS_DIR).
+    if name.to_ascii_lowercase().starts_with("atlas-") && ext.as_deref() == Some("txt") {
+        problems.push("an Atlas table (game-derived)".to_owned());
+    }
     if content.len() > MAX_FILE_SIZE {
         problems.push(format!(
             "{} bytes exceeds the {MAX_FILE_SIZE}-byte limit",
@@ -251,6 +255,10 @@ mod tests {
         assert!(
             !check("data.bin", b"hello").is_empty(),
             "extension not allowed"
+        );
+        assert!(
+            !check("x/atlas-cells.txt", b"c 0 0 - -\n").is_empty(),
+            "an Atlas table"
         );
         assert!(
             !check("a.rs", &vec![b'a'; 600 * 1024]).is_empty(),

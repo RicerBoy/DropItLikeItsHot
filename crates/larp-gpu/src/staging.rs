@@ -30,6 +30,20 @@ use crate::host::host;
 
 /// Bytes of an upload arena.
 const ARENA: u64 = 16 << 20;
+/// Spare upload arenas idle this long are given back ([`Staging::trim`]).
+const IDLE_MS: u64 = 5_000;
+
+/// `LARP_UPLOAD_TRIM=1` (off by default): spare upload arenas no upload has
+/// used for 5 s are given back once a second (`crate::host`'s sweep). From
+/// larp frontier RC1 (after DelusionFix 1.4.0).
+pub(crate) fn trim_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_UPLOAD_TRIM").is_some_and(|v| v == "1");
+        tracing::info!(on, "upload arenas idle 5 s given back (LARP_UPLOAD_TRIM)");
+        on
+    })
+}
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 
@@ -45,22 +59,49 @@ pub(crate) struct Piece {
     pub(crate) arena: Option<usize>,
 }
 
+/// Once a second (`crate::host`'s sweep): with `LARP_UPLOAD_TRIM`, the
+/// upload arenas idle for 5 s given back.
+pub(crate) fn sweep(finished: u64, now: u64) {
+    if trim_on() {
+        crate::shadow::trim_uploads(finished, now);
+        crate::heapfeed::trim_uploads(finished, now);
+    }
+}
+
 /// One arena of upload memory.
 struct Arena {
     buffer: ID3D12Resource,
     data: *mut u8,
     /// Bytes cut since it was last (re)started.
     used: u64,
+    usage: Usage,
+}
+
+#[derive(Default)]
+struct Usage {
     /// Pieces cut and not yet taken by a submission.
     waiting: u32,
     /// The highest submission that took a piece of it: it is used again
     /// once that one has finished and nothing waits in it.
     sent_in: u64,
+    /// When [`Staging::trim`] first found it reusable since its last cut.
+    idle_since: Option<u64>,
+}
+
+impl Usage {
+    fn reusable(&self, finished: u64) -> bool {
+        self.waiting == 0 && self.sent_in <= finished
+    }
+
+    fn expired(&mut self, finished: u64, now: u64) -> bool {
+        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
+    }
 }
 
 /// A user's arenas.
 pub(crate) struct Staging {
-    arenas: Vec<Arena>,
+    /// (`None`: given back by [`Staging::trim`]; indices stay, pieces name them.)
+    arenas: Vec<Option<Arena>>,
     /// The arena pieces are cut from now.
     current: Option<usize>,
     /// The name its arenas are given on the host.
@@ -92,18 +133,18 @@ impl Staging {
             return Err(want(true));
         }
         let piece = len.max(1).next_multiple_of(16);
-        if self.current.is_none_or(|i| self.arenas[i].used + piece > ARENA) {
+        if !self.has_room(piece) {
             let finished = crate::host::finished();
             let current = self.current;
             let free = self
                 .arenas
                 .iter()
                 .enumerate()
-                .position(|(i, a)| Some(i) != current && a.waiting == 0 && a.sent_in <= finished);
+                .position(|(i, a)| Some(i) != current && a.as_ref().is_some_and(|a| a.usage.reusable(finished)));
             let Some(i) = free else {
                 return Err(want(false));
             };
-            self.arenas[i].used = 0;
+            self.arenas[i].as_mut().expect("a free arena is there").used = 0;
             self.current = Some(i);
         }
         Ok(self.cut_current(piece))
@@ -127,10 +168,20 @@ impl Staging {
         if len > ARENA_PIECE_MOST {
             return Err(made);
         }
-        self.arenas.push(Arena { buffer: made.buffer, data: made.data, used: 0, waiting: 0, sent_in: 0 });
+        let arena = Some(Arena { buffer: made.buffer, data: made.data, used: 0, usage: Usage::default() });
+        let i = match self.arenas.iter().position(Option::is_none) {
+            Some(i) => {
+                self.arenas[i] = arena;
+                i
+            }
+            None => {
+                self.arenas.push(arena);
+                self.arenas.len() - 1
+            }
+        };
         let piece = len.max(1).next_multiple_of(16);
-        if self.current.is_none_or(|i| self.arenas[i].used + piece > ARENA) {
-            self.current = Some(self.arenas.len() - 1);
+        if !self.has_room(piece) {
+            self.current = Some(i);
         }
         Ok(self.cut_current(piece))
     }
@@ -153,10 +204,11 @@ impl Staging {
     /// room for it.
     fn cut_current(&mut self, piece: u64) -> Piece {
         let i = self.current.expect("an arena with room is current");
-        let a = &mut self.arenas[i];
+        let a = self.arenas[i].as_mut().expect("the current arena is there");
         let at = a.used;
         a.used += piece;
-        a.waiting += 1;
+        a.usage.waiting += 1;
+        a.usage.idle_since = None;
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
         Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
     }
@@ -165,11 +217,45 @@ impl Staging {
     /// submission `number`: the arena is used again once that one has
     /// finished. Nothing for a buffer of its own.
     pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64) {
-        if let Some(i) = arena {
-            let a = &mut self.arenas[i];
-            a.waiting = a.waiting.saturating_sub(1);
-            a.sent_in = a.sent_in.max(number);
+        if let Some(i) = arena
+            && let Some(a) = self.arenas[i].as_mut()
+        {
+            a.usage.waiting = a.usage.waiting.saturating_sub(1);
+            a.usage.sent_in = a.usage.sent_in.max(number);
         }
+    }
+
+    /// (`LARP_HEAPFEED_COALESCE`, after NoneNameDev/SomeRandomGame) Grows the
+    /// last piece cut from `arena`, whose bytes end at `end`, by `len` bytes
+    /// right after them, for the same copy: where they are written. None
+    /// where `arena` is not the current one, a piece was cut after it, or
+    /// there is no room; nothing changed then.
+    pub(crate) fn try_extend(&mut self, arena: usize, end: u64, len: u64) -> Option<*mut u8> {
+        if self.current != Some(arena) {
+            return None;
+        }
+        let a = self.arenas[arena].as_mut()?;
+        a.used = grown(a.used, end, len)?;
+        // SAFETY: `[end, end + len)` lies inside the arena's mapping (`ARENA` bytes, [`grown`]).
+        Some(unsafe { a.data.add(end as usize) })
+    }
+
+    /// Whether the current arena has room for `piece` bytes.
+    fn has_room(&self, piece: u64) -> bool {
+        self.current.is_some_and(|i| self.arenas[i].as_ref().is_some_and(|a| a.used + piece <= ARENA))
+    }
+
+    /// (`LARP_UPLOAD_TRIM`) Takes the spare arenas no upload has used for
+    /// [`IDLE_MS`], all but the current one. The caller drops the returned
+    /// buffers outside its lock.
+    pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
+        let mut released = Vec::new();
+        for (i, slot) in self.arenas.iter_mut().enumerate() {
+            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
+                released.extend(slot.take().map(|a| a.buffer));
+            }
+        }
+        released
     }
 }
 
@@ -204,4 +290,44 @@ pub(crate) struct Made {
     data: *mut u8,
     own: bool,
     len: u64,
+}
+
+/// [`Staging::try_extend`]'s arena use after growing the piece that ends at
+/// `end` by `len`, where the arena's use `used` ends with that piece (its
+/// last 16-byte padding) and it fits.
+fn grown(used: u64, end: u64, len: u64) -> Option<u64> {
+    let after = end.checked_add(len)?.next_multiple_of(16);
+    (len > 0 && used == end.next_multiple_of(16) && after <= ARENA).then_some(after)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_piece_grows_only_at_the_arena_end() {
+        // A piece [32, 40): use padded to 48; 24 bytes more end at 64.
+        assert_eq!(grown(48, 40, 24), Some(64));
+        assert_eq!(grown(48, 48, 8), Some(64));
+        // Another piece was cut after it, or nothing to add.
+        assert_eq!(grown(64, 40, 8), None);
+        assert_eq!(grown(48, 40, 0), None);
+        // Past the arena.
+        assert_eq!(grown(ARENA - 16, ARENA - 20, 24), None);
+        assert_eq!(grown(ARENA - 16, ARENA - 20, 20), Some(ARENA));
+    }
+
+    #[test]
+    fn a_spare_waits_for_every_piece_and_its_last_submission() {
+        let mut usage = Usage { waiting: 1, sent_in: 12, idle_since: None };
+        assert!(!usage.expired(12, 0));
+        assert!(!usage.expired(12, IDLE_MS));
+        usage.waiting = 0;
+        usage.sent_in = 14;
+        assert!(!usage.expired(13, 2 * IDLE_MS));
+        let idle_since = 3 * IDLE_MS;
+        assert!(!usage.expired(14, idle_since));
+        assert!(!usage.expired(14, idle_since + IDLE_MS - 1));
+        assert!(usage.expired(14, idle_since + IDLE_MS));
+    }
 }

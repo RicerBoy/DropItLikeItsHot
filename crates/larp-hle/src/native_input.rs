@@ -262,7 +262,9 @@ fn feed_movement() {
     // SAFETY: plain queries.
     let held = |vk: u32| front && unsafe { GetAsyncKeyState(vk as i32) } < 0;
     let axis = |plus: u32, minus: u32| f32::from(u8::from(held(plus))) - f32::from(u8::from(held(minus)));
-    let values = [axis(right, left), axis(down, up)];
+    let keys = [axis(right, left), axis(down, up)];
+    // No movement key held: the pad's left stick, whose entries these sources took over.
+    let values = if keys != [0.0; 2] { keys } else { crate::native::pad_stick(false) };
     for (n, (&source, value)) in [MOVE_X, MOVE_Y].iter().zip(values).enumerate() {
         let mut state = f32::from_bits(MOVE_STATE[n].load(Ordering::Relaxed));
         if state == value {
@@ -284,6 +286,9 @@ static AXIS_STATE: [AtomicU32; AXIS_MAX] = [const { AtomicU32::new(0) }; AXIS_MA
 /// 22m: per axis source, the right-stick axis it replaced (0 none / left, 1 X, 2 Y): with no key
 /// held, such an axis carries the mouse pointing's value (while pointing is on).
 static AXIS_RIGHT: [AtomicU8; AXIS_MAX] = [const { AtomicU8::new(0) }; AXIS_MAX];
+/// Per axis source, the pad stick axis it took over (0 none; 1 left x, 2 left y, 3 right x,
+/// 4 right y): with no key held it carries that axis of the pad (the last mapping's, if several).
+static AXIS_STICK: [AtomicU8; AXIS_MAX] = [const { AtomicU8::new(0) }; AXIS_MAX];
 /// The mouse pointing's stick values fed last (x, y as the game reads them; 0 when off).
 static POINT_FED: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 
@@ -350,6 +355,11 @@ fn feed_axes() {
         let right = AXIS_RIGHT[n].load(Ordering::Relaxed);
         if value == 0.0 && right != 0 {
             value = f32::from_bits(POINT_FED[usize::from(right - 1)].load(Ordering::Relaxed));
+        }
+        // Still nothing: the pad stick axis this source took over (issue 240).
+        let stick = AXIS_STICK[n].load(Ordering::Relaxed);
+        if value == 0.0 && stick != 0 {
+            value = crate::native::pad_stick(stick > 2)[usize::from(stick + 1) % 2];
         }
         let mut state = f32::from_bits(AXIS_STATE[n].load(Ordering::Relaxed));
         if state == value {
@@ -1085,6 +1095,9 @@ fn patch_seconds(m: u64, entries: &[(u32, u32, u32)], table: &[Native], alloc: e
             if let (Some(axis), LEFT_X | LEFT_Y | RIGHT_X | RIGHT_Y) = (axis, src) {
                 // 22m: right-stick entries too; remember which right axis (mouse pointing
                 // fallback in feed_axes when no key of the axis is held).
+                if let Some(slot) = AXIS_STICK.get(axis.wrapping_sub(AXIS_BASE) as usize) {
+                    slot.store((src - LEFT_X + 1) as u8, Ordering::Relaxed);
+                }
                 if let Some(slot) = AXIS_RIGHT.get(axis.wrapping_sub(AXIS_BASE) as usize) {
                     match src {
                         RIGHT_X => slot.store(1, Ordering::Relaxed),
@@ -1253,6 +1266,9 @@ fn feed_wheel() {
         }
         None => [x, -y],
     };
+    // Outside the wheel and pointing, with the mouse still: the pad's right stick, whose
+    // entries these sources took over (issue 240: the camera's and the menus' right stick).
+    let values = if !held && values == [0.0; 2] { crate::native::pad_stick(true) } else { values };
     // 22m: the pointing position for right-stick axis sources (feed_axes, no key held).
     let point = if pointing { [x, -y] } else { [0.0, 0.0] };
     for (slot, v) in POINT_FED.iter().zip(point) {

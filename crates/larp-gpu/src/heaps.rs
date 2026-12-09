@@ -83,6 +83,11 @@ impl Kind {
     fn place(self) -> crate::hostmem::Place {
         if self == Kind::Card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
     }
+
+    /// Its heaps' residency tier (`LARP_RESIDENCY_PRIORITY`).
+    fn residency(self) -> crate::residency::Priority {
+        if self == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low }
+    }
 }
 
 struct Heap {
@@ -217,6 +222,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     };
     crate::made::at("heap of placed buffers", HEAP);
     crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::residency::set_heap(device, &heap, kind.residency());
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut free = BTreeMap::new();
     if HEAP > len {
@@ -931,6 +937,7 @@ fn ahead_make(kind: Kind) -> bool {
     ahead_add(kind, A_AHEAD + 1, began.elapsed().as_nanos() as u64);
     crate::made::at("heap of placed buffers", HEAP);
     crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::residency::set_heap(&host.device, &heap, kind.residency());
     crate::host::name(&heap, || "a heap of placed buffers (made ahead)".into());
     let mut free = BTreeMap::new();
     free.insert(0, HEAP);
@@ -978,6 +985,7 @@ fn upload_prestock() {
         PRESTOCK_NS.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         crate::made::at("heap of placed buffers", HEAP);
         crate::hostmem::heap_of_pieces(Kind::Upload.place(), HEAP);
+        crate::residency::set_heap(&host.device, &heap, Kind::Upload.residency());
         crate::host::name(&heap, || "a heap of placed buffers (upload, stocked at start)".into());
         let mut free = BTreeMap::new();
         free.insert(0, HEAP);

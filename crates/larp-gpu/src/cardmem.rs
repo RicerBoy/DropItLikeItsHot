@@ -433,11 +433,31 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
+    if place_atomic() {
+        return place_counted(f.used, f.budget / 10 * 8, bytes);
+    }
     let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
     may
+}
+
+/// `LARP_PLACE_ATOMIC=1` (off; after LarpCeption f23fa82, from NoxVI):
+/// [`may_place`]'s check and its count of what it allowed are one step, so
+/// threads making copies at once cannot each pass the check on the same
+/// count and together go past four fifths of the budget.
+fn place_atomic() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PLACE_ATOMIC").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// With [`place_atomic`]: whether `bytes` more stay within `limit` with `used`
+/// and what was allowed since the look, counted if so.
+fn place_counted(used: u64, limit: u64, bytes: u64) -> bool {
+    PLACED_SINCE
+        .fetch_update(Relaxed, Relaxed, |since| (used + since + bytes <= limit).then_some(since + bytes))
+        .is_ok()
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
