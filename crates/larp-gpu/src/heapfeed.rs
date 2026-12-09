@@ -56,7 +56,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-use crate::host::{CopyClass, CopyUp};
+use crate::host::{CopyClass, CopyRef};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
 
@@ -195,6 +195,9 @@ pub(crate) struct Queued {
     pub(crate) arena: Option<usize>,
     pub(crate) at: u64,
     pub(crate) len: u64,
+    /// Number of [`Staging`] arena cuts coalesced into this copy, so
+    /// [`Staging::taken`] decrements `waiting` once per cut (eyyun, larpcity #1602).
+    pub(super) pieces: u32,
 }
 
 /// The card buffer and what it is of.
@@ -321,6 +324,60 @@ fn take(src: usize, dst: *mut u8, len: usize) {
     }
 }
 
+/// Whether a consecutive queued copy `(arena, offset, at, len)` from the same
+/// staging arena buffer can be coalesced into the previous entry without introducing
+/// any gap (eyyun, larpcity #1602).
+#[inline]
+fn can_coalesce_span(
+    prev_arena: Option<usize>,
+    prev_offset: u64,
+    prev_at: u64,
+    prev_len: u64,
+    prev_pieces: u32,
+    arena: Option<usize>,
+    offset: u64,
+    at: u64,
+    len: u64,
+) -> Option<u64> {
+    if arena.is_some()
+        && prev_arena == arena
+        && prev_offset.checked_add(prev_len) == Some(offset)
+        && prev_at.checked_add(prev_len) == Some(at)
+        && prev_pieces < u32::MAX
+    {
+        prev_len.checked_add(len)
+    } else {
+        None
+    }
+}
+
+/// Appends a queued copy, coalescing with the previous entry when both come from
+/// the same staging arena and touch contiguously in upload offset and card-buffer
+/// destination (eyyun, larpcity #1602).
+pub(super) fn push_queued(
+    queued: &mut Vec<Queued>,
+    buffer: ID3D12Resource,
+    offset: u64,
+    arena: Option<usize>,
+    at: u64,
+    len: u64,
+) {
+    if let Some(prev) = queued.last_mut()
+        && prev.buffer == buffer
+        && let Some(merged_len) =
+            can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len)
+    {
+        prev.len = merged_len;
+        prev.pieces += 1;
+        return;
+    }
+    let was_empty = queued.is_empty();
+    queued.push(Queued { buffer, offset, arena, at, len, pieces: 1 });
+    if was_empty {
+        QUEUED.store(true, Ordering::Release);
+    }
+}
+
 impl Feed {
     /// Title bytes `[from, to)` of the heap into upload memory, and their
     /// copy queued, in this one section of the feed's lock. `made`: upload
@@ -340,13 +397,11 @@ impl Feed {
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
-            QUEUED.store(true, Ordering::Release);
+            push_queued(&mut self.queued, buffer, offset, arena, (from - start) as u64, len);
             return Ok(());
         }
         take(from, data, to - from);
-        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
-        QUEUED.store(true, Ordering::Release);
+        push_queued(&mut self.queued, buffer, offset, arena, (from - start) as u64, len);
         Ok(())
     }
 }
@@ -426,9 +481,10 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
 }
 
 /// The fed heap, if it holds title memory `[start, start + len)`: another
-/// title buffer inside the heap's shares its copy.
+/// title buffer inside the heap's shares its copy. Lock-free via [`FED`] and
+/// [`RANGE`] (eyyun, larpcity #1602).
 pub(crate) fn holding(start: u64, len: u64) -> Option<Arc<Shadow>> {
-    holds(start, len).then(|| feed().heap.as_ref().map(|h| h.shadow.clone())).flatten()
+    holds(start, len).then(|| FED.get().cloned()).flatten()
 }
 
 /// Whether title memory `[at, at + len)` lies in the fed heap (two loads).
@@ -451,22 +507,107 @@ pub(crate) fn copy_holding(at: u64, len: u64) -> Option<&'static Arc<Shadow>> {
 }
 
 /// The card buffer, with the title range it is of (start, bytes), once it
-/// is made.
+/// is made. Lock-free: `fill` initializes [`FED`] and `RANGE[0]` before
+/// releasing `RANGE[1]` (eyyun, larpcity #1602).
 pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
-    let feed = feed();
-    let heap = feed.heap.as_ref()?;
-    Some((heap.shadow.buffer.clone(), heap.start as u64, (heap.end - heap.start) as u64))
+    let end = RANGE[1].load(Ordering::Acquire);
+    if end == 0 {
+        return None;
+    }
+    let start = RANGE[0].load(Ordering::Acquire);
+    let fed = FED.get()?;
+    Some((fed.buffer.clone(), start, end - start))
+}
+
+const OUTSIDE_INLINE: usize = 4;
+
+/// Stack-first storage for the disjoint pieces returned by [`outside`]
+/// (eyyun, larpcity #1602).
+pub(super) struct OutsidePieces {
+    inline: [(usize, usize); OUTSIDE_INLINE],
+    inline_len: usize,
+    spilled: Vec<(usize, usize)>,
+}
+
+impl OutsidePieces {
+    #[inline]
+    fn new() -> Self {
+        Self { inline: [(0, 0); OUTSIDE_INLINE], inline_len: 0, spilled: Vec::new() }
+    }
+
+    #[inline]
+    fn push(&mut self, piece: (usize, usize)) {
+        if self.inline_len < OUTSIDE_INLINE {
+            self.inline[self.inline_len] = piece;
+            self.inline_len += 1;
+        } else {
+            self.spilled.push(piece);
+        }
+    }
+}
+
+pub(super) struct OutsideIntoIter {
+    inline: [(usize, usize); OUTSIDE_INLINE],
+    inline_idx: usize,
+    inline_len: usize,
+    spilled: std::vec::IntoIter<(usize, usize)>,
+}
+
+impl Iterator for OutsideIntoIter {
+    type Item = (usize, usize);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.inline_idx < self.inline_len {
+            let item = self.inline[self.inline_idx];
+            self.inline_idx += 1;
+            Some(item)
+        } else {
+            self.spilled.next()
+        }
+    }
+}
+
+impl IntoIterator for OutsidePieces {
+    type Item = (usize, usize);
+    type IntoIter = OutsideIntoIter;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        OutsideIntoIter {
+            inline: self.inline,
+            inline_idx: 0,
+            inline_len: self.inline_len,
+            spilled: self.spilled.into_iter(),
+        }
+    }
 }
 
 /// `[from, to)` without the ranges in `skip` (sorted and apart), in order.
-fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
+fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
+    let mut out = OutsidePieces::new();
+    if from >= to {
+        return out;
+    }
+    if skip.is_empty() || to <= skip[0].0 || from >= skip[skip.len() - 1].1 {
+        out.push((from, to));
+        return out;
+    }
     let mut at = from;
-    for &(a, b) in skip.iter().filter(|&&(a, b)| a < to && b > from) {
+    for &(a, b) in skip {
+        if b <= at {
+            continue;
+        }
+        if a >= to {
+            break;
+        }
         if a > at {
             out.push((at, a));
         }
         at = at.max(b);
+        if at >= to {
+            break;
+        }
     }
     if at < to {
         out.push((at, to));
@@ -1622,16 +1763,18 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
         QUEUED.store(false, Ordering::Release);
         let mut queued = std::mem::take(&mut feed.queued);
         for q in &queued {
-            feed.staging.taken(q.arena, number);
+            for _ in 0..q.pieces {
+                feed.staging.taken(q.arena, number);
+            }
         }
         // After the feed's own (the first fill), under its lock.
         lanes::drain(&mut queued, number);
+        if queued.is_empty() {
+            return None;
+        }
         let heap = feed.heap.as_ref()?;
         (queued, heap.shadow.buffer.clone())
     };
-    if queued.is_empty() {
-        return None;
-    }
     if crate::cardzones::times() {
         lie(&queued);
     }
@@ -1639,7 +1782,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 }
 
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
-/// to the copy queue (`Host::copy_send`), in the order queued, the staging
+/// to the copy queue (`Host::copy_send_refs`), in the order queued, the staging
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
@@ -1648,41 +1791,42 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         QUEUED.store(false, Ordering::Release);
         let mut queued = std::mem::take(&mut feed.queued);
         for q in &queued {
-            feed.staging.taken(q.arena, number);
+            for _ in 0..q.pieces {
+                feed.staging.taken(q.arena, number);
+            }
         }
         // After the feed's own (the first fill), under its lock.
         lanes::drain(&mut queued, number);
+        if queued.is_empty() {
+            return;
+        }
         let Some(heap) = &feed.heap else { return };
         (queued, heap.shadow.buffer.clone())
     };
-    if queued.is_empty() {
-        return;
-    }
     if crate::cardzones::times() {
         lie(&queued);
     }
-    // Coalesce consecutive contiguous copies sharing the same upload buffer
-    // into a single CopyBufferRegion (ported from gamingwithhomie #1602).
-    let mut copies: Vec<CopyUp> = Vec::with_capacity(queued.len());
+    // Borrowed CopyRefs avoid per-copy COM AddRef/Release in `send()` (eyyun, larpcity #1602).
+    let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(queued.len());
     for q in &queued {
         if let Some(prev) = copies.last_mut()
-            && prev.from == q.buffer
+            && *prev.from == q.buffer
             && prev.offset + prev.len == q.offset
             && prev.at + prev.len == q.at
         {
             prev.len += q.len;
             continue;
         }
-        copies.push(CopyUp {
+        copies.push(CopyRef {
             class: CopyClass::Heap,
-            to: buffer.clone(),
-            from: q.buffer.clone(),
+            to: &buffer,
+            from: &q.buffer,
             offset: q.offset,
             at: q.at,
             len: q.len,
         });
     }
-    host.copy_send(number, &copies);
+    host.copy_send_refs(number, &copies);
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
     for q in queued {

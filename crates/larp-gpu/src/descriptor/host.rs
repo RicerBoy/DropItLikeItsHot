@@ -1436,25 +1436,12 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.dynamic_base) else {
             return;
         };
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
+        let old = give_back(&self.next, &self.kept, self.dynamic_base, self.dynamic, at, n, |given| {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
-        }
-        drop(guard);
-        // A list's slots keep nothing (the list holds what they show): what
-        // another user of the slots kept goes here, not when the slot is
-        // next written.
-        let from = (self.dynamic_base + at) as usize;
-        let to = from + end.saturating_sub(at as usize);
-        for slot in self.kept.get(from..to).into_iter().flatten() {
-            let old = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(old) = old {
-                crate::host::retire(old);
-            }
+        });
+        for old in old {
+            crate::host::retire(old);
         }
     }
 
@@ -1504,7 +1491,13 @@ impl HostHeap {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
-        let kept = make(view, self.cpu(index));
+        // A sampler's record in a view heap is never made (`sampler_in_views`):
+        // the neutral/null-view path below covers it (#3196, SnakeD/staticman256).
+        let kept = if !self.sampler && sampler_in_views(view, "a slot made for a list") {
+            None
+        } else {
+            make(view, self.cpu(index))
+        };
         if kept.is_none() {
             // Plain 2D: `Host`'s `'static` grey texture, which lists need not hold.
             let _ = neutral_for(view, self.cpu(index));
@@ -2004,6 +1997,8 @@ impl HostHeap {
                     (Some(_), None) => {}
                 }
                 event.map(|(kept, _)| (kept, 0))
+            } else if !self.sampler && sampler_in_views(&view, "a title slot mirrored") {
+                None
             } else {
                 make(&view, self.cpu(index))
             };
@@ -3277,6 +3272,25 @@ fn constant_bytes(size: u32) -> u32 {
     size.min(LARGEST).next_multiple_of(256)
 }
 
+/// A sampler's record in a heap of views: the title's view heap lies in
+/// its frame allocator memory, so a slot can hold a sampler record left
+/// from earlier use. D3D12 allows `CreateSampler` only in a sampler heap;
+/// on AMD (RX 9070 XT) it writes over a CPU descriptor entry in a
+/// GPU-invisible heap, and the later copy faults. A sampler is never read
+/// through a view-heap slot, so give a null view there instead.
+/// Ported from ReVIctory c8e29fa (staticman256 / SnakeD, #3196).
+fn sampler_in_views(view: &View, place: &'static str) -> bool {
+    if !matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
+        return false;
+    }
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seen = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if seen <= 16 || seen.is_power_of_two() {
+        tracing::warn!(seen, place, "a sampler's record in a heap of views: a null view there instead");
+    }
+    true
+}
+
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, and for a raw buffer view the bytes by which it begins before
 /// the title's view (`raw_window`; 0 for any other view), which the slot's
@@ -3987,6 +4001,49 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     crate::shows::wrote(at, None, "null");
 }
 
+/// Marks the dynamic slots `at..at + n` (from `base` on in `kept`) free
+/// and returns what they kept, for the caller to retire; `given` is told,
+/// under `next`'s lock, how many of them were taken (#1735, HyDRAdmt).
+///
+/// A list's slots keep nothing (the list holds what they show): what
+/// another user of the slots kept goes here, not when the slot is next
+/// written. It is taken while the slots still read taken and `next` is
+/// held: once they read free, another taker may get them and keep its own
+/// resources there, which a later take here would retire from under it.
+/// Only slots that were taken are emptied.
+fn give_back<T>(
+    next: &Mutex<(u32, Vec<bool>)>,
+    kept: &[Mutex<Option<T>>],
+    base: u32,
+    dynamic: u32,
+    at: u32,
+    n: u32,
+    given: impl FnOnce(u32),
+) -> Vec<T> {
+    let mut old = Vec::new();
+    let mut guard = next.lock().unwrap_or_else(|e| e.into_inner());
+    let end = at.saturating_add(n).min(dynamic) as usize;
+    if let Some(slots) = guard.1.get_mut(at as usize..end) {
+        let mut count = 0;
+        for (i, taken) in slots.iter_mut().enumerate() {
+            if !*taken {
+                continue;
+            }
+            count += 1;
+            let index = (base as usize).saturating_add(at as usize + i);
+            if let Some(slot) = kept.get(index)
+                && let Some(resource) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+            {
+                old.push(resource);
+            }
+            *taken = false;
+        }
+        given(count);
+    }
+    drop(guard);
+    old
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4140,5 +4197,85 @@ mod tests {
             readback.Unmap(0, None);
             assert_eq!(texel, [0x80; 4]);
         }
+    }
+
+    /// A slot given back and taken again at once keeps what its new taker
+    /// put there: the release takes the old resource before the slot reads
+    /// free, never the new one after (#1735, HyDRAdmt).
+    #[test]
+    fn a_released_slot_taken_again_keeps_the_new_takers_resource() {
+        use std::sync::{Arc, Barrier};
+        const ROUNDS: usize = 20_000;
+        let next = Arc::new(Mutex::new((0u32, vec![true])));
+        let kept: Arc<Vec<Mutex<Option<usize>>>> = Arc::new(vec![Mutex::new(None)]);
+        let barrier = Arc::new(Barrier::new(2));
+        let releaser = {
+            let (next, kept, barrier) = (Arc::clone(&next), Arc::clone(&kept), Arc::clone(&barrier));
+            std::thread::spawn(move || {
+                let mut retired = Vec::new();
+                for round in 0..ROUNDS {
+                    *kept[0].lock().unwrap() = Some(2 * round);
+                    next.lock().unwrap().1[0] = true;
+                    barrier.wait();
+                    let mut count = 0;
+                    retired.extend(give_back(&next, &kept, 0, 1, 0, 1, |given| count = given));
+                    assert_eq!(count, 1);
+                    barrier.wait();
+                    barrier.wait();
+                }
+                retired
+            })
+        };
+        let mut lost = 0;
+        for round in 0..ROUNDS {
+            barrier.wait();
+            loop {
+                let mut guard = next.lock().unwrap();
+                if !guard.1[0] {
+                    guard.1[0] = true;
+                    break;
+                }
+                drop(guard);
+                std::hint::spin_loop();
+            }
+            let old = kept[0].lock().unwrap().replace(2 * round + 1);
+            assert_ne!(old, Some(2 * round + 1));
+            barrier.wait();
+            if *kept[0].lock().unwrap() != Some(2 * round + 1) {
+                lost += 1;
+            }
+            barrier.wait();
+        }
+        let retired = releaser.join().unwrap();
+        assert_eq!(lost, 0, "the new taker's resource was taken from it");
+        assert!(retired.iter().all(|r| r % 2 == 0), "a new taker's resource was retired");
+        assert!(retired.len() <= ROUNDS);
+    }
+
+    /// Only slots that were taken are emptied and counted, and a range past
+    /// the dynamic slots or one that overflows is cut where they end (#1735).
+    #[test]
+    fn give_back_counts_and_empties_only_taken_slots() {
+        let next = Mutex::new((0u32, vec![true, false, true, true]));
+        let kept: Vec<Mutex<Option<u32>>> = (0..6).map(|i| Mutex::new(Some(i))).collect();
+        let mut count = 0;
+        let old = give_back(&next, &kept, 2, 4, 0, 3, |given| count = given);
+        assert_eq!((count, old), (2, vec![2, 4]));
+        assert_eq!(*kept[3].lock().unwrap(), Some(3), "a free slot keeps what it had");
+        assert_eq!(next.lock().unwrap().1, [false, false, false, true]);
+        let old = give_back(&next, &kept, 2, 4, 3, u32::MAX, |given| count = given);
+        assert_eq!((count, old), (1, vec![5]));
+        let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
+        assert!(old.is_empty());
+    }
+
+    /// Only a sampler's records are taken for one in a heap of views (#3196).
+    #[test]
+    fn only_sampler_records_are_samplers_in_a_heap_of_views() {
+        assert!(sampler_in_views(&View::Sampler([0; 13]), "test"));
+        assert!(sampler_in_views(&View::ConsoleSampler([0; 27]), "test"));
+        assert!(!sampler_in_views(&View::Constant(0, 256), "test"));
+        assert!(!sampler_in_views(&View::Shader(0, None), "test"));
+        assert!(!sampler_in_views(&View::Unordered(0, 0, None), "test"));
     }
 }

@@ -194,7 +194,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint total_cost = 0;
         for (uint j = 0; j < n; j++) {
             uint c = costs[j];
-            total_cost = (c >= BUDGET || BUDGET - total_cost < c) ? (BUDGET + 1u) : (total_cost + c);
+            if (c > BUDGET - total_cost) {
+                total_cost = BUDGET + 1u;
+                break;
+            }
+            total_cost += c;
         }
         if (total_cost == 0) {
             group_all_fit = 1u;

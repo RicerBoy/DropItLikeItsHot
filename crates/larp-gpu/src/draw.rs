@@ -338,6 +338,25 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     for heap in &heaps {
         assert!(!list.kept_for_test(heap.host().unwrap().strides_buffer().unwrap()));
     }
+    let host_pointers: Vec<usize> = heaps
+        .iter()
+        .map(|heap| std::ptr::from_ref(heap.host().unwrap()) as usize)
+        .collect();
+    {
+        let mut guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+        let picks = guard.get_or_insert_with(Default::default);
+        for &at in &host_pointers {
+            picks.entry(at).or_insert_with(Picks::default);
+        }
+    }
+    drop(heaps);
+    let guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+    for &at in &host_pointers {
+        assert!(
+            !guard.as_ref().is_some_and(|picks| picks.contains_key(&at)),
+            "a destroyed heap's picks must go"
+        );
+    }
 }
 
 /// What one title list has set, and what its host list was last given.
@@ -1665,6 +1684,33 @@ struct Span {
     to: std::collections::BTreeMap<u64, u32>,
 }
 
+/// Per host view heap: what each slot's buffer view reads, kept from pass to
+/// pass ([`Picks`]). A heap's entry is dropped with the heap
+/// ([`forget_heap`]) (#1836, RedactedMule/Bad3r). Without that, entries for
+/// destroyed heaps outlive them for the run, and a recycled `HostHeap`
+/// address would reuse stale passes, slots, spans and copies.
+static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> =
+    std::sync::Mutex::new(None);
+
+/// Drops the per-heap buffer-view cache when a title descriptor heap's
+/// `HostHeap` is destroyed (`crate::descriptor::Heap::drop`).
+pub(crate) fn forget_heap(host: &crate::descriptor::host::HostHeap) {
+    forget_heap_at(std::ptr::from_ref(host) as usize);
+}
+
+/// [`forget_heap`] by the address `heap_buffers` keys `Picks` by.
+fn forget_heap_at(host_ptr: usize) {
+    // Take the entry out under the lock and drop it after: a large view
+    // heap's `Picks` holds tens of thousands of entries and `Arc<Shadow>`s,
+    // and every recording thread passes through this mutex.
+    let gone = HEAP_PICKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|kept| kept.remove(&host_ptr));
+    drop(gone);
+}
+
 impl Picks {
     fn take(&mut self, slot: u32) -> Option<Picked> {
         let was = self.slots.remove(&slot)?;
@@ -2209,8 +2255,15 @@ impl State {
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
+        if self.topology_set && self.topology == topology {
+            return;
+        }
         self.topology = topology;
         self.topology_set = true;
+        self.emit_topology(list, topology);
+    }
+
+    fn emit_topology(&self, list: &HostList, topology: u32) {
         let host = match topology {
             RECTANGLES => 4,
             TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
@@ -2552,36 +2605,71 @@ impl State {
     }
 
     /// Viewports, scissors, the blend factor and the stencil reference: set
-    /// on the host list at once, and kept for [`State::replay`].
+    /// on the host list at once (bitwise-deduplicated per larpcity #1557),
+    /// and kept for [`State::replay`].
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+        if !viewports.is_empty()
+            && self.viewports.len() == viewports.len()
+            && self.viewports.iter().zip(viewports).all(|(a, b)| {
+                a.TopLeftX.to_bits() == b.TopLeftX.to_bits()
+                    && a.TopLeftY.to_bits() == b.TopLeftY.to_bits()
+                    && a.Width.to_bits() == b.Width.to_bits()
+                    && a.Height.to_bits() == b.Height.to_bits()
+                    && a.MinDepth.to_bits() == b.MinDepth.to_bits()
+                    && a.MaxDepth.to_bits() == b.MaxDepth.to_bits()
+            })
+        {
+            return;
+        }
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
         crate::draw::viewports(list, viewports);
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+        if !rects.is_empty() && self.scissors.as_slice() == rects {
+            return;
+        }
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
         crate::draw::scissors(list, rects);
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
+        if let Some(f) = factor
+            && let Some(prev) = self.blend
+            && prev.iter().zip(f).all(|(a, b)| a.to_bits() == b.to_bits())
+        {
+            return;
+        }
         self.blend = factor.copied();
         crate::draw::blend_factor(list, factor);
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+        if self.stencil == Some(reference) {
+            return;
+        }
         self.stencil = Some(reference);
         crate::draw::stencil_ref(list, reference);
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
+        if let Some([pmin, pmax]) = self.depth_bounds
+            && pmin.to_bits() == min.to_bits()
+            && pmax.to_bits() == max.to_bits()
+        {
+            return;
+        }
         self.depth_bounds = Some([min, max]);
         crate::draw::depth_bounds(list, min, max);
     }
 
     pub(crate) fn set_shading_rate(&mut self, list: &HostList, base_rate: u32, combiners: Option<[u32; 2]>) {
         if !crate::vrs::active() {
+            return;
+        }
+        if self.vrs_rate == Some((base_rate, combiners)) {
             return;
         }
         self.vrs_rate = Some((base_rate, combiners));
@@ -2692,7 +2780,7 @@ impl State {
         self.input_vertex = None;
         self.input_index = None;
         if self.topology_set {
-            self.set_topology(list, self.topology);
+            self.emit_topology(list, self.topology);
         }
         if self.targets_set {
             self.targets_viewed(list);
@@ -2706,8 +2794,7 @@ impl State {
             crate::draw::viewports(list, &self.viewports);
         }
         if !self.scissors.is_empty() {
-            let rects = std::mem::take(&mut self.scissors);
-            self.set_scissors(list, &rects);
+            crate::draw::scissors(list, &self.scissors);
         }
         if let Some(factor) = self.blend {
             crate::draw::blend_factor(list, Some(&factor));
@@ -3636,8 +3723,7 @@ impl State {
         // copies of its memory changed (`descriptor::stage::changes_in`).
         // At a heap's first pass, and after more releases or changes than
         // their logs keep, it looks at all of them.
-        static KEPT: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> = std::sync::Mutex::new(None);
-        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
         let picks = kept
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
@@ -4895,32 +4981,31 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = self.prepare_for(list, false, true)
-            && match list.list.cast::<ID3D12GraphicsCommandList6>() {
-                Ok(l6) => {
-                    #[cfg(feature = "diagnostics")]
-                    list.note_op(|| self.op_text(format!("mesh {x}"), false));
-                    #[cfg(not(feature = "diagnostics"))]
-                    list.note_program(|| self.program_text("mesh"));
-                    #[cfg(feature = "diagnostics")]
-                    self.draw_bytes(list, None);
-                    #[cfg(feature = "diagnostics")]
-                    let cells = self.cells_before(list);
-                    #[cfg(feature = "diagnostics")]
-                    let recorded = self.record_before(list, false, || format!("mesh {x}"));
-                    // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x, 1, 1) };
-                    #[cfg(feature = "diagnostics")]
-                    crate::passrec::after(list, recorded);
-                    #[cfg(feature = "diagnostics")]
-                    self.cells_after(list, cells);
-                    #[cfg(feature = "diagnostics")]
-                    self.note_views(list, false, None);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
-                    true
-                }
-                Err(_) => false,
-            };
+        let ran = if self.prepare_for(list, false, true) {
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| self.op_text(format!("mesh {x}"), false));
+            #[cfg(not(feature = "diagnostics"))]
+            list.note_program(|| self.program_text("mesh"));
+            #[cfg(feature = "diagnostics")]
+            self.draw_bytes(list, None);
+            #[cfg(feature = "diagnostics")]
+            let cells = self.cells_before(list);
+            #[cfg(feature = "diagnostics")]
+            let recorded = self.record_before(list, false, || format!("mesh {x}"));
+            // SAFETY: an open list with everything set; `list7` inherits `ID3D12GraphicsCommandList6`
+            // so no per-draw COM QueryInterface is needed.
+            unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            #[cfg(feature = "diagnostics")]
+            crate::passrec::after(list, recorded);
+            #[cfg(feature = "diagnostics")]
+            self.cells_after(list, cells);
+            #[cfg(feature = "diagnostics")]
+            self.note_views(list, false, None);
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            false
+        };
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -7499,10 +7584,34 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         format!("DEPTH BOUNDS {min}..{max}")
     });
-    if crate::host::host().is_some_and(|h| h.depth_bounds())
-        && let Ok(l1) = list.list.cast::<ID3D12GraphicsCommandList1>()
-    {
-        // SAFETY: an open list on a device that supports depth bounds.
-        unsafe { l1.OMSetDepthBounds(min, max) };
+    if crate::host::host().is_some_and(|h| h.depth_bounds()) {
+        // SAFETY: an open list on a device that supports depth bounds;
+        // `list7` inherits `ID3D12GraphicsCommandList1` so no per-call QI is needed (#1557).
+        unsafe { list.list7.OMSetDepthBounds(min, max) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forgetting_a_heap_drops_only_that_heaps_picks() {
+        let (gone, kept) = (usize::MAX - 1, usize::MAX - 2);
+        {
+            let mut guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+            let picks = guard.get_or_insert_with(Default::default);
+            picks.insert(gone, Picks::default());
+            picks.insert(kept, Picks::default());
+        }
+
+        forget_heap_at(gone);
+
+        let guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+        let picks = guard.as_ref().expect("the cache is made");
+        assert!(!picks.contains_key(&gone), "the destroyed heap's picks must go");
+        assert!(picks.contains_key(&kept), "another heap's picks must stay");
+        drop(guard);
+        forget_heap_at(kept);
     }
 }

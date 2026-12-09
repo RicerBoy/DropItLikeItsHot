@@ -24,7 +24,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use super::{DROPPED, Event, HELD_US, QUEUED, Queued, RANGE, REFUSED, count, outside};
+use super::{DROPPED, Event, HELD_US, Queued, RANGE, REFUSED, count, outside, push_queued};
 use crate::staging::{Made, Piece, Staging, Want};
 
 /// Bytes of a stripe: the heap's title range is cut into stripes of this
@@ -162,8 +162,7 @@ impl Store for Up {
         let len = (to - from) as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         super::take(from, data, to - from);
-        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
-        QUEUED.store(true, Ordering::Release);
+        push_queued(&mut self.queued, buffer, offset, arena, (from - start) as u64, len);
         Ok(())
     }
 }
@@ -246,7 +245,9 @@ pub(super) fn drain(queued: &mut Vec<Queued>, number: u64) {
         let mut lane = lock(lane);
         let Up { queued: theirs, staging } = &mut lane.store;
         for q in theirs.iter() {
-            staging.taken(q.arena, number);
+            for _ in 0..q.pieces {
+                staging.taken(q.arena, number);
+            }
         }
         queued.append(theirs);
     }
@@ -433,7 +434,7 @@ mod tests {
             }
             let from = rng.below(4000);
             let to = from + rng.below(1500);
-            let rest = outside(from, to, &joined);
+            let rest: Vec<(usize, usize)> = outside(from, to, &joined).into_iter().collect();
             let mut last = from;
             for &(a, b) in &rest {
                 assert!(a >= last && a < b && b <= to);

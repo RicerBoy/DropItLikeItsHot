@@ -508,6 +508,8 @@ impl Module {
             Op::Cast(Cast::ZExt, x) => self.int_bits(self.type_of(*x)).map_or(ANY, |bits| ub(*x).min(mask(bits))),
             Op::Call(f, args) if self.funcs[*f as usize].name.starts_with("dx.op.") => {
                 match args.first().and_then(|a| k(*a)) {
+                    // UMax(a, b)
+                    Some(39) if args.len() == 3 => ub(args[1]).max(ub(args[2])),
                     // UMin(a, b)
                     Some(40) if args.len() == 3 => ub(args[1]).min(ub(args[2])),
                     // Ubfe(width, offset, value): the width taken mod 32, 0 giving 0
@@ -580,13 +582,6 @@ impl Module {
                         {
                             return Some(q);
                         }
-                    }
-                    if fmf & (super::fmf::NO_NANS | super::fmf::NO_INFS)
-                        == (super::fmf::NO_NANS | super::fmf::NO_INFS)
-                        && op == Bin::Mul
-                        && (fa.is_some_and(|v| v == 0.0) || fb.is_some_and(|v| v == 0.0))
-                    {
-                        return Some(self.f32(0));
                     }
                     return None;
                 }
@@ -1086,19 +1081,6 @@ impl Module {
             }
             Op::Call(func, ref args) => {
                 let fname = self.funcs[func as usize].name.as_str();
-                // Under `LARP_HOST_FLOAT=1`, collapse `legacyF16ToF32(legacyF32ToF16(x)) -> x`
-                // across consecutive f16 ALU ops (eliminates redundant F2F round-trips and
-                // enables FFMA fusion; buffer/texture/export stores still convert via legacyF32ToF16).
-                if fname == "dx.op.legacyF16ToF32"
-                    && args.len() == 2
-                    && crate::emit::lower::levers::host_float_on()
-                    && let V::Inst(arg_i) = args[1]
-                    && let Op::Call(f2, ref args2) = self.insts[arg_i as usize].op
-                    && self.funcs[f2 as usize].name == "dx.op.legacyF32ToF16"
-                    && args2.len() == 2
-                {
-                    return Some(args2[1]);
-                }
                 let bits = self.int_bits(ty)?;
                 let all = mask(bits);
                 let opcode = args.first().and_then(|&a| self.int_k(a)).map(|k| k.1)?;
@@ -1352,10 +1334,7 @@ impl Module {
                 let mut key_args = args.clone();
                 if key_args.len() == 3
                     && self.funcs[*f as usize].name.starts_with("dx.op.binary.")
-                    && self.int_k(key_args[0]).is_some_and(|k| {
-                        matches!(k.1, 37..=40)
-                            || (crate::emit::lower::levers::host_float_on() && matches!(k.1, 35 | 36))
-                    })
+                    && self.int_k(key_args[0]).is_some_and(|k| matches!(k.1, 37..=40))
                     && key_args[2] < key_args[1]
                 {
                     key_args.swap(1, 2);
@@ -2006,16 +1985,16 @@ mod tests {
         assert!(s.m.simplify(i_uhi, &mut changed).is_none());
         assert_eq!(s.m.simplify(i_uhi, &mut changed), Some(h));
 
-        // Fast-math float identities fold when `fmf == FAST`, strict IEEE (`fmf == 0`) stays untouched.
+        // Fast-math float identities fold only when `NO_SIGNED_ZEROS` is set; strict IEEE (`fmf == 0`) stays untouched.
         let f0 = s.m.f32(0);
         let f1 = s.m.f32(1.0f32.to_bits());
         let fn0 = s.m.f32(0x8000_0000);
         let strict_add = s.m.bin(b, Bin::Add, fx, f0);
-        let fast_add = s.m.bin_fmf(b, Bin::Add, fx, f0, super::super::fmf::FAST);
-        let fast_mul1 = s.m.bin_fmf(b, Bin::Mul, fx, f1, super::super::fmf::FAST);
-        let fast_mul0 = s.m.bin_fmf(b, Bin::Mul, fx, f0, super::super::fmf::FAST);
-        let neg1 = s.m.bin_fmf(b, Bin::Sub, fn0, fx, super::super::fmf::FAST);
-        let neg2 = s.m.bin_fmf(b, Bin::Sub, fn0, neg1, super::super::fmf::FAST);
+        let fast_add = s.m.bin_fmf(b, Bin::Add, fx, f0, super::super::fmf::NO_SIGNED_ZEROS);
+        let fast_mul1 = s.m.bin_fmf(b, Bin::Mul, fx, f1, super::super::fmf::NO_SIGNED_ZEROS);
+        let fast_mul0 = s.m.bin_fmf(b, Bin::Mul, fx, f0, super::super::fmf::NO_SIGNED_ZEROS);
+        let neg1 = s.m.bin_fmf(b, Bin::Sub, fn0, fx, super::super::fmf::NO_SIGNED_ZEROS);
+        let neg2 = s.m.bin_fmf(b, Bin::Sub, fn0, neg1, super::super::fmf::NO_SIGNED_ZEROS);
         let V::Inst(i_sa) = strict_add else { unreachable!() };
         let V::Inst(i_fa) = fast_add else { unreachable!() };
         let V::Inst(i_fm1) = fast_mul1 else { unreachable!() };
@@ -2024,7 +2003,8 @@ mod tests {
         assert_eq!(s.m.simplify(i_sa, &mut changed), None);
         assert_eq!(s.m.simplify(i_fa, &mut changed), Some(fx));
         assert_eq!(s.m.simplify(i_fm1, &mut changed), Some(fx));
-        assert_eq!(s.m.simplify(i_fm0, &mut changed).and_then(|v| s.m.float_k(v)), Some(0.0));
+        // `x * 0.0` must NOT fold away (Inf * 0.0 = NaN must be preserved).
+        assert_eq!(s.m.simplify(i_fm0, &mut changed), None);
         assert_eq!(s.m.simplify(i_n2, &mut changed), Some(fx));
     }
 }

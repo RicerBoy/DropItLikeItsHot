@@ -734,8 +734,10 @@ mod gpu {
 
     #[test]
     fn host_float_fast_math_and_div_validate_and_run() {
-        // VOP2: v_add_f32 (0x03), v_mul_f32 (0x08); VOP1: v_rcp_f32 (0x2A);
-        // VOP3: v_mad_f32 (0x141), v_div_fixup_f32 (0x15F).
+        // VOP2: v_add_f32 (0x03), v_mul_f32 (0x08), v_cvt_pkrtz_f16_f32 (0x2F), v_max_f16 (0x39);
+        // VOP1: v_cvt_f16_f32 (0x0A), v_rcp_f32 (0x2A);
+        // VOP3: v_mad_f32 (0x141), v_mad_u32_u24 (0x143), v_med3_i32 (0x158), v_med3_u32 (0x159),
+        //       v_div_fixup_f32 (0x15F), v_div_scale_f32 (0x16D, VOP3B), v_div_fmas_f32 (0x16F).
         let vop2 = |op: u32, vdst: u8, vsrc1: u8, src0: u16| -> u32 {
             (op << 25) | (u32::from(vdst) << 17) | (u32::from(vsrc1) << 9) | u32::from(src0 & 0x1FF)
         };
@@ -745,11 +747,13 @@ mod gpu {
                 u32::from(s0 & 0x1FF) | (u32::from(s1 & 0x1FF) << 9) | (u32::from(s2 & 0x1FF) << 18),
             ]
         };
-        // Inputs in v1=a, v2=b, v3=c:
-        // v5 = v_add_f32(v1, v2) = a + b
-        // v6 = v_mul_f32(v5, v3) = (a + b) * c
-        // v7 = v_rcp_f32(v2) = 1.0 / b
-        // [v0] = v_mad_f32(v6, v7, v3) = (a + b) * c / b + c
+        let vop3b = |op: u32, vdst: u8, sdst: u8, s0: u16, s1: u16, s2: u16| -> [u32; 2] {
+            [
+                (0x35u32 << 26) | ((op & 0x3FF) << 16) | (u32::from(sdst & 0x7F) << 8) | u32::from(vdst),
+                u32::from(s0 & 0x1FF) | (u32::from(s1 & 0x1FF) << 9) | (u32::from(s2 & 0x1FF) << 18),
+            ]
+        };
+        // 1. Float ALU + ARCP reciprocal + FMad.
         let mut body = vec![
             vop2(0x03, 5, 2, vgpr(1)),
             vop2(0x08, 6, 3, vgpr(5)),
@@ -764,13 +768,101 @@ mod gpu {
             assert!((gf - want).abs() < 1e-5, "{backend}: got {gf}, want {want}");
         });
 
-        // Also test v_div_fixup_f32(q=v1, den=v2, num=v3) -> num / den.
-        let div_body = vop3(0x15F, 0, vgpr(1), vgpr(2), vgpr(3));
-        let div_shader = build_valu_cs(&div_body);
-        let div_case = [(7.0f32 / 2.0).to_bits(), 2.0f32.to_bits(), 7.0f32.to_bits(), 0];
-        run_cases(&div_shader, &[div_case], |backend, _, got| {
-            let gf = f32::from_bits(got);
-            assert!((gf - 3.5).abs() < 1e-6, "{backend}: div got {gf}, want 3.5");
-        });
+        // 2. v_cvt_pkrtz_f16_f32 MUST clamp finite > 65504 to 0x7BFF (never +Inf 0x7C00)
+        //    and preserve +/-Inf, even with LARP_HOST_FLOAT=1 + LARP_F16_NATIVE=1.
+        let pkrtz_shader = build_valu_cs(&[vop2(0x2F, 0, 2, vgpr(1))]);
+        run_cases(
+            &pkrtz_shader,
+            &[
+                [70_000.0f32.to_bits(), (-70_000.0f32).to_bits(), 0, 0],
+                [f32::INFINITY.to_bits(), f32::NEG_INFINITY.to_bits(), 0, 0],
+            ],
+            |backend, [lo, ..], got| {
+                let want = if lo == 70_000.0f32.to_bits() {
+                    0xFBFF_7BFFu32
+                } else {
+                    0xFC00_7C00u32
+                };
+                assert_eq!(got, want, "{backend}: pkrtz got {got:#010x}, want {want:#010x}");
+            },
+        );
+
+        // 3. v_cvt_f16_f32 MUST round RNE (tie-to-even), not RTZ.
+        let cvt_shader = build_valu_cs(&[vop1(0x0A, 0, vgpr(1))]);
+        run_cases(
+            &cvt_shader,
+            &[
+                [0x3F80_1000, 0, 0, 0], // 1.0 + 2^-11 -> ties to even 0x3C00
+                [0x3F80_3000, 0, 0, 0], // 1.0 + 3*2^-11 -> ties to even 0x3C02
+            ],
+            |backend, [x, ..], got| {
+                let want = if x == 0x3F80_1000 { 0x3C00 } else { 0x3C02 };
+                assert_eq!(got & 0xFFFF, want, "{backend}: cvt_f16({x:#010x}) got {got:#06x}, want {want:#06x}");
+            },
+        );
+
+        // 4. Exact f16_short fast-path on v_max_f16.
+        let max_f16_shader = build_valu_cs(&[vop2(0x39, 0, 2, vgpr(1))]);
+        run_cases(
+            &max_f16_shader,
+            &[
+                [0x3C00, 0x4000, 0, 0],       // max(1.0, 2.0) = 2.0 (0x4000)
+                [0x8000, 0x0000, 0, 0],       // max(-0.0, +0.0) = +0.0 (0x0000)
+                [0x0001, 0x0002, 0, 0],       // max(subnormal, subnormal) = 0x0002
+            ],
+            |backend, [a, b, ..], got| {
+                let want = if a == 0x3C00 { 0x4000 } else if a == 0x8000 { 0x0000 } else { 0x0002 };
+                assert_eq!(got & 0xFFFF, want, "{backend}: max_f16({a:#06x}, {b:#06x}) got {got:#06x}, want {want:#06x}");
+            },
+        );
+
+        // 5. Native DXIL integer min/max/med3 & u24 mask lowering.
+        let med3_i32_shader = build_valu_cs(&vop3(0x158, 0, vgpr(1), vgpr(2), vgpr(3)));
+        run_cases(
+            &med3_i32_shader,
+            &[
+                [(-5i32) as u32, 10, (-1i32) as u32, 0],
+                [100, (-20i32) as u32, 50, 0],
+            ],
+            |backend, [a, ..], got| {
+                let want = if a == (-5i32) as u32 { (-1i32) as u32 } else { 50 };
+                assert_eq!(got, want, "{backend}: med3_i32 got {got:#010x}, want {want:#010x}");
+            },
+        );
+        let u24_shader = build_valu_cs(&vop3(0x143, 0, vgpr(1), vgpr(2), vgpr(3)));
+        run_cases(
+            &u24_shader,
+            &[[0xFF00_0003, 0xAA00_0007, 100, 0]], // (3 & 24b) * (7 & 24b) + 100 = 121
+            |backend, _, got| assert_eq!(got, 121, "{backend}: mad_u32_u24 got {got}, want 121"),
+        );
+
+        // 6. Full RDNA2 division (`v_div_scale_f32` + `v_div_fmas_f32` + `v_div_fixup_f32`)
+        //    lowers to strict-IEEE `num / den` (`fmf = 0`), preserving NaN/Inf/sign.
+        let mut full_div = Vec::new();
+        // v5 = v_div_scale_f32(vcc=0x6A, num=v3, den=v2, num=v3)
+        full_div.extend(vop3b(0x16D, 5, 0x6A, vgpr(3), vgpr(2), vgpr(3)));
+        // v6 = v_div_fmas_f32(v5, v1, v1) -> marks v6 in div_fmas_vals
+        full_div.extend(vop3(0x16F, 6, vgpr(5), vgpr(1), vgpr(1)));
+        // v0 = v_div_fixup_f32(v6, den=v2, num=v3) -> strict IEEE v3 / v2
+        full_div.extend(vop3(0x15F, 0, vgpr(6), vgpr(2), vgpr(3)));
+        let full_div_shader = build_valu_cs(&full_div);
+        run_cases(
+            &full_div_shader,
+            &[
+                [0, 2.0f32.to_bits(), (-7.0f32).to_bits(), 0],
+                [0, 0.0f32.to_bits(), 1.0f32.to_bits(), 0],
+                [0, 0.0f32.to_bits(), 0.0f32.to_bits(), 0],
+            ],
+            |backend, [_, d, n, _], got| {
+                let gf = f32::from_bits(got);
+                if d == 2.0f32.to_bits() {
+                    assert_eq!(got, (-3.5f32).to_bits(), "{backend}: -7/2 got {gf}");
+                } else if n == 1.0f32.to_bits() {
+                    assert_eq!(got, f32::INFINITY.to_bits(), "{backend}: 1/0 got {gf}");
+                } else {
+                    assert!(gf.is_nan(), "{backend}: 0/0 expected NaN, got {gf} ({got:#010x})");
+                }
+            },
+        );
     }
 }

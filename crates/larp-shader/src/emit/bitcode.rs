@@ -157,6 +157,9 @@ enum Op {
 }
 
 /// LLVM 3.7 / DXIL fast-math flags for floating-point binary ops (`FUNC_CODE_INST_BINOP`).
+/// Only `ARCP` on hardware-approximate reciprocals (`v_rcp_f32`/`v_rcp_f16`) is emitted
+/// under `LARP_HOST_FLOAT=1`; all other float ops stay strictly IEEE (`fmf = 0`) so NaN,
+/// Inf, and signed-zero semantics match RDNA2 exactly.
 #[allow(dead_code)]
 pub(crate) mod fmf {
     pub const UNSAFE: u8 = 1 << 0;
@@ -164,8 +167,6 @@ pub(crate) mod fmf {
     pub const NO_INFS: u8 = 1 << 2;
     pub const NO_SIGNED_ZEROS: u8 = 1 << 3;
     pub const ARCP: u8 = 1 << 4;
-    pub const HOST: u8 = UNSAFE | NO_SIGNED_ZEROS | ARCP;
-    pub const FAST: u8 = UNSAFE | NO_NANS | NO_INFS | NO_SIGNED_ZEROS | ARCP;
 }
 
 #[derive(Debug, Clone)]

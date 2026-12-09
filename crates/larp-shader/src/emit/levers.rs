@@ -54,12 +54,13 @@
 //!   sign-bit moves on the bits (a host `fabs`/`fneg` may flush a denormal or quiet a
 //!   signalling NaN), and `v_cvt_rpi_i32_f32` floors the exact `x + 0.5` (an f32 add first
 //!   rounds 0.49999997 up to 1.0 and moves odd integers in [2^23, 2^24) by one).
-//! - `LARP_HOST_FLOAT` (larpcity #484): host-native float forms for `f16_bits`
-//!   (`dx.op.legacyF32ToF16`, 1 op instead of 30-50), `max_min` (native `FMax`/`FMin`,
-//!   dropping the +-0 sign-bit tie-breaker), `med3` (4 `FMax`/`FMin` ops, dropping the
-//!   3-operand NaN fallback), `fract` (native `Frc`, dropping the `< 1.0` clamp), and
-//!   `trig_turns` (turn range reduction + native `Sin`/`Cos`, dropping exact-zero selects).
-//!   Leaves `legacy_mul` safe (`LARP_LEGACY_NEUTRAL`).
+//! - `LARP_HOST_FLOAT`: IEEE-safe host float forms — `ARCP` on `v_rcp_f32`/`v_rcp_f16`
+//!   (lowering `1.0 / a` to 1-op `MUFU.RCP`, matching RDNA2's approximate reciprocal),
+//!   `dx.op.tertiary.f32(FMad)` for `v_mad_f32`/`v_mac_f32`/`v_madak_f32`/`v_madmk_f32`,
+//!   and pattern-matched strict-IEEE `num / den` (`fmf = 0`) for `v_div_fmas_f32 -> v_div_fixup_f32`.
+//!   Keeps `f16_bits` (`f16_short`), `max_min`, `med3`, `fract`, `trig_turns`, and
+//!   `legacy_mul` strictly RDNA2-exact so finite f16 clamping (`65504`), RNE rounding,
+//!   NaN ordering, and `< 1.0` fract bounds are never broken.
 
 use std::collections::HashSet;
 
@@ -103,9 +104,8 @@ pub(super) fn bfe_native_on() -> bool {
     once!("LARP_BFE_NATIVE")
 }
 
-/// `LARP_HOST_FLOAT=1`: host-native float forms for `f16_bits`, `max_min`,
-/// `med3`, `fract`, and `trig_turns` (larpcity #484), plus DXIL fast-math flags,
-/// `v_div_fixup_f32` / `v_mad_f32` lowering, and f16 chain fusion.
+/// `LARP_HOST_FLOAT=1`: IEEE-safe host float lowering (`ARCP` on `v_rcp_*`,
+/// `FMad` on `v_mad_*`/`v_mac_*`, strict-IEEE `num / den` for `v_div_fmas -> v_div_fixup`).
 pub(in crate::emit) fn host_float_on() -> bool {
     once!("LARP_HOST_FLOAT")
 }

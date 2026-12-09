@@ -273,6 +273,10 @@ struct Lower<'a> {
     lane_fail: HashMap<Value, Why>,
     vals: HashMap<Value, Val>,
     floats: HashMap<Value, V>,
+    /// Float values produced directly by `v_div_fmas_f32` (no omod/clamp/guard),
+    /// so a downstream `v_div_fixup_f32` can lower the whole ~165-op RDNA2 software
+    /// division sequence to one strict-IEEE `num / den`.
+    div_fmas_vals: HashSet<V>,
     /// DXIL block per IR block (unreachable: none).
     block: Vec<Option<usize>>,
     cur: usize,
@@ -1927,6 +1931,7 @@ impl<'a> Lower<'a> {
             lane_fail: HashMap::new(),
             vals: HashMap::new(),
             floats: HashMap::new(),
+            div_fmas_vals: HashSet::new(),
             block: vec![None; p.blocks.len()],
             cur: 0,
             bools: HashMap::new(),
@@ -4101,13 +4106,25 @@ impl<'a> Lower<'a> {
         )
     }
 
+    /// Native DXIL integer binary op (`dx.op.binary.i32`: 37=IMax, 38=IMin, 39=UMax, 40=UMin).
+    fn ibinary(&mut self, op: u32, a: V, b: V) -> V {
+        self.s.op(
+            self.cur,
+            "binary.i32",
+            Attr::ReadNone,
+            self.s.t.i32,
+            op,
+            &[a, b],
+        )
+    }
+
     /// The hardware's maximum (`max`) or minimum of two floats: as DXIL's
     /// FMax/FMin, but -0 orders below +0 (RDNA2 ISA, `v_max_f32`), where
     /// the compare and select DXIL specifies gives either zero.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
-        if levers::host_float_on() || levers::minmax_skips(&self.s.m, a, b) {
+        if levers::minmax_skips(&self.s.m, a, b) {
             return r;
         }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
@@ -4124,8 +4141,11 @@ impl<'a> Lower<'a> {
     }
 
     fn fbin(&mut self, op: Bin, a: V, b: V) -> V {
-        if levers::host_float_on() {
-            self.s.m.bin_fmf(self.cur, op, a, b, super::bitcode::fmf::FAST)
+        if op == Bin::SDiv && levers::host_float_on() {
+            // Only `v_rcp_f32`/`v_rcp_iflag_f32`/`v_rcp_f16` call `fbin(Bin::SDiv, 1.0, a)`:
+            // `ARCP` lets NVIDIA emit 1-op `MUFU.RCP` matching RDNA2's approximate reciprocal,
+            // while keeping `Add`/`Sub`/`Mul` strictly IEEE (`fmf = 0`).
+            self.s.m.bin_fmf(self.cur, op, a, b, super::bitcode::fmf::ARCP)
         } else {
             self.s.m.bin(self.cur, op, a, b)
         }
@@ -4152,23 +4172,30 @@ impl<'a> Lower<'a> {
     // set it differently join, or a write of a register), rounds to nearest even; the
     // title has neither.
     fn f16_narrow(&mut self, f: V) -> V {
+        self.f16_narrow_exact(f, false)
+    }
+
+    /// Like [`Self::f16_narrow`], with `exact = true` when `f` is guaranteed to
+    /// already be an exact binary16 value, infinity, or NaN (e.g. f16 min/max/med3/round
+    /// with no output modifier), letting `LARP_F16_NATIVE=1` skip rounding bit-exactly
+    /// (GIMZZY, proven in [`super::f16native`]).
+    fn f16_narrow_exact(&mut self, f: V, exact: bool) -> V {
         let rtz = self.mode16 == Some(3);
+        if exact && super::f16native::f16_native_live() {
+            return self.f16_short(f, rtz, true);
+        }
         self.f16_bits(f, rtz)
     }
 
     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even, on
     /// the bits: the host's own conversion rounds as it likes (D3D lets `f32tof16` round
-    /// toward zero; NVIDIA's, AMD's and WARP's do). f32 denormals read as zero (they round
-    /// to a zero either way); an overflow is infinity to nearest, the largest half toward
-    /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
+    /// toward zero; NVIDIA's, AMD's and WARP's do, and overflows >65504 to +Inf instead of
+    /// clamping to 65504). f32 denormals read as zero (they round to a zero either way);
+    /// an overflow is infinity to nearest, the largest half toward zero; a NaN keeps the
+    /// top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
-        if levers::host_float_on() {
-            return self
-                .s
-                .op(self.cur, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
-        }
         if super::f16native::f16_native_live() {
-            return self.f16_short(f, rtz);
+            return self.f16_short(f, rtz, false);
         }
         let c = self.cur;
         let x = self.as_int(f);
@@ -4247,7 +4274,7 @@ impl<'a> Lower<'a> {
     /// `fptoui(round(|x| * 2^24))`, the product made exactly by adding 24 to the exponent
     /// field; the NaN as there. Proof: [`super::f16native`]'s tests (every half, a sample
     /// of f32, every f32 behind `--ignored`).
-    fn f16_short(&mut self, f: V, rtz: bool) -> V {
+    fn f16_short(&mut self, f: V, rtz: bool, exact: bool) -> V {
         let c = self.cur;
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -4257,10 +4284,10 @@ impl<'a> Lower<'a> {
         let sign = self.s.m.bin(c, Bin::And, t, m);
         let m = k(self, 0x7FFF_FFFF);
         let a = self.s.m.bin(c, Bin::And, x, m);
-        // Normal halves: the exponent rebased, the mantissa rounded.
+        // Normal halves: the exponent rebased, the mantissa rounded (skipped when `exact`).
         let bias = k(self, 0x3800_0000);
         let rebased = self.s.m.bin(c, Bin::Sub, a, bias);
-        let normal = if rtz {
+        let normal = if exact || rtz {
             self.s.m.bin(c, Bin::LShr, rebased, k13)
         } else {
             let one = k(self, 1);
@@ -4274,23 +4301,27 @@ impl<'a> Lower<'a> {
         let inf = k(self, 0x7C00);
         let over = self.s.m.cmp(c, pred::IUGE, normal, inf);
         let infinity = k(self, 0x7F80_0000);
-        let normal = if rtz {
+        let normal = if rtz && !exact {
             // An overflow is the largest half toward zero; an infinity stays one.
             let big = k(self, 0x7BFF);
             let normal = self.s.m.select(c, over, big, normal);
             let is_inf = self.s.m.cmp(c, pred::EQ, a, infinity);
             self.s.m.select(c, is_inf, inf, normal)
         } else {
-            // (to nearest an infinity is past the largest half too)
+            // (to nearest, or when exact, an infinity is past the largest half too)
             self.s.m.select(c, over, inf, normal)
         };
         // Below the smallest normal half: |x| * 2^24 (exact: the exponent field moved up by
-        // 24), rounded to an integer, is the half's bits; an f32 denormal gives 0.
+        // 24), rounded to an integer (skipped when `exact`), is the half's bits; an f32 denormal gives 0.
         let scale = k(self, 0x0C00_0000);
         let scaled = self.s.m.bin(c, Bin::Add, a, scale);
         let scaled = self.as_float(scaled);
         // (DXIL unary 29 Round_z, 26 Round_ne)
-        let scaled = self.unary(if rtz { 29 } else { 26 }, scaled);
+        let scaled = if exact {
+            scaled
+        } else {
+            self.unary(if rtz { 29 } else { 26 }, scaled)
+        };
         let den = self.s.m.cast(c, Cast::FpToUi, scaled, self.s.t.i32);
         let min_normal = k(self, 0x3880_0000);
         let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
@@ -4363,9 +4394,6 @@ impl<'a> Lower<'a> {
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
         let median = self.binary(35, lo, t);
-        if levers::host_float_on() {
-            return median;
-        }
         let least = self.binary(36, lo, third);
         let nan_a = self.is_nan_f32(a);
         let nan_b = self.is_nan_f32(b);
@@ -4384,9 +4412,6 @@ impl<'a> Lower<'a> {
     fn fract(&mut self, a: V, threshold: f32, below_one: f32) -> V {
         let c = self.cur;
         let r = self.unary(22, a);
-        if levers::host_float_on() {
-            return r;
-        }
         let limit = self.s.m.f32(threshold.to_bits());
         let k = self.s.m.f32(below_one.to_bits());
         let over = self.s.m.cmp(c, pred::OGE, r, limit);
@@ -4404,14 +4429,9 @@ impl<'a> Lower<'a> {
     /// different constant than 2π (a last-place difference).
     fn trig_turns(&mut self, x: V, cosine: bool) -> V {
         let c = self.cur;
-        let whole = self.unary(26, x);
-        let part = self.fbin(Bin::Sub, x, whole);
-        if levers::host_float_on() {
-            let k = self.s.m.f32(TWO_PI.to_bits());
-            let angle = self.fbin(Bin::Mul, part, k);
-            return self.unary(if cosine { 12 } else { 13 }, angle);
-        }
         let zero = self.s.m.f32(0);
+        let whole = self.unary(26, x);
+        let part = self.s.m.bin(c, Bin::Sub, x, whole);
         let is_zero = self.s.m.cmp(c, pred::OEQ, x, zero);
         let part = self.s.m.select(c, is_zero, x, part);
         let k = self.s.m.f32(TWO_PI.to_bits());
@@ -9748,15 +9768,22 @@ impl<'a> Lower<'a> {
                 let scale = self.s.m.select(c, exp_ge, k_up, k_dn);
                 let scaled = self.s.m.bin(c, Bin::Mul, tmp, scale);
                 let r = self.s.m.select(c, vcc, scaled, tmp);
+                if v.omod == 0 && !v.clamp && guard.is_none() {
+                    self.div_fmas_vals.insert(r);
+                }
                 float(self, r)
             }
             "v_div_fixup_f32" => {
                 let (q, den, num) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                if levers::host_float_on() {
-                    // Host float division `num / den` replaces the ~115-op RDNA2
-                    // software Newton-Raphson sequence (`v_div_scale`/`v_div_fmas`/`v_div_fixup`);
-                    // DCE removes the dead scaling/refinement instructions.
-                    let r = self.fbin(Bin::SDiv, num, den);
+                if levers::host_float_on()
+                    && v.abs & 1 == 0
+                    && v.neg & 1 == 0
+                    && self.div_fmas_vals.contains(&q)
+                {
+                    // Pattern-matched RDNA2 software division (`v_div_scale` + `v_div_fmas` +
+                    // `v_div_fixup`): strict-IEEE `num / den` (`fmf = 0`) preserves exact NaN,
+                    // Inf, and signed-zero semantics while letting DCE drop all ~165 ops.
+                    let r = self.s.m.bin(c, Bin::SDiv, num, den);
                     return float(self, r);
                 }
                 let (qi, di, ni) = (self.as_int(q), self.as_int(den), self.as_int(num));
@@ -10790,7 +10817,7 @@ impl<'a> Lower<'a> {
             let f = self.half_fsrc(inst, 0)?;
             return self.write_f(inst, f, guard);
         }
-        let float_result = |l: &mut Self, mut f: V| -> Result<(), Why> {
+        let float_result = |l: &mut Self, mut f: V, exact_half: bool| -> Result<(), Why> {
             match v.omod {
                 0 => {}
                 k => {
@@ -10802,25 +10829,26 @@ impl<'a> Lower<'a> {
             if v.clamp {
                 f = l.unary(7, f);
             }
-            // Rounded as MODE says ([`Self::f16_narrow`]).
-            let h = l.f16_narrow(f);
+            // Rounded as MODE says ([`Self::f16_narrow_exact`]); `exact_half` holds when
+            // `f` is already an exact binary16 value (no omod; clamp preserves exactness).
+            let h = l.f16_narrow_exact(f, exact_half && v.omod == 0);
             l.write_half(inst, h, guard)
         };
         if name == "v_cvt_f16_f32" {
             let f = self.fsrc(inst, 0)?;
-            return float_result(self, f);
+            return float_result(self, f, false);
         }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
-            let r = match name {
-                "v_add_f16" => self.fbin(Bin::Add, a, b),
-                "v_sub_f16" => self.fbin(Bin::Sub, a, b),
-                "v_subrev_f16" => self.fbin(Bin::Sub, b, a),
-                "v_mul_f16" => self.fbin(Bin::Mul, a, b),
-                "v_max_f16" => self.max_min(true, a, b),
-                _ => self.max_min(false, a, b),
+            let (r, exact) = match name {
+                "v_add_f16" => (self.fbin(Bin::Add, a, b), false),
+                "v_sub_f16" => (self.fbin(Bin::Sub, a, b), false),
+                "v_subrev_f16" => (self.fbin(Bin::Sub, b, a), false),
+                "v_mul_f16" => (self.fbin(Bin::Mul, a, b), false),
+                "v_max_f16" => (self.max_min(true, a, b), true),
+                _ => (self.max_min(false, a, b), true),
             };
-            return float_result(self, r);
+            return float_result(self, r, exact);
         }
         if float3.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
@@ -10843,24 +10871,24 @@ impl<'a> Lower<'a> {
             } else {
                 self.half_fsrc(inst, 2)?
             };
-            let r = match name {
+            let (r, exact) = match name {
                 // shortcut: fused f16 multiply-adds as FMad in f32 (the
                 // product is exact; the sum rounds twice).
-                "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16" => self.fmad(a, b, acc),
+                "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16" => (self.fmad(a, b, acc), false),
                 "v_max3_f16" => {
                     let t = self.max_min(true, a, b);
-                    self.max_min(true, t, acc)
+                    (self.max_min(true, t, acc), true)
                 }
                 "v_min3_f16" => {
                     let t = self.max_min(false, a, b);
-                    self.max_min(false, t, acc)
+                    (self.max_min(false, t, acc), true)
                 }
-                _ => self.med3(a, b, acc),
+                _ => (self.med3(a, b, acc), true),
             };
-            return float_result(self, r);
+            return float_result(self, r, exact);
         }
         if float1.contains(&name) {
-            let r = match name {
+            let (r, exact) = match name {
                 "v_cvt_f16_u16" | "v_cvt_f16_i16" => {
                     let mut x = self.half_src(inst, 0)?;
                     let op = if name == "v_cvt_f16_i16" {
@@ -10871,12 +10899,12 @@ impl<'a> Lower<'a> {
                     } else {
                         Cast::UiToFp
                     };
-                    self.s.m.cast(c, op, x, f32t)
+                    (self.s.m.cast(c, op, x, f32t), false)
                 }
                 "v_rcp_f16" => {
                     let a = self.half_fsrc(inst, 0)?;
                     let one = self.s.m.f32(1.0f32.to_bits());
-                    self.fbin(Bin::SDiv, one, a)
+                    (self.fbin(Bin::SDiv, one, a), false)
                 }
                 _ => {
                     let a = self.half_fsrc(inst, 0)?;
@@ -10893,15 +10921,16 @@ impl<'a> Lower<'a> {
                         "v_sin_f16" => 13,
                         _ => 12,
                     };
-                    match op {
+                    let val = match op {
                         12 | 13 => self.trig_turns(a, op == 12),
                         // Any f16 in (-2^-11, 0) has fract >= 1 - 2^-12; clamp to 0x3bff (1 - 2^-11).
                         22 => self.fract(a, 1.0 - 1.0 / 4096.0, 1.0 - 1.0 / 2048.0),
                         _ => self.unary(op, a),
-                    }
+                    };
+                    (val, matches!(op, 26..=29))
                 }
             };
-            return float_result(self, r);
+            return float_result(self, r, exact);
         }
         if matches!(name, "v_cvt_u16_f16" | "v_cvt_i16_f16") {
             if v.clamp || v.omod != 0 {
@@ -10971,14 +11000,13 @@ impl<'a> Lower<'a> {
                     self.s.m.bin(c, op, x, sh)
                 }
                 _ => {
-                    let p = match name {
-                        "v_max_u16" => pred::IUGT,
-                        "v_min_u16" => pred::IULT,
-                        "v_max_i16" => pred::SGT,
-                        _ => pred::SLT,
+                    let op = match name {
+                        "v_max_u16" => 39,
+                        "v_min_u16" => 40,
+                        "v_max_i16" => 37,
+                        _ => 38,
                     };
-                    let t = self.s.m.cmp(c, p, a, b);
-                    self.s.m.select(c, t, a, b)
+                    self.ibinary(op, a, b)
                 }
             }
         };
@@ -11122,18 +11150,18 @@ impl<'a> Lower<'a> {
                 }
             }
             let r = if float {
-                let mut f = match op {
-                    "add_f16" => self.fbin(Bin::Add, xs[0], xs[1]),
-                    "mul_f16" => self.fbin(Bin::Mul, xs[0], xs[1]),
-                    "min_f16" => self.max_min(false, xs[0], xs[1]),
-                    "max_f16" => self.max_min(true, xs[0], xs[1]),
+                let (mut f, exact) = match op {
+                    "add_f16" => (self.fbin(Bin::Add, xs[0], xs[1]), false),
+                    "mul_f16" => (self.fbin(Bin::Mul, xs[0], xs[1]), false),
+                    "min_f16" => (self.max_min(false, xs[0], xs[1]), true),
+                    "max_f16" => (self.max_min(true, xs[0], xs[1]), true),
                     // shortcut: FMad in f32, as v_fma_f16.
-                    _ => self.fmad(xs[0], xs[1], xs[2]),
+                    _ => (self.fmad(xs[0], xs[1], xs[2]), false),
                 };
                 if v.clamp {
                     f = self.unary(7, f);
                 }
-                self.f16_narrow(f)
+                self.f16_narrow_exact(f, exact)
             } else {
                 let k16 = self.s.m.i32(16);
                 let sext = |l: &mut Self, x: V| {
@@ -11169,19 +11197,23 @@ impl<'a> Lower<'a> {
                         self.s.m.bin(c, o, x, sh)
                     }
                     _ => {
-                        let p = match op {
-                            "max_u16" => pred::IUGT,
-                            "min_u16" => pred::IULT,
-                            "max_i16" => pred::SGT,
-                            _ => pred::SLT,
+                        let iop = match op {
+                            "max_u16" => 39,
+                            "min_u16" => 40,
+                            "max_i16" => 37,
+                            _ => 38,
                         };
-                        let t = self.s.m.cmp(c, p, xs[0], xs[1]);
-                        self.s.m.select(c, t, xs[0], xs[1])
+                        self.ibinary(iop, xs[0], xs[1])
                     }
                 }
             };
-            let m = self.s.m.i32(0xFFFF);
-            halves.push(self.s.m.bin(c, Bin::And, r, m));
+            if float {
+                // `f16_narrow_exact` already produces a 16-bit value in `0..=0xFFFF`.
+                halves.push(r);
+            } else {
+                let m = self.s.m.i32(0xFFFF);
+                halves.push(self.s.m.bin(c, Bin::And, r, m));
+            }
         }
         let k16 = self.s.m.i32(16);
         let hi = self.s.m.bin(c, Bin::Shl, halves[1], k16);
@@ -11269,20 +11301,20 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
-            "v_mul_u32_u24" | "v_mul_i32_i24" => {
+            "v_mul_u32_u24" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
-                let (sh, op) = (
-                    k(self, 8),
-                    if name == "v_mul_i32_i24" {
-                        Bin::AShr
-                    } else {
-                        Bin::LShr
-                    },
-                );
+                let m24 = k(self, 0x00FF_FFFF);
+                let a = self.s.m.bin(c, Bin::And, a, m24);
+                let b = self.s.m.bin(c, Bin::And, b, m24);
+                self.s.m.bin(c, Bin::Mul, a, b)
+            }
+            "v_mul_i32_i24" => {
+                let (a, b) = (s(self, 0)?, s(self, 1)?);
+                let sh = k(self, 8);
                 let a = self.s.m.bin(c, Bin::Shl, a, sh);
-                let a = self.s.m.bin(c, op, a, sh);
+                let a = self.s.m.bin(c, Bin::AShr, a, sh);
                 let b = self.s.m.bin(c, Bin::Shl, b, sh);
-                let b = self.s.m.bin(c, op, b, sh);
+                let b = self.s.m.bin(c, Bin::AShr, b, sh);
                 self.s.m.bin(c, Bin::Mul, a, b)
             }
             "v_bfe_u32" | "v_bfe_i32" => {
@@ -11300,14 +11332,13 @@ impl<'a> Lower<'a> {
             }
             "v_max_i32" | "v_min_i32" | "v_max_u32" | "v_min_u32" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
-                let p = match name {
-                    "v_max_i32" => pred::SGT,
-                    "v_min_i32" => pred::SLT,
-                    "v_max_u32" => pred::IUGT,
-                    _ => pred::IULT,
+                let op = match name {
+                    "v_max_i32" => 37,
+                    "v_min_i32" => 38,
+                    "v_max_u32" => 39,
+                    _ => 40,
                 };
-                let t = self.s.m.cmp(c, p, a, b);
-                self.s.m.select(c, t, a, b)
+                self.ibinary(op, a, b)
             }
             "v_mul_hi_u32" | "v_mul_hi_i32" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
@@ -11346,50 +11377,46 @@ impl<'a> Lower<'a> {
                     .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 31, &[a]);
                 self.s.m.bin(c, Bin::Add, n, b)
             }
-            "v_mad_u32_u24" | "v_mad_i32_i24" => {
+            "v_mad_u32_u24" => {
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let (sh, op) = (
-                    k(self, 8),
-                    if name == "v_mad_i32_i24" {
-                        Bin::AShr
-                    } else {
-                        Bin::LShr
-                    },
-                );
+                let m24 = k(self, 0x00FF_FFFF);
+                let a = self.s.m.bin(c, Bin::And, a, m24);
+                let b = self.s.m.bin(c, Bin::And, b, m24);
+                let m = self.s.m.bin(c, Bin::Mul, a, b);
+                self.s.m.bin(c, Bin::Add, m, d)
+            }
+            "v_mad_i32_i24" => {
+                let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
+                let sh = k(self, 8);
                 let a = self.s.m.bin(c, Bin::Shl, a, sh);
-                let a = self.s.m.bin(c, op, a, sh);
+                let a = self.s.m.bin(c, Bin::AShr, a, sh);
                 let b = self.s.m.bin(c, Bin::Shl, b, sh);
-                let b = self.s.m.bin(c, op, b, sh);
+                let b = self.s.m.bin(c, Bin::AShr, b, sh);
                 let m = self.s.m.bin(c, Bin::Mul, a, b);
                 self.s.m.bin(c, Bin::Add, m, d)
             }
             "v_min3_i32" | "v_max3_i32" | "v_min3_u32" | "v_max3_u32" | "v_med3_i32"
             | "v_med3_u32" => {
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let signed = name.ends_with("i32");
-                let (lt, gt) = if signed {
-                    (pred::SLT, pred::SGT)
+                let (min_op, max_op) = if name.ends_with("i32") {
+                    (38, 37)
                 } else {
-                    (pred::IULT, pred::IUGT)
-                };
-                let pick = |l: &mut Self, p, x, y| {
-                    let t = l.s.m.cmp(c, p, x, y);
-                    l.s.m.select(c, t, x, y)
+                    (40, 39)
                 };
                 match &name[2..6] {
                     "min3" => {
-                        let t = pick(self, lt, a, b);
-                        pick(self, lt, t, d)
+                        let t = self.ibinary(min_op, a, b);
+                        self.ibinary(min_op, t, d)
                     }
                     "max3" => {
-                        let t = pick(self, gt, a, b);
-                        pick(self, gt, t, d)
+                        let t = self.ibinary(max_op, a, b);
+                        self.ibinary(max_op, t, d)
                     }
                     _ => {
-                        let lo = pick(self, lt, a, b);
-                        let hi = pick(self, gt, a, b);
-                        let t = pick(self, lt, hi, d);
-                        pick(self, gt, lo, t)
+                        let lo = self.ibinary(min_op, a, b);
+                        let hi = self.ibinary(max_op, a, b);
+                        let t = self.ibinary(min_op, hi, d);
+                        self.ibinary(max_op, lo, t)
                     }
                 }
             }
