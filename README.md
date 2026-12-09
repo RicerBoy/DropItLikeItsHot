@@ -1191,6 +1191,10 @@ shadows are Low until the Medium black-block bug is fixed: held at Low whatever 
   up to `LARP_SEND_AS_PREPARED_PARTS` groups (2-8, default 3) by weight; `report` plans and times the cuts
   without changing anything. A line every 5 s; its `must be zero` counters must stay 0. Takes the place of
   `LARP_SUBMIT_SPLIT` when on.
+- `LARP_UPSCALER_AUTO_EXPOSURE=1` (off by default since 1.3): DLSS, Ray Reconstruction and FSR find the exposure
+  themselves where the title asks, as before 1.3. Off, they use the title's exposure (texture, or its pre-exposure):
+  the upscaler's own auto exposure made the picture dim and brighten at night. `LARP_FSR_AUTO_EXPOSURE=0/1` still
+  decides FSR on its own.
 - `LARP_SUBMIT_AHEAD=0` (on by default since the 1.3 playtest; `=0` turns it off): the title's queue calls (`ExecuteCommandLists`, and a queue's `Signal`
   and `Wait` made while calls are still to run) run in their order on a thread of the layer's own
   (`larp-submit-ahead`); the title's `ExecuteCommandLists` returns once its lists' host sides are taken (about 8-9 ms

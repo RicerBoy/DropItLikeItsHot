@@ -1,6 +1,8 @@
 ﻿# larp-dilih changelog
 
 ## 1.3 (unreleased)
+- **No more dimming and brightening at night.** The upscaler (DLSS, Ray Reconstruction, FSR) no longer runs its own
+  auto exposure; it uses the game's exposure. `UPSCALER_AUTO_EXPOSURE=1` in Further switches brings the old way back.
 - **No more getting stuck in first person.** When the game came up in first person on its own (for example from a
   session that saved in it), switching first person off (F7 or F10) had no third-person view to go back to; it now
   gives third person back once, at the switch.

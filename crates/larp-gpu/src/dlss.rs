@@ -530,6 +530,19 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
+
+/// `LARP_UPSCALER_AUTO_EXPOSURE=1`: DLSS, Ray Reconstruction and FSR find the
+/// exposure themselves where the title asks (or gives no exposure texture),
+/// as before 1.3. Off by default since 1.3: the upscaler's auto exposure made
+/// the picture dim and brighten at night (owner, 2026-12-09).
+pub(crate) fn upscaler_auto_exposure() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_UPSCALER_AUTO_EXPOSURE").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+        tracing::info!(on, "upscaler auto exposure (LARP_UPSCALER_AUTO_EXPOSURE): off by default; the title's exposure is used");
+        on
+    })
+}
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the second transformer model,
 /// larp's preset for every mode but DLAA on RTX 40/50 cards.
 const PRESET_M: u32 = 13;
@@ -1856,8 +1869,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // Ray reconstruction where its guides and the title's camera are
         // there, else Super Resolution. A change of kind is a feature made
         // anew: its history starts over (the camera came or went).
-        // With no exposure texture the feature finds the exposure.
-        let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
+        // The upscaler's own auto exposure only with LARP_UPSCALER_AUTO_EXPOSURE=1
+        // (1.3: off; it hunted at night): else the title's exposure texture or,
+        // with none, the pre-exposure the title passes.
+        let auto_exposure = upscaler_auto_exposure() && (ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none());
         let rr_inputs = ctx.rr.then(|| rr_inputs(render, planes, fov, depth_inverted));
         // #214: a few frames without them run on the running feature with the last guides (no feature made).
         let held = match &rr_inputs {

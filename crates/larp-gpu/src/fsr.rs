@@ -107,9 +107,18 @@ const AUTO_EXPOSURE: u32 = 1 << 5;
 /// `LARP_FSR_AUTO_EXPOSURE=0`: the upscaler made without the title's auto
 /// exposure (FSR 4's dark, half-bright shadows on RDNA 3 and 4; lobomfz's xmem fork
 /// PR #442, homie amd-test e576f3f25). Off unless asked.
+/// Since 1.3 also off unless `LARP_UPSCALER_AUTO_EXPOSURE=1` (or
+/// `LARP_FSR_AUTO_EXPOSURE=1`) asks for it (night exposure hunting).
 fn without_auto_exposure() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
-    *OFF.get_or_init(|| std::env::var("LARP_FSR_AUTO_EXPOSURE").is_ok_and(|v| v.trim() == "0"))
+    *OFF.get_or_init(|| {
+        let fsr = std::env::var("LARP_FSR_AUTO_EXPOSURE").ok();
+        match fsr.as_deref().map(str::trim) {
+            Some("0") => true,
+            Some("1") => false,
+            _ => !crate::dlss::upscaler_auto_exposure(),
+        }
+    })
 }
 
 /// `LARP_FSR_PRE_EXPOSURE=<number above 0>`: the pre-exposure each dispatch
