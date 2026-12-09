@@ -1567,7 +1567,15 @@ unsafe impl Send for Shadow {}
 unsafe impl Sync for Shadow {}
 
 impl Shadow {
+    /// The host GPU virtual address of the start of the buffer (cached at
+    /// creation to avoid per-draw `GetGPUVirtualAddress` COM calls).
+    #[inline]
+    pub(crate) fn gpu_base(&self) -> u64 {
+        self.gpu
+    }
+
     /// The host GPU address of a title address inside the buffer.
+    #[inline]
     pub(crate) fn gpu(&self, address: u64) -> u64 {
         self.gpu + (address - self.start)
     }

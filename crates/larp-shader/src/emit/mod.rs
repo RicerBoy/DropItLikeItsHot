@@ -320,6 +320,8 @@ fn amd_switches_default_on_amd_windows_only() {
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
 ///   over the blocks above it.
+///   128 loop-invariant code motion (hoists invariant handles, unchanging
+///   reads, and bounded pure ALU out of natural loops).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).

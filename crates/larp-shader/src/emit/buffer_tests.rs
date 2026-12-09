@@ -864,5 +864,40 @@ mod gpu {
                 }
             },
         );
+
+        // 7. Guarded loop with loop-invariant `v_mul_f32` hoisted by LICM into a
+        //    split preheader: must return `init` when `count == 0` (no speculation)
+        //    and `init + count * (a * b)` when `count > 0`.
+        let sop2 = |op: u32, sdst: u8, s0: u8, s1: u8| -> u32 {
+            (2u32 << 30) | (op << 23) | (u32::from(sdst) << 16) | (u32::from(s1) << 8) | u32::from(s0)
+        };
+        let sopc = |op: u32, s0: u8, s1: u8| -> u32 {
+            0xBF00_0000 | (op << 16) | (u32::from(s1) << 8) | u32::from(s0)
+        };
+        let sopp = |op: u32, imm: i16| -> u32 {
+            0xBF80_0000 | (op << 16) | u32::from(imm as u16)
+        };
+        let loop_body = [
+            vop1(0x01, 0, vgpr(3)),          // 0: v0 = init (v3)
+            sopc(0x06, 3, 128),              // 1: s_cmp_eq_u32 s3, 0
+            sopp(0x05, 5),                   // 2: s_cbranch_scc1 +5 -> exit (word 8)
+            vop2(0x08, 5, 2, vgpr(1)),       // 3: v5 = v1 * v2 (loop-invariant!)
+            vop2(0x03, 0, 5, vgpr(0)),       // 4: v0 = v0 + v5
+            sop2(0x01, 3, 3, 129),           // 5: s_sub_u32 s3, s3, 1
+            sopc(0x07, 3, 128),              // 6: s_cmp_lg_u32 s3, 0
+            sopp(0x05, -5),                  // 7: s_cbranch_scc1 -5 -> word 3
+        ];
+        let loop_shader = build_valu_cs(&loop_body);
+        run_cases(
+            &loop_shader,
+            &[
+                [3.0f32.to_bits(), 4.0f32.to_bits(), 1.5f32.to_bits(), 0],
+                [3.0f32.to_bits(), 4.0f32.to_bits(), 1.5f32.to_bits(), 5],
+            ],
+            |backend, [_, _, _, count], got| {
+                let want = if count == 0 { 1.5f32 } else { 1.5f32 + 5.0 * 12.0 };
+                assert_eq!(got, want.to_bits(), "{backend}: loop(count={count}) got {}, want {want}", f32::from_bits(got));
+            },
+        );
     }
 }
