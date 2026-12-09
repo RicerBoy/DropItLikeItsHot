@@ -21,8 +21,12 @@
 //!   with);
 //! - DirectStorage's workers: half the logical processors, 2 to 8 (one per
 //!   processor before: 16 on an 8-core, 16-thread PC);
-//! - pipeline workers: three quarters of the logical processors, 2 to 24,
-//!   as before (one-off work at the menu, below normal priority).
+//! - pipeline workers: one per logical processor, 2 to 32 (three quarters
+//!   before; one-off work at the menu, below normal priority). On an 8-core,
+//!   16-thread PC (RTX 4090), 500 compute pipelines the driver had never seen
+//!   were made in 141-150 s by 8 threads, 114 s by 12, 93-101 s by 16 and
+//!   96 s by 24 or 32: the second thread of a core pays, and more than one a
+//!   processor does not.
 //!
 //! `LARP_THREADS_AUTO=0` gives each pool its size from before (by
 //! [`usable`]); a pool's own switch (`LARP_SUBRENDER_WORKERS`) wins either
@@ -201,7 +205,8 @@ impl Budget {
     pub fn threads(&self, pool: Pool) -> usize {
         let logical = self.pc.logical.max(1);
         match pool {
-            Pool::Pipelines => (logical * 3 / 4).clamp(2, 24),
+            // One per logical processor (the module's text).
+            Pool::Pipelines => logical.clamp(2, 32),
             Pool::Wide => (self.spare + 1).clamp(2, 6),
             Pool::Storage => (logical / 2).clamp(2, 8),
             Pool::Recording => match logical {
@@ -478,13 +483,13 @@ mod tests {
     #[test]
     fn the_rule_on_testers_pcs() {
         let cases = [
-            (Topology::of(4, 0, true), [6, 2, 4, 5]),
-            (Topology::of(6, 0, false), [4, 3, 3, 5]),
-            (Topology::of(6, 0, true), [9, 3, 6, 6]),
-            (Topology::of(8, 0, true), [12, 4, 8, 8]),
-            (Topology::of(16, 0, true), [24, 6, 8, 8]),
-            (Topology::of(6, 8, true), [15, 3, 8, 8]),
-            (Topology::of(3, 0, true), [4, 2, 3, 5]),
+            (Topology::of(4, 0, true), [8, 2, 4, 5]),
+            (Topology::of(6, 0, false), [6, 3, 3, 5]),
+            (Topology::of(6, 0, true), [12, 3, 6, 6]),
+            (Topology::of(8, 0, true), [16, 4, 8, 8]),
+            (Topology::of(16, 0, true), [32, 6, 8, 8]),
+            (Topology::of(6, 8, true), [20, 3, 8, 8]),
+            (Topology::of(3, 0, true), [6, 2, 3, 5]),
         ];
         for (pc, want) in cases {
             assert_eq!(sizes(pc), want, "{}", pc.describe());
@@ -492,14 +497,15 @@ mod tests {
     }
 
     /// The PC the sizes were tuned on (8 cores, 16 threads) keeps them, but
-    /// for storage (16 there before).
+    /// for storage (16 there before) and the pipeline makers (12 before: one a core).
     #[test]
     fn the_tuned_pc_keeps_its_sizes() {
         let pc = Topology::of(8, 0, true);
-        for pool in [Pool::Pipelines, Pool::Wide, Pool::Recording] {
+        for pool in [Pool::Wide, Pool::Recording] {
             assert_eq!(Budget::of(&pc).threads(pool), before(pool, 16), "{pool:?}");
         }
         assert_eq!(Budget::of(&pc).threads(Pool::Storage), 8);
+        assert_eq!(Budget::of(&pc).threads(Pool::Pipelines), 16);
     }
 
     #[test]

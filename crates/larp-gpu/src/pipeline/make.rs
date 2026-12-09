@@ -64,6 +64,9 @@ pub(crate) struct Pending {
     /// one-time draw unknown to [`Pending::lasting`] can only be lost once
     /// per pipeline, not forever (#335).
     dropped_once: AtomicBool,
+    /// It is counted in [`WAITING`] (queued or asked for, not [`BACKGROUND`]) and not
+    /// made yet: [`finished`] takes it off the count once.
+    counted: AtomicBool,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -90,6 +93,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            counted: AtomicBool::new(false),
             base: None,
         }
     }
@@ -110,6 +114,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            counted: AtomicBool::new(false),
             base: Some(base.clone()),
         }
     }
@@ -655,7 +660,7 @@ fn tell_episode() {
 }
 
 /// Starts, once, the thread that feeds the title's watchdog twice a second
-/// while pipelines are queued or being made ([`WAITING`]) or a title thread
+/// while pipelines are queued or being made ([`WAITING`], [`BACKGROUND_NOW`]) or a title thread
 /// waits for one, or all the time ([`feeds_always`]) (its heartbeat changes,
 /// as when the title advances: the watchdog ends the title after 30 seconds
 /// without a change), and ends the wait episodes ([`end_episode`]).
@@ -677,6 +682,7 @@ fn feeder() {
                 let at = HEARTBEAT.load(Ordering::Relaxed);
                 if at != 0
                     && (WAITING.load(Ordering::Relaxed) != 0
+                        || BACKGROUND_NOW.load(Ordering::Relaxed) != 0
                         || IN_WAIT.load(Ordering::Relaxed) != 0
                         || AT_PHASES.load(Ordering::Relaxed)
                         || feeds_always())
@@ -775,7 +781,7 @@ fn make_here(p: &Pending) {
     p.make();
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
-    finished();
+    finished(p);
 }
 
 /// Pipelines made by the title's threads that waited for them ([`claim`]).
@@ -912,7 +918,15 @@ fn queue(p: &Arc<Pending>) {
         return;
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
-        start(p, QUEUED);
+        if background(p) {
+            // Once each: the title's own creation queues a listed one again.
+            if p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED {
+                BACKGROUND_QUEUED.fetch_add(1, Ordering::Relaxed);
+            }
+            start(p, BACKGROUND);
+        } else {
+            start(p, QUEUED);
+        }
     }
 }
 
@@ -975,24 +989,34 @@ fn listed() {
             LISTED_QUEUED.store(true, Ordering::Relaxed);
             return;
         }
-        let mut list = super::created::list();
-        // Compute pipelines first: the slowest to compile (up to 14 s each).
-        // shortcut: by kind, not by each one's measured time; record make times if the tail still waits on one.
-        list.sort_by_key(|listed| listed.graphics().is_some());
+        let all = super::created::list();
         let bytes = super::created::container_bytes();
         let mut stored = super::created::ListedShaders::new(&bytes);
         let with_variant = super::created::keys(super::created::QUAD);
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
-        for listed in &list {
-            let shaders: Option<Vec<Arc<Shader>>> = listed
-                .shaders
-                .iter()
-                .map(|(stage, hash)| stored.resolve(stage, hash))
-                .collect();
-            let Some(shaders) = shaders else {
-                without_shader += 1;
-                continue;
-            };
+        let mut list: Vec<_> = all
+            .iter()
+            .filter_map(|listed| {
+                let shaders: Option<Vec<Arc<Shader>>> =
+                    listed.shaders.iter().map(|(stage, hash)| stored.resolve(stage, hash)).collect();
+                if shaders.is_none() {
+                    without_shader += 1;
+                }
+                Some((listed, shaders?))
+            })
+            .collect();
+        // Compute pipelines first, the slowest to compile (up to 34 s each); and
+        // of each kind the largest first, so no long compile starts last and
+        // holds the title alone at the end. The size of the title's programs
+        // ranks their driver compile times (Spearman 0.90 over 150 compute
+        // programs on one PC); in a simulation of 8 workers over those 150,
+        // largest first ended at 20.1 s, as ordering by their measured times
+        // did (19.9 s, all of them busy to the end), the list's order at 22.1 s.
+        list.sort_by_cached_key(|(listed, shaders)| {
+            let size: usize = shaders.iter().map(|s| s.container.len()).sum();
+            (listed.graphics().is_some(), std::cmp::Reverse(size))
+        });
+        for (listed, shaders) in list {
             let p = shared(Pending::new(shaders, listed.graphics()));
             queue(&p);
             if !p.computes() && used_keys().is_some() && !p.used.load(Ordering::Relaxed) {
@@ -1006,8 +1030,9 @@ fn listed() {
             }
         }
         tracing::info!(
-            listed = list.len(),
+            listed = all.len(),
             queued,
+            in_the_background = BACKGROUND_QUEUED.load(Ordering::Relaxed),
             warm = ?warm(),
             used_listed = used_keys().map_or(0, HashSet::len),
             quad_mask_variants = variants,
@@ -1130,8 +1155,12 @@ pub fn wait_until_all_made() {
 /// Pipelines made of those ever queued (by workers and by title threads).
 static FINISHED: AtomicU64 = AtomicU64::new(0);
 
-/// One left the queue made.
-fn finished() {
+/// `p` left the queue made: off the count of those waiting if it was on it
+/// (a [`BACKGROUND`] one never asked for was not).
+fn finished(p: &Pending) {
+    if !p.counted.swap(false, Ordering::Relaxed) {
+        return;
+    }
     FINISHED.fetch_add(1, Ordering::Relaxed);
     if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
         say_drained();
@@ -1168,7 +1197,12 @@ fn progress() {
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     HOLD.store(false, Ordering::Relaxed);
                     crate::cpus::WARM_OVER.store(true, Ordering::Relaxed);
-                    tracing::info!(made, "pipelines: every queued one is made, the title gets its input");
+                    tracing::info!(
+                        made,
+                        background_left = BACKGROUND_QUEUED.load(Ordering::Relaxed)
+                            .saturating_sub(BACKGROUND_MADE.load(Ordering::Relaxed)),
+                        "pipelines: every queued one is made, the title gets its input"
+                    );
                     if std::env::var_os("LARP_PRELOAD").is_some_and(|v| v != "0") {
                         preload_done(made);
                     }
@@ -1302,15 +1336,56 @@ fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
 
 /// Where a pipeline stands with the makers.
 const NOT_QUEUED: u8 = 0;
+/// A compute pipeline no earlier run dispatched with ([`background`]): made
+/// behind every other, by at most [`background_makers`] workers at once, and
+/// not counted among those the title is held for ([`WAITING`]).
+const BACKGROUND: u8 = 1;
 /// Listed, or created by the title, and asked for by nothing yet.
-const QUEUED: u8 = 1;
+const QUEUED: u8 = 2;
 /// A draw or dispatch asks for it now ([`ready`]): ahead of the queued.
-const REQUESTED: u8 = 2;
-const MAKING: u8 = 3;
+const REQUESTED: u8 = 3;
+const MAKING: u8 = 4;
+/// A worker makes a [`BACKGROUND`] one ([`BACKGROUND_NOW`]).
+const MAKING_BACKGROUND: u8 = 5;
+
+/// Workers making a [`BACKGROUND`] pipeline now.
+static BACKGROUND_NOW: AtomicU64 = AtomicU64::new(0);
+/// Pipelines queued in the background, and those of them a background maker made.
+static BACKGROUND_QUEUED: AtomicU64 = AtomicU64::new(0);
+static BACKGROUND_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// How many workers may make [`BACKGROUND`] pipelines at once: a quarter of
+/// them (one per logical processor, [`worker_count`]), so a run that plays
+/// while they are made keeps three quarters of the processors.
+fn background_makers() -> u64 {
+    (WORKERS.load(Ordering::Relaxed) / 4).max(1)
+}
+
+/// Whether `p` is made in the background ([`BACKGROUND`]) rather than before
+/// the title's world: a compute pipeline that is not in the used list of
+/// earlier runs (`super::created::USED`), when there is such a list.
+/// `LARP_HOLD_UNUSED_COMPUTE=1` holds the title for every compute pipeline,
+/// as before.
+///
+/// The title creates all of its 2,682 compute pipelines before its world;
+/// runs dispatch with about half of them (1,419 in the used list of many
+/// sessions on one PC), and the other half took a third of the compute
+/// pipelines' making on a start whose translations had all changed (the
+/// driver's compile, 150 sampled: 73 of 215 s). A dispatch with one that is
+/// not made asks for it ahead of the queue ([`ready`]), as one the title
+/// creates in play does, and its key joins the list for the next start.
+/// A first start (no list) holds for all of them.
+fn background(p: &Pending) -> bool {
+    static HOLD_ALL: OnceLock<bool> = OnceLock::new();
+    p.computes()
+        && !*HOLD_ALL.get_or_init(|| larp_core::switch::on("LARP_HOLD_UNUSED_COMPUTE"))
+        && used_keys().is_some_and(|keys| !keys.is_empty() && !keys.contains(&p.key))
+}
 
 struct Queue {
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    background: VecDeque<Arc<Pending>>,
 }
 
 impl Queue {
@@ -1318,6 +1393,7 @@ impl Queue {
         Self {
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            background: VecDeque::new(),
         }
     }
 
@@ -1329,23 +1405,39 @@ impl Queue {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
-        if priority == REQUESTED {
-            self.requested.push_back(p.clone());
-        } else {
-            self.queued.push_back(p.clone());
+        match priority {
+            REQUESTED => self.requested.push_back(p.clone()),
+            BACKGROUND => self.background.push_back(p.clone()),
+            _ => self.queued.push_back(p.clone()),
         }
         Some(prev == NOT_QUEUED)
     }
 
     fn pop(&mut self) -> Option<Arc<Pending>> {
+        self.pop_within(background_makers())
+    }
+
+    /// [`Queue::pop`], with at most `background` background ones being made.
+    fn pop_within(&mut self, background: u64) -> Option<Arc<Pending>> {
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
         // A queued entry can have been asked for since, and claimed.
         let p = requested.or_else(|| {
             std::iter::from_fn(|| self.queued.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-        })?;
-        p.queue_state.store(MAKING, Ordering::Relaxed);
+        });
+        if let Some(p) = p {
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            return Some(p);
+        }
+        // Behind every other, and only while a worker of those it may have is free.
+        if BACKGROUND_NOW.load(Ordering::Relaxed) >= background {
+            return None;
+        }
+        let p = std::iter::from_fn(|| self.background.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == BACKGROUND)?;
+        p.queue_state.store(MAKING_BACKGROUND, Ordering::Relaxed);
+        BACKGROUND_NOW.fetch_add(1, Ordering::Relaxed);
         Some(p)
     }
 }
@@ -1368,8 +1460,10 @@ fn start(p: &Arc<Pending>, priority: u8) {
         return;
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(new) = queue.push(p, priority) {
-        if new {
+    if queue.push(p, priority).is_some() {
+        // Counted once among those waiting, from when it is queued or asked for (a
+        // background one only once asked for).
+        if priority >= QUEUED && !p.counted.swap(true, Ordering::Relaxed) {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
         AVAILABLE.notify_one();
@@ -1386,12 +1480,13 @@ fn next() -> Arc<Pending> {
     }
 }
 
-/// How many workers make pipelines: three quarters of the logical
-/// processors the process may run on ([`crate::cpus`]), 2 to
-/// 24. A worker is busy for the whole of a compile (the driver's compiler
-/// runs on the calling thread), and the whole set is
-/// made while the title stands at its menu ([`holding_input`]), where it
-/// has little to do itself. On a 32-thread PC (16 cores) the
+/// How many workers make pipelines: one per logical processor the process
+/// may run on ([`crate::cpus`]), 2 to 32. A worker is busy for the whole of a
+/// compile (the driver's compiler runs on the calling thread), and the whole
+/// set is made while the title stands at its menu ([`holding_input`]), where
+/// it has little to do itself. On an 8-core, 16-thread PC 500 compute
+/// pipelines the driver had never seen took 141-150 s with 8 workers, 114 s
+/// with 12, 93-101 s with 16 and 96 s with 24 or 32. On a 32-thread PC (16 cores) the
 /// driver's compiles run side by side, at a cost each: the 176 compute
 /// pipelines over 0.2 s that one run made one or two at a time took 344 s
 /// there, 427 s with eight in flight (1.24 times as long each)
@@ -1463,12 +1558,27 @@ fn workers() -> bool {
                         crate::cpus::bulk_thread("pipeline makers");
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
+                        let background = p.queue_state.load(Ordering::Relaxed) == MAKING_BACKGROUND;
                         p.make();
                         BUSY.fetch_sub(1, Ordering::Relaxed);
+                        if background {
+                            let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                            BACKGROUND_NOW.fetch_sub(1, Ordering::Relaxed);
+                            AVAILABLE.notify_one();
+                            let made = BACKGROUND_MADE.fetch_add(1, Ordering::Relaxed) + 1;
+                            if BACKGROUND_NOW.load(Ordering::Relaxed) == 0 && queue.background.is_empty() {
+                                drop(queue);
+                                tracing::info!(
+                                    made,
+                                    queued = BACKGROUND_QUEUED.load(Ordering::Relaxed),
+                                    "pipelines: the compute ones no run dispatched with are made, behind the rest (LARP_HOLD_UNUSED_COMPUTE=1 holds the title for them)"
+                                );
+                            }
+                        }
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-                        finished();
+                        finished(&p);
                     }
                 });
             if let Err(e) = spawned {
@@ -1589,5 +1699,35 @@ mod tests {
         assert_eq!(parse_wait_budget(Some("invalid")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    }
+
+    /// Background ones come after every other and at most
+    /// [`background_makers`] at once (one more than now, here); one asked
+    /// for leaves the background for the front.
+    #[test]
+    fn background_ones_wait_behind_the_rest() {
+        let made = || Arc::new(Pending::new(Vec::new(), None));
+        let (b1, q, b2, asked) = (made(), made(), made(), made());
+        let mut queue = Queue::new();
+        // Other tests' workers may make some: one more than those.
+        let one_more = BACKGROUND_NOW.load(Ordering::Relaxed) + 1;
+        for (p, priority) in [(&b1, BACKGROUND), (&q, QUEUED), (&b2, BACKGROUND), (&asked, BACKGROUND)] {
+            assert_eq!(queue.push(p, priority), Some(true));
+        }
+        assert!(Arc::ptr_eq(&queue.pop_within(one_more).unwrap(), &q));
+        assert_eq!(queue.push(&asked, REQUESTED), Some(false));
+        assert!(Arc::ptr_eq(&queue.pop_within(one_more).unwrap(), &asked));
+        assert_eq!(asked.queue_state.load(Ordering::Relaxed), MAKING);
+        assert!(Arc::ptr_eq(&queue.pop_within(one_more).unwrap(), &b1));
+        assert_eq!(b1.queue_state.load(Ordering::Relaxed), MAKING_BACKGROUND);
+        // The one background maker is busy: b2 waits.
+        assert!(queue.pop_within(one_more).is_none());
+        BACKGROUND_NOW.fetch_sub(1, Ordering::Relaxed);
+        assert!(Arc::ptr_eq(&queue.pop_within(one_more).unwrap(), &b2));
+        // Its passed-over entry is gone with it.
+        BACKGROUND_NOW.fetch_sub(1, Ordering::Relaxed);
+        assert!(queue.pop_within(one_more).is_none());
+        // Queued or background again while being made: not taken twice.
+        assert_eq!(queue.push(&b2, QUEUED), None);
     }
 }
