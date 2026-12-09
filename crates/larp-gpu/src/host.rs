@@ -6879,6 +6879,9 @@ impl Host {
         if runs.is_empty() {
             return;
         }
+        if opt && copyrec::try_send(self, number, copies, &mut runs) {
+            return;
+        }
         let emit_run = |list: &ID3D12GraphicsCommandList,
                         run: &mut [usize],
                         local: &mut [u64; 2 * COPY_CLASSES]| unsafe {
@@ -6947,6 +6950,9 @@ impl Host {
                 let sent = unsafe {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         for (r_idx, run) in runs.iter_mut().enumerate() {
+                            if run.is_empty() {
+                                continue;
+                            }
                             if r_idx > 0 {
                                 list7.Barrier(&[group]);
                             }
@@ -6957,6 +6963,7 @@ impl Host {
                         Ok(())
                     })
                 };
+                lease.closed();
                 if let Err(e) = sent {
                     fail(format_args!("copies could not be sent on the copy queue ({e})"));
                 }
@@ -6974,6 +6981,9 @@ impl Host {
             first_list = Some((lease, list));
         }
         for run in &mut runs {
+            if run.is_empty() {
+                continue;
+            }
             let Some((lease, list)) = first_list.take().or_else(|| self.copy_list()) else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -6988,6 +6998,7 @@ impl Host {
                     Ok(())
                 })
             };
+            lease.closed();
             if let Err(e) = sent {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
             }
@@ -14173,6 +14184,8 @@ pub use window_mode::alt_enter;
 mod cardwait;
 /// `LARP_COPY_SCATTER`: the fed heap's copies as dispatches.
 pub(crate) mod scatter;
+/// `LARP_COPY_PARALLEL`: parallel copy-list recording for large disjoint batches.
+mod copyrec;
 /// `LARP_SEND_AS_PREPARED` (cnf-extras, by way of CNF's larp source of 2026-12-07).
 pub(crate) mod sendprep;
 /// The grey stand-in for 2D texture views not made yet (larpcity #1818).
