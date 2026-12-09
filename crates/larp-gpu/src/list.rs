@@ -318,7 +318,11 @@ fn fresh_list() -> Option<crate::host::HostList> {
             list.open();
             Some(list)
         }
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+        None => crate::host::host().and_then(|h| {
+            let mut list = h.new_list().ok()?;
+            list.mark_title();
+            Some(list)
+        }),
     }
 }
 
@@ -327,7 +331,13 @@ fn fresh_list() -> Option<crate::host::HostList> {
 /// opens it on the thread that records ([`reset`]). One that has run, or a
 /// new one.
 pub(crate) fn spare_list() -> Option<crate::host::HostList> {
-    idle_list().or_else(|| crate::host::host().and_then(|h| h.new_closed_list().ok()))
+    idle_list().or_else(|| {
+        crate::host::host().and_then(|h| {
+            let mut list = h.new_closed_list().ok()?;
+            list.mark_title();
+            Some(list)
+        })
+    })
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -911,7 +921,10 @@ fn new_list(
         newer: [0; 256],
         uploads: Default::default(),
         host: crate::host::host().and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
+            Ok(mut list) => {
+                list.mark_title();
+                Some(list)
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "command lists: no host command list");
                 None
@@ -1106,6 +1119,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
         if !host.is_empty() {
+            list.noted_barrier();
             #[cfg(feature = "diagnostics")]
             crate::barriers::other_barrier(list);
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
@@ -1406,13 +1420,27 @@ extern "system" fn copy_texture_region(
             };
             placed
         } else {
-            let Some((buffer, staging)) = list.upload(host, bytes) else {
-                return;
+            // `LARP_SUBMIT_TRIMS=1`: a footprint that fits a scratch chunk is cut from the
+            // list's chunks (on 512 bytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT), not an
+            // upload buffer of its own made and let go each time (PR #272).
+            let cut = if crate::perf_flags::submit_trims() && bytes <= crate::host::SCRATCH_CHUNK {
+                list.scratch_view_aligned(bytes, 512).map(|(buffer, offset, _, staging)| (buffer.to_owned(), offset, staging))
+            } else {
+                None
             };
-            // The list owns this mapped D3D12 upload buffer. Wine can report
+            let (buffer, offset, staging) = match cut {
+                Some(cut) => cut,
+                None => {
+                    let Some((buffer, staging)) = list.upload(host, bytes) else {
+                        return;
+                    };
+                    (buffer, 0, staging)
+                }
+            };
+            // The list owns this mapped D3D12 upload memory. Wine can report
             // its address as MEM_FREE, so use the host-upload path.
             list.defer_fill(staging, data, bytes as usize, crate::host::StepFrom::FillFootprint);
-            (buffer, 0)
+            (buffer, offset)
         };
         from.resource = buffer.as_raw().cast_const().cast();
         from.footprint.offset = offset;
@@ -1731,11 +1759,8 @@ extern "system" fn resolve(
     {
         crate::cardzones::copies(list);
         use windows::Win32::Foundation::RECT;
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
-        };
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOLVE_MODE_AVERAGE;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-        use windows::core::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
         if unlike(dst, src) {
@@ -1753,7 +1778,8 @@ extern "system" fn resolve(
             if (a.Width, a.Height) == (b.Width, b.Height) {
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
-            } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
+            } else {
+                let list1 = &list.list7;
                 // The console clips a larger source to the destination.
                 let rect = RECT {
                     left: 0,

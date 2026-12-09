@@ -10,17 +10,34 @@
   it goes back to the old count, so play keeps its CPU headroom. A test switch, off by default:
   `LARP_DEFER_UNUSED_COMPUTE=1` stops holding the menu for the compute pipelines no earlier session used and makes
   them in the background instead.
+- **Test switches for less CPU work, all off:** `LARP_PAGE_SENDS=1` (a buffer the game rewrites sends only the
+  pages that changed), `LARP_CELL_CACHE=1` (the recording threads look up their texture records without queuing on
+  one lock), `LARP_LAZY_TOUCH=1` (less bookkeeping per GPU submission), `LARP_PLAY_COMPILERS=2` (two pipeline
+  compile threads once you are in the world), `LARP_OVERLAY_THREAD=1` (the performance and progress panels are
+  drawn on a thread of their own) and `LARP_REGION_KEEP=1` (fewer memory queries for one emulated instruction on
+  Intel and older AMD CPUs).
+- **New, off for testing: a community performance contribution (by uwutaube).** Faster shader clean-up, fewer
+  ray-tracing barriers, a lighter submit path, copies recorded on several threads and quicker first starts, each
+  behind its own switch (README, "PR #272 ports"), plus a paired A/B bench (`scripts/bench-ab.ps1`). On now: fixes for
+  game paths on network and `\\?\` drives, and for descriptor heaps that are destroyed and made again.
 - **Smooth frame pacing is on by default.** The game's frames are held to the time they have lately taken, so they
   come at one even rate (and frame generation's pictures with them) instead of quick-slow-quick. `frame_pacing = cap`
   (F10 → Picture, or `LARP_FRAME_PACING=cap`) goes back to the cap alone.
+- **F10 shows only the settings you can change there.** Settings held to one value, settings fixed for the run by
+  a launch variable or the launcher's Further switches, and the experimental ones (the game's untested fields and
+  rows marked "(untested)") are hidden, and still apply as set; a page left empty (Ray tracing) is skipped. A page
+  with hidden rows says so at its foot; `DEV=1` in Further switches shows everything.
 - **For testing only: `LARP_DEV=1` unlocks every setting.** Put `DEV=1` in Launcher → Advanced → Further switches and
   the F10 menu offers every value of every setting (lamp, sun and soft shadows and global illumination from Low to
   Ultra), settings.ini takes them, and the switches known to break the game take effect. The log says so at the start
   and names each value it let through, and F10's header says "dev mode: settings unlocked". Not for normal play: the
   values it unlocks are the ones that broke the picture for players.
-- **Ray-traced lamp (local) shadows are Medium only.** Low took hair's self-shadow, and above Medium a playtest saw
-  intermittent 16 x 16 blocks in the light; settings.ini, F10, the game's menu and the launcher's High and Ultra
-  ray-tracing presets all keep them at Medium now (the sun's shadows still go up to Ultra).
+- **Lamp shadows are Low until the Medium black-block bug is fixed.** From Medium up, players saw black
+  stair-stepped 16 x 16 blocks where street lamps and other lamps cast shadows (on the ground under people, for one);
+  at Low they are gone. So Low is the default and the only choice: settings.ini, F10, the game's menu and every
+  launcher ray-tracing preset keep ray-traced lamp (local) shadows at Low (the game's own default). The cost: at Low, hair has no shadow of its own, so hair lit from behind looks a
+  little brighter. The sun's shadows still go up to Ultra. For testing, `DEV=1` (Launcher → Advanced → Further
+  switches) lets lamp shadows go up to Medium, High or Ultra again.
 - **New: pick Low end, Medium or High end the first time the launcher opens.** The one that suits your graphics card
   is already picked (8 GB cards and laptops: Low end; 10 to 12 GB: Medium; 16 GB and more: High end). A tier sets
   texture detail, the upscaler and its quality, ray tracing and frame generation, and nothing else; every one can

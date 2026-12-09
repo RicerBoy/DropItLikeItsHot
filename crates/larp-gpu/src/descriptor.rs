@@ -325,6 +325,12 @@ impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
+        // Both are keyed by the `HostHeap`'s address, which a later heap may reuse: they go
+        // before this heap's fields do (RedactedMule/Bad3r, larpcity/larp #1836).
+        if let Some(Some(host)) = self.host.get() {
+            crate::draw::forget_heap(host);
+            crate::memory::forget_heap(host);
+        }
     }
 }
 

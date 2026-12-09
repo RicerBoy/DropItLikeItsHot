@@ -55,6 +55,8 @@ pub struct Menu {
     pub title: String,
     pub hint: String,
     pub rows: Vec<MenuRow>,
+    /// A line after the last row (empty: none), in ash: that a player's run hides rows of the page.
+    pub footnote: String,
     pub selected: usize,
     /// The first row shown.
     pub top: usize,
@@ -170,7 +172,15 @@ pub(crate) fn raster(menu: &Menu, width: u32, height: u32) -> Option<Picture> {
     // The rows shown.
     for slot in 0..VISIBLE_ROWS {
         let i = menu.top + slot;
-        let Some(row) = menu.rows.get(i) else { break };
+        let Some(row) = menu.rows.get(i) else {
+            // The footnote in the slot after the last row.
+            if i == menu.rows.len() && !menu.footnote.is_empty() {
+                let [l, t, r, b] = row_box(slot);
+                let note = text::fit(Face::Body, px(13.0), &menu.footnote, 0.0, px(r - l - 30.0));
+                p.text(Face::Body, px(13.0), px(l + 15.0), mid(Face::Body, 13.0, t, b), &note, ASH, 0.0);
+            }
+            break;
+        };
         let [l, t, r, b] = row_box(slot);
         let on = i == menu.selected;
         if on {
@@ -233,7 +243,7 @@ pub(crate) fn raster(menu: &Menu, width: u32, height: u32) -> Option<Picture> {
     if menu.top > 0 {
         p.polygon(&tri(W - 8.0, ROWS_TOP + 8.0, true), EMBER, 1.0);
     }
-    if menu.top + VISIBLE_ROWS < menu.rows.len() {
+    if menu.top + VISIBLE_ROWS < menu.rows.len() + usize::from(!menu.footnote.is_empty()) {
         p.polygon(&tri(W - 8.0, DESC_TOP - 16.0, false), EMBER, 1.0);
     }
 
@@ -393,6 +403,7 @@ mod tests {
             rows: (0..9)
                 .map(|i| MenuRow { label: format!("Row {i}"), tags: vec![Tag::Restart, Tag::Untested], value: "default (title)".into(), arrows: i != 3, idle: (i == 3).then(|| "needs an upscaler".into()) })
                 .collect(),
+            footnote: "Some settings are hidden: DEV=1 in the launcher's Further switches shows all.".into(),
             selected: 2,
             top: 1,
             editing: true,
@@ -413,6 +424,9 @@ mod tests {
             assert!(p.pixels.iter().any(|c| c[0] > 240 && c[1] < 110 && c[2] < 60));
             assert!(p.pixels.iter().any(|c| c[0] > 230 && c[1] > 225 && c[2] > 220));
         }
+        // A short page: its footnote lands in the slot after its last row.
+        let short = Menu { rows: menu.rows[..3].to_vec(), selected: 0, top: 0, ..menu };
+        assert!(raster(&short, 2560, 1440).is_some());
     }
 }
 
@@ -470,6 +484,7 @@ mod preview {
                 row("Sharpening strength (adv.)", vec![Tag::Restart, Tag::Untested], "title (0.5)", true),
                 row("Texture detail", vec![], "full", true),
             ],
+            footnote: "Some settings are hidden: DEV=1 in the launcher's Further switches shows all.".into(),
             selected: 1,
             top: 0,
             editing: true,

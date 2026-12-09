@@ -406,8 +406,9 @@ namespace Larp
             Same("tier: medium", values("medium", "NVIDIA GeForce RTX 4070"), "textures=full upscaler=dlss upscaler_mode=balanced raytracing=medium framegen=2x");
             Same("tier: high", values("high", "NVIDIA GeForce RTX 4090"), "textures=full upscaler=dlss upscaler_mode=quality raytracing=high framegen=2x");
             Same("tier: high, AMD", values("high", "AMD Radeon RX 7900 XTX"), "textures=full upscaler=fsr upscaler_mode=quality raytracing=high framegen=2x");
-            // Every value is its row's own; the Ray tracing preset keeps sun and lamp shadows Medium or more, and no
-            // tier (nor a preset) writes soft shadows (larp holds them at Low).
+            // Every value is its row's own; the Ray tracing preset keeps sun shadows Medium or more and lamp shadows
+            // Low (larp holds them at Low until the 16 x 16 blocks are fixed), and no tier (nor a preset) writes soft
+            // shadows (larp holds them at Low).
             Opt rays = Array.Find(opts, o => o.Key == "raytracing");
             Same("tier: no preset writes soft shadows", (Array.IndexOf(rays.Inis, "shadow_soft_shadows") < 0).ToString(), "True");
             foreach (string tier in Tiers.All)
@@ -420,8 +421,9 @@ namespace Larp
                         Same("tier " + tier + ": no soft shadows", (p.Key.IndexOf("soft", StringComparison.Ordinal) < 0).ToString(), "True");
                         if (p.Key != "raytracing") continue;
                         string[] preset = rays.Presets[Array.IndexOf(rays.Values, p.Value)];
-                        foreach (string floor in new string[] { "rt_directional_shadows", "rt_local_shadows" })
-                            Same("tier " + tier + ": " + floor + " Medium or more", Array.IndexOf(new string[] { "medium", "high", "ultra" }, preset[Array.IndexOf(rays.Inis, floor)]) >= 0 ? "safe" : preset[Array.IndexOf(rays.Inis, floor)], "safe");
+                        string sun = preset[Array.IndexOf(rays.Inis, "rt_directional_shadows")];
+                        Same("tier " + tier + ": rt_directional_shadows Medium or more", Array.IndexOf(new string[] { "medium", "high", "ultra" }, sun) >= 0 ? "safe" : sun, "safe");
+                        Same("tier " + tier + ": rt_local_shadows Low", preset[Array.IndexOf(rays.Inis, "rt_local_shadows")], "low");
                     }
                     // Nothing the safe-settings rules would put right (frame generation 2x has its upscaler).
                     Store st = new Store();
@@ -694,10 +696,10 @@ namespace Larp
                     return (File.Exists(rt) ? File.ReadAllText(rt).Replace("\r\n", "|") : "(no file)") + " -> " + back.Get("raytracing", "");
                 };
                 Same("ray tracing auto, no file", chosen("auto"), "(no file) -> auto");
-                Same("ray tracing ultra", chosen("ultra"), "[picture]|rt_lod_light_shadows = on|rt_dynamic_shadows = on|bvh_quality = ultra|rt_local_shadows = medium|rt_directional_shadows = ultra| -> ultra");
-                Same("ray tracing high", chosen("high"), "[picture]|rt_lod_light_shadows = on|rt_dynamic_shadows = on|bvh_quality = high|rt_local_shadows = medium|rt_directional_shadows = high| -> high");
-                Same("ray tracing medium", chosen("medium"), "[picture]|rt_lod_light_shadows = default|rt_dynamic_shadows = default|bvh_quality = medium|rt_local_shadows = medium|rt_directional_shadows = medium| -> medium");
-                Same("ray tracing low", chosen("low"), "[picture]|rt_lod_light_shadows = off|rt_dynamic_shadows = default|bvh_quality = low|rt_local_shadows = medium|rt_directional_shadows = medium| -> low");
+                Same("ray tracing ultra", chosen("ultra"), "[picture]|rt_lod_light_shadows = on|rt_dynamic_shadows = on|bvh_quality = ultra|rt_local_shadows = low|rt_directional_shadows = ultra| -> ultra");
+                Same("ray tracing high", chosen("high"), "[picture]|rt_lod_light_shadows = on|rt_dynamic_shadows = on|bvh_quality = high|rt_local_shadows = low|rt_directional_shadows = high| -> high");
+                Same("ray tracing medium", chosen("medium"), "[picture]|rt_lod_light_shadows = default|rt_dynamic_shadows = default|bvh_quality = medium|rt_local_shadows = low|rt_directional_shadows = medium| -> medium");
+                Same("ray tracing low", chosen("low"), "[picture]|rt_lod_light_shadows = off|rt_dynamic_shadows = default|bvh_quality = low|rt_local_shadows = low|rt_directional_shadows = medium| -> low");
                 Same("ray tracing auto, over low", chosen("auto"), "[picture]|rt_lod_light_shadows = default|rt_dynamic_shadows = default|bvh_quality = default|rt_local_shadows = default|rt_directional_shadows = default| -> auto");
                 // A mix from the F10 menu is Custom, and Play leaves it alone.
                 File.WriteAllText(rt, "[untested]\r\nrt_local_shadows = high\r\nbvh_quality = low\r\n");

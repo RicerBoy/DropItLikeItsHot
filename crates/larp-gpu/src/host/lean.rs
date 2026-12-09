@@ -20,7 +20,7 @@ impl<T> Declared<T> {
         Self::with(crate::perf_flags::submit_lean())
     }
 
-    fn with(lean: bool) -> Self {
+    pub(super) fn with(lean: bool) -> Self {
         Declared {
             list: Vec::new(),
             index: lean.then(FastMap::default),

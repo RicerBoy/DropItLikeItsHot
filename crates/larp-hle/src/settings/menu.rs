@@ -77,9 +77,59 @@ enum Item {
     ClearWeather,
 }
 
-/// The rows of page `page`: a topic's options (not one given at the launch
-/// alone), in the table's order; About's two.
+/// The line after a page's last row where a player's run hides some of its rows ([`hidden`]).
+const HIDDEN_HINT: &str = "Some settings are hidden: DEV=1 in the launcher's Further switches shows all.";
+
+/// Whether a player's run hides option `o`'s row from F10 as one the menu cannot change: its list
+/// has one value (a guard's lock: `rt_local_shadows` Medium only, `shadow_soft_shadows` Low only), a
+/// variable of the environment fixes it for the run (the launcher's Further switches, a launch
+/// variable), or it is experimental ([`larp_game::settings::Setting::experimental`]: the untested
+/// group, the rows labelled "(untested)"). A developer's run (`LARP_DEV=1`) shows every row. Only the
+/// row is hidden: the option's value applies as before (settings.ini, the defaults, the guards).
+/// A row greyed out by another ([`idle`]) stays: it can change once that one does.
+fn hidden(s: &State, o: usize) -> bool {
+    let opt = &s.opts[o];
+    !larp_core::sense::dev() && (opt.def.choices.len() < 2 || opt.env.is_some() || opt.def.experimental())
+}
+
+/// The rows of page `page` as F10 shows them: [`every_item`] less the options a player's run hides
+/// ([`hidden`]).
 fn items(s: &State, page: usize) -> Vec<Item> {
+    let mut list = every_item(s, page);
+    list.retain(|&i| !matches!(i, Item::Opt(o) if hidden(s, o)));
+    list
+}
+
+/// Whether a player's run hides any row of page `page` (its footnote says so).
+fn hides(s: &State, page: usize) -> bool {
+    items(s, page).len() != every_item(s, page).len()
+}
+
+/// The pages F10 offers, in order: those with a row to show (a player's run can hide every row of
+/// one); About always.
+fn pages(s: &State) -> Vec<usize> {
+    (0..PAGES).filter(|&p| !items(s, p).is_empty()).collect()
+}
+
+/// The page offered after `page` (before it, not `forward`), round the end.
+fn turn(s: &State, page: usize, forward: bool) -> usize {
+    let offered = pages(s);
+    (1..=PAGES)
+        .map(|k| if forward { (page + k) % PAGES } else { (page + PAGES - k % PAGES) % PAGES })
+        .find(|p| offered.contains(p))
+        .unwrap_or(PAGES - 1)
+}
+
+/// The menu off a page with nothing to show, to the next one offered.
+fn settle(s: &mut State) {
+    if items(s, s.menu.page).is_empty() {
+        s.menu.page = turn(s, s.menu.page, true);
+    }
+}
+
+/// Every row of page `page`: a topic's options (not one given at the launch
+/// alone), in the table's order; About's three.
+fn every_item(s: &State, page: usize) -> Vec<Item> {
     match TOPICS.get(page) {
         Some(&topic) => {
             let mut list: Vec<Item> =
@@ -177,6 +227,7 @@ pub fn input(held: u32, anything: bool) -> bool {
         } else {
             s.menu.open = true;
             s.menu.swallow = false;
+            settle(s);
             s.menu.playstation = playstation(s);
             show(s);
         }
@@ -248,6 +299,7 @@ fn fixed(s: &State, o: usize) -> Option<&'static str> {
 }
 
 fn act_on(s: &mut State, act: u32) {
+    settle(s);
     let page = s.menu.page;
     let list = items(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
@@ -277,9 +329,9 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.cursor[page] = (at + 1) % list.len();
     } else if act & PREV_PAGE != 0 {
-        s.menu.page = (page + PAGES - 1) % PAGES;
+        s.menu.page = turn(s, page, false);
     } else if act & NEXT_PAGE != 0 {
-        s.menu.page = (page + 1) % PAGES;
+        s.menu.page = turn(s, page, true);
     } else if act & (LEFT | RIGHT | CONFIRM | DEFAULT) != 0 {
         match item {
             Item::Opt(o) => match fixed(s, o) {
@@ -313,10 +365,10 @@ fn act_on(s: &mut State, act: u32) {
         close(s);
         return;
     }
-    // The cursor's row stays in view.
+    // The cursor's row stays in view, and on the last row the footnote too.
     let page = s.menu.page;
     let at = s.menu.cursor[page];
-    s.menu.top[page] = in_view(s.menu.top[page], at);
+    s.menu.top[page] = view_top(s.menu.top[page], at, items(s, page).len(), hides(s, page));
 }
 
 /// The next place from `e` by `by` (1 right, the list's length less one left) in option `o`'s list
@@ -370,6 +422,13 @@ fn in_view(top: usize, at: usize) -> usize {
     } else {
         top
     }
+}
+
+/// The first row shown so that row `at` of `len` is in view, from `top`; with a footnote after the
+/// last row (`footnote`), the last row brings it into view too.
+fn view_top(top: usize, at: usize, len: usize, footnote: bool) -> usize {
+    let below = if footnote && at + 1 >= len { at + 1 } else { at };
+    in_view(in_view(top, below), at)
 }
 
 /// The file's value of option `o` becomes `to`: written to the file at
@@ -517,10 +576,11 @@ fn show(s: &State) {
         (status, warn) = (note.clone(), *w);
     }
     let topic = TOPICS.get(page).copied();
+    let offered = pages(s);
     overlay::show_menu(View {
         version: header_version(&version(), larp_core::sense::dev()),
-        pages: (0..PAGES).map(|p| page_name(p).to_owned()).collect(),
-        page,
+        pages: offered.iter().map(|&p| page_name(p).to_owned()).collect(),
+        page: offered.iter().position(|&p| p == page).unwrap_or(0),
         title: page_name(page).to_owned(),
         hint: match topic {
             None => format!("larp-dilih {}", version()),
@@ -529,6 +589,7 @@ fn show(s: &State) {
             Some(t) => t.hint().to_owned(),
         },
         rows,
+        footnote: if hides(s, page) { HIDDEN_HINT.to_owned() } else { String::new() },
         selected: at,
         top: s.menu.top[page].min(at),
         editing: s.menu.edit.is_some(),
@@ -648,26 +709,160 @@ mod tests {
     fn steps(dev: bool, key: &str, from: &str) -> Vec<String> {
         larp_core::sense::dev_for_this_thread(Some(dev));
         let mut s = state_of(&[(key, from)], super::super::unlocked);
-        larp_core::sense::dev_for_this_thread(None);
+        // The list is the run's as made above; dev mode from here on only shows the row (a player's
+        // run hides a one-value row and the untested ones).
+        larp_core::sense::dev_for_this_thread(Some(true));
         let o = on_row(&mut s, key);
         let n = s.opts[o].def.choices.len() + 1;
-        (0..n)
+        let stepped = (0..n)
             .map(|_| {
                 act_on(&mut s, RIGHT);
                 s.opts[o].text(s.menu.edit.and_then(pick))
             })
-            .collect()
+            .collect();
+        larp_core::sense::dev_for_this_thread(None);
+        stepped
     }
 
     #[test]
     fn a_developers_run_offers_every_value_in_f10() {
-        assert_eq!(steps(true, "rt_local_shadows", "medium"), ["high", "ultra", "title", "low", "medium"]);
-        assert_eq!(steps(false, "rt_local_shadows", "medium"), ["title", "medium"]);
+        assert_eq!(steps(true, "rt_local_shadows", "low"), ["medium", "high", "ultra", "title", "low"]);
+        assert_eq!(steps(false, "rt_local_shadows", "low"), ["title", "low"]);
         assert_eq!(steps(true, "shadow_soft_shadows", "low"), ["medium", "high", "ultra", "title", "low"]);
         assert_eq!(steps(false, "shadow_soft_shadows", "low"), ["title", "low"]);
         assert_eq!(steps(true, "rt_directional_shadows", "medium"), ["high", "ultra", "title", "low", "medium"]);
         assert_eq!(steps(true, "global_illumination_quality", "high"), ["ultra", "title", "low", "medium", "high"]);
         assert_eq!(steps(false, "global_illumination_quality", "high"), ["title", "low", "medium", "high"]);
+    }
+
+    /// The options F10 shows over every page, by key.
+    fn shown_keys(s: &State) -> Vec<&'static str> {
+        (0..PAGES).flat_map(|p| items(s, p)).filter_map(|i| if let Item::Opt(o) = i { Some(s.opts[o].def.key) } else { None }).collect()
+    }
+
+    /// [`state_with`] with the upscaler fixed off by `LARP_UPSCALER`, as a launch variable would.
+    fn state_with_the_upscaler_fixed() -> State {
+        let mut s = state_with(&[]);
+        let up = s.opts.iter().position(|o| o.def.key == "upscaler").unwrap();
+        assert_eq!(s.opts[up].def.env, Some("LARP_UPSCALER"));
+        s.opts[up].env = Some(("off".into(), 0.0));
+        s
+    }
+
+    #[test]
+    fn a_players_f10_hides_the_rows_it_cannot_change() {
+        larp_core::sense::dev_for_this_thread(Some(false));
+        let s = state_with_the_upscaler_fixed();
+        let shown = shown_keys(&s);
+        // One value (the guards' locks), fixed by the environment, experimental: hidden.
+        for key in ["rt_local_shadows", "shadow_soft_shadows", "upscaler", "water_quality", "global_illumination_quality", "rt_clarity", "gi_high_plus"] {
+            assert!(!shown.contains(&key), "{key} is hidden");
+        }
+        // Greyed out by another row: shown, with why.
+        for key in ["upscaler_mode", "frame_generator", "weather_hold", "hdr_vignette", "first_person_fov"] {
+            assert!(shown.contains(&key), "{key} is shown");
+            assert!(idle(&s, s.opts.iter().position(|o| o.def.key == key).unwrap()).is_some(), "{key} is greyed out");
+        }
+        // Exactly the rows the rule leaves.
+        for (o, opt) in s.opts.iter().enumerate().filter(|(_, o)| !o.def.at_launch()) {
+            let locked = opt.def.choices.len() < 2 || opt.env.is_some() || opt.def.experimental();
+            assert_eq!(shown.contains(&opt.def.key), !locked, "{}", opt.def.key);
+            assert_eq!(hidden(&s, o), locked, "{}", opt.def.key);
+        }
+        // The pages with hidden rows say so; About hides nothing.
+        let rt = TOPICS.iter().position(|&t| t == Topic::RayTracing).unwrap();
+        assert!(hides(&s, rt));
+        assert!(!pages(&s).contains(&rt), "every Ray tracing row is untested or locked: the page is skipped");
+        assert!(!hides(&s, PAGES - 1));
+        // A developer's run shows every row of the file, the same state.
+        larp_core::sense::dev_for_this_thread(Some(true));
+        let mut got = shown_keys(&s);
+        larp_core::sense::dev_for_this_thread(None);
+        let mut want: Vec<&str> = s.opts.iter().filter(|o| !o.def.at_launch()).map(|o| o.def.key).collect();
+        want.sort_unstable();
+        got.sort_unstable();
+        assert_eq!(got, want);
+        larp_core::sense::dev_for_this_thread(Some(true));
+        assert!((0..PAGES).all(|p| !hides(&s, p)));
+        assert_eq!(pages(&s), (0..PAGES).collect::<Vec<_>>());
+        larp_core::sense::dev_for_this_thread(None);
+    }
+
+    #[test]
+    fn moving_through_a_page_skips_its_hidden_rows() {
+        larp_core::sense::dev_for_this_thread(Some(false));
+        let mut s = state_with_the_upscaler_fixed();
+        for page in pages(&s) {
+            s.menu.page = page;
+            let list = items(&s, page);
+            let n = list.len();
+            assert!(n > 0, "{} offered with no row", page_name(page));
+            // Down round the page: every row once, each a shown one, back to the first.
+            let mut seen = Vec::new();
+            for _ in 0..n {
+                act_on(&mut s, DOWN);
+                let at = s.menu.cursor[page];
+                assert!(at < n, "{}: cursor {at} of {n}", page_name(page));
+                assert!(!matches!(list[at], Item::Opt(o) if hidden(&s, o)));
+                // The cursor's row in view; on the last row the footnote's slot too.
+                let top = s.menu.top[page];
+                assert!(top <= at && at < top + VISIBLE_ROWS, "{}: row {at} from {top}", page_name(page));
+                if at + 1 == n && hides(&s, page) {
+                    assert!(n < top + VISIBLE_ROWS, "{}: the footnote is in view", page_name(page));
+                }
+                seen.push(at);
+            }
+            assert_eq!(s.menu.cursor[page], 0);
+            seen.sort_unstable();
+            assert_eq!(seen, (0..n).collect::<Vec<_>>());
+            // Up from the first goes to the last.
+            act_on(&mut s, UP);
+            assert_eq!(s.menu.cursor[page], n - 1);
+            act_on(&mut s, DOWN);
+        }
+        larp_core::sense::dev_for_this_thread(None);
+    }
+
+    #[test]
+    fn a_page_with_every_row_hidden_is_skipped() {
+        larp_core::sense::dev_for_this_thread(Some(false));
+        // Every row of the Upscaling page fixed by the environment.
+        let mut s = state_with(&[]);
+        let up = TOPICS.iter().position(|&t| t == Topic::Upscaling).unwrap();
+        for o in s.opts.iter_mut().filter(|o| o.def.topic() == Topic::Upscaling) {
+            o.env = Some(("1".into(), 1.0));
+        }
+        assert!(items(&s, up).is_empty());
+        let offered = pages(&s);
+        assert!(!offered.contains(&up) && offered.contains(&(up - 1)) && offered.contains(&(PAGES - 1)));
+        // The pages round, either way: the offered ones in order, never the empty one.
+        s.menu.page = offered[0];
+        for k in 1..=offered.len() {
+            act_on(&mut s, NEXT_PAGE);
+            assert_eq!(s.menu.page, offered[k % offered.len()]);
+        }
+        for k in (0..offered.len()).rev() {
+            act_on(&mut s, PREV_PAGE);
+            assert_eq!(s.menu.page, offered[k]);
+        }
+        // Left on the empty page, the next press moves off it.
+        s.menu.page = up;
+        act_on(&mut s, DOWN);
+        assert_eq!(s.menu.page, turn(&s, up, true));
+        assert_ne!(s.menu.page, up);
+        // A developer's run offers it.
+        larp_core::sense::dev_for_this_thread(Some(true));
+        assert!(pages(&s).contains(&up));
+        larp_core::sense::dev_for_this_thread(None);
+    }
+
+    #[test]
+    fn the_last_row_brings_the_footnote_into_view() {
+        assert_eq!(view_top(0, 2, 3, true), 0);
+        assert_eq!(view_top(0, VISIBLE_ROWS - 1, VISIBLE_ROWS, true), 1);
+        assert_eq!(view_top(0, VISIBLE_ROWS - 1, VISIBLE_ROWS, false), 0);
+        assert_eq!(view_top(0, 9, 10, true), 10 + 1 - VISIBLE_ROWS);
+        assert_eq!(view_top(5, 0, 10, true), 0);
     }
 
     #[test]

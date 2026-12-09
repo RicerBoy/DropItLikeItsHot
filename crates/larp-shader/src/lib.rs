@@ -107,6 +107,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_BVH_FENCES",
     "LARP_COLOUR_GUARD",
     "LARP_CVT_SATURATE",
+    "LARP_DXIL_EXACT",
     "LARP_DXIL_OPT",
     "LARP_DXIL_SALT",
     "LARP_EXEC_LOAD_SKIPS",

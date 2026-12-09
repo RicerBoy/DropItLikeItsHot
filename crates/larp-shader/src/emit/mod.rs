@@ -324,9 +324,12 @@ fn amd_switches_default_on_amd_windows_only() {
 ///   64 one read for one place of a buffer the program cannot change,
 ///   over the blocks above it; 256 loop-invariant arithmetic moved out of
 ///   its loops (only with `LARP_DXIL_OPT=1`, whatever the number), 512 more
-///   constant identities (only when asked: by number, or by `LARP_DXIL_OPT=1`).
+///   constant identities (only when asked: by number, or by `LARP_DXIL_OPT=1`),
+///   1024 PR #272's exact integer folds (only when asked: by number, or by
+///   `LARP_DXIL_EXACT=1`).
 ///
-/// `LARP_DXIL_OPT=1` adds 256 and 512 to what `LARP_SHADER_OPT` gives.
+/// `LARP_DXIL_OPT=1` adds 256 and 512 to what `LARP_SHADER_OPT` gives;
+/// `LARP_DXIL_EXACT=1` adds 1024.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -336,7 +339,8 @@ pub fn shader_opt() -> u32 {
         let more = std::env::var("LARP_DXIL_OPT").is_ok_and(|v| v.trim() == "1");
         let asked = parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref());
         // The loop pass moves code where it did not run: an A/B of its own, not in an "every pass" number.
-        if more { asked | bitcode::opt::DXIL_OPT } else { asked & !bitcode::opt::LICM }
+        let asked = if more { asked | bitcode::opt::DXIL_OPT } else { asked & !bitcode::opt::LICM };
+        if dxil_exact_on() { asked | bitcode::opt::EXACT } else { asked }
     });
     // A program [`by_hash`]'s `OPT_PASSES` names: held to its entry's passes too.
     match by_hash::opt_passes_of(by_hash::current_hash()) {
@@ -345,8 +349,32 @@ pub fn shader_opt() -> u32 {
     }
 }
 
-/// `LARP_SHADER_OPT`'s value; every pass but `LARP_DXIL_OPT`'s when it
-/// is unset or unreadable.
+/// `LARP_DXIL_EXACT=1` (off): PR #272's exact translation forms (uwutaube): the
+/// lowering's (`lower::levers`) and the clean-up pass [`bitcode::opt::EXACT`]. Part of
+/// the translation: in [`crate::SWITCHES`].
+pub(crate) fn dxil_exact_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_dxil_exact(std::env::var("LARP_DXIL_EXACT").ok().as_deref()))
+}
+
+fn parse_dxil_exact(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+#[cfg(test)]
+#[test]
+fn dxil_exact_is_off_unless_one() {
+    assert!(!parse_dxil_exact(None));
+    assert!(!parse_dxil_exact(Some("0")));
+    assert!(!parse_dxil_exact(Some("on")));
+    assert!(parse_dxil_exact(Some(" 1 ")));
+    // Not in the passes an unset `LARP_SHADER_OPT` gives.
+    assert_eq!(parse_shader_opt(None) & bitcode::opt::EXACT, 0);
+    assert_eq!(bitcode::opt::DEFAULT & bitcode::opt::EXACT, 0);
+}
+
+/// `LARP_SHADER_OPT`'s value; every pass but `LARP_DXIL_OPT`'s and
+/// `LARP_DXIL_EXACT`'s when it is unset or unreadable.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
     let parsed = value
         .map(str::trim)

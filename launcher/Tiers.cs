@@ -2,7 +2,7 @@
 // end settings"): at the first start a choice of Low end, Medium or High end, the one for this card preselected; the
 // Picture page's Settings tier button opens it again at any time. A tier sets only its own rows (texture detail, the
 // upscaler and its quality, the Ray tracing row's preset and frame generation), with the rows' own values. The Ray
-// tracing presets keep the shadow floors (sun and lamp shadows Medium at least); soft shadows are larp's own, held
+// tracing presets keep the shadow limits (sun shadows Medium at least, lamp shadows Low); soft shadows are larp's own, held
 // at Low (larp-game settings.rs QUALITY_LOW_ONLY), and no tier writes them.
 using System;
 using System.Collections.Generic;

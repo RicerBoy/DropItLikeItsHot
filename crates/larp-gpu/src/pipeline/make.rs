@@ -1166,6 +1166,7 @@ fn listed() {
         tracing::info!(
             listed = list.len(),
             queued,
+            in_the_background = BACKGROUND_QUEUED.load(Ordering::Relaxed),
             warm = ?warm(),
             used_listed = used_keys().map_or(0, HashSet::len),
             quad_mask_variants = variants,
@@ -1757,7 +1758,34 @@ static PLAY_WORKERS: AtomicU64 = AtomicU64::new(0);
 fn active_workers() -> u64 {
     let menu = HOLD.load(Ordering::Relaxed);
     let n = if menu { &MENU_WORKERS } else { &PLAY_WORKERS };
-    n.load(Ordering::Relaxed).max(1)
+    let n = n.load(Ordering::Relaxed);
+    let world = WORLD_WORKERS.load(Ordering::Relaxed);
+    workers_now(n, menu, world, world != 0 && crate::capture::in_world())
+}
+
+/// `LARP_PLAY_COMPILERS=<n>` (test switch, default off; `2` in the A/B):
+/// once the title's world is in (a frame of 500 draws or more presented,
+/// `crate::capture::in_world`, after the menu's hold), at most `n` workers
+/// make pipelines at once, a third tier after the menu's and the loading's
+/// ([`active_workers`]). In play the workers make the few pipelines the
+/// title creates there and the chunks' ahead of their use; a dozen compiles
+/// in the driver at once take CPU and memory the title's own threads want
+/// (larping-clanker's larp PR #3740, there after the render phases were
+/// built). `LARP_PRELOAD_THREADS` keeps setting the menu's and loading's
+/// counts. 0: off.
+static WORLD_WORKERS: AtomicU64 = AtomicU64::new(0);
+
+/// The workers that may make pipelines at once: `n` (the menu's or the
+/// loading's, [`worker_count`]), at most `world` ([`WORLD_WORKERS`], 0: no
+/// limit) once `in_world` and the menu's hold is over; at least one.
+fn workers_now(n: u64, menu: bool, world: u64, in_world: bool) -> u64 {
+    let n = if !menu && in_world && world > 0 { n.min(world) } else { n };
+    n.max(1)
+}
+
+/// [`WORLD_WORKERS`] as `LARP_PLAY_COMPILERS` asks: a count 1 to 32, else 0.
+fn world_workers_asked(v: Option<&str>) -> u64 {
+    v.and_then(|v| v.trim().parse::<u64>().ok()).filter(|n| (1..=32).contains(n)).unwrap_or(0)
 }
 
 fn next() -> (Arc<Pending>, bool, bool) {
@@ -1838,6 +1866,11 @@ fn workers() -> bool {
         let (workers, in_play) = worker_count();
         MENU_WORKERS.store(workers as u64, Ordering::Relaxed);
         PLAY_WORKERS.store(in_play as u64, Ordering::Relaxed);
+        let world = world_workers_asked(std::env::var("LARP_PLAY_COMPILERS").ok().as_deref());
+        if world > 0 {
+            WORLD_WORKERS.store(world, Ordering::Relaxed);
+            tracing::info!(in_world = world, "LARP_PLAY_COMPILERS: at most {world} pipeline workers make pipelines at once once the world is in");
+        }
         crate::cpus::bulk_pool("pipeline makers", workers);
         for i in 0..workers {
             let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
@@ -2022,6 +2055,25 @@ fn preload_asked(value: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `LARP_PLAY_COMPILERS`: the third tier only once the world is in and
+    /// the hold is over; never more than the tier below it; off at 0.
+    #[test]
+    fn play_compilers_cap_only_in_the_world() {
+        // (n, menu, world, in_world) -> workers
+        assert_eq!(workers_now(16, true, 2, true), 16);
+        assert_eq!(workers_now(12, false, 2, false), 12);
+        assert_eq!(workers_now(12, false, 2, true), 2);
+        assert_eq!(workers_now(12, false, 0, true), 12);
+        assert_eq!(workers_now(1, false, 2, true), 1);
+        assert_eq!(workers_now(0, false, 0, false), 1);
+        assert_eq!(world_workers_asked(None), 0);
+        assert_eq!(world_workers_asked(Some("2")), 2);
+        assert_eq!(world_workers_asked(Some(" 3 ")), 3);
+        assert_eq!(world_workers_asked(Some("0")), 0);
+        assert_eq!(world_workers_asked(Some("99")), 0);
+        assert_eq!(world_workers_asked(Some("on")), 0);
+    }
 
     #[test]
     fn quad_variants_by_target_set_only_when_asked_for() {

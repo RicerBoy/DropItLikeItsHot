@@ -150,6 +150,13 @@ pub const BREAKING: &[Breaking] = &[
         breaks: "the card: device removed at load",
         evidence: "runs PERF-SO-arm1 and PERF-SO-arm2 (with LARP_SHIFT_CLAMP), 2026-12-06",
     },
+    // Modes 3 and 4 (uwutaube's PR #272): PREFER_FAST_BUILD on bottom levels. 1 and 2 (fast trace) pass.
+    Breaking {
+        name: "LARP_RT_FAST_TRACE",
+        bad: &["3", "4"],
+        breaks: "reflections: PREFER_FAST_BUILD on bottom levels gives possibly blocky reflections",
+        evidence: "BLAS FAST_BUILD, run AO177 (2026-12-03)",
+    },
 ];
 
 /// Whether `value` of switch `b` is one that breaks.
@@ -228,6 +235,11 @@ mod tests {
         // Any on word of a plain switch.
         assert_eq!(names(&[("LARP_SHIFT_CLAMP", "on"), ("LARP_CLAMP_RANGE", "1")]), ["LARP_SHIFT_CLAMP", "LARP_CLAMP_RANGE"]);
         assert!(names(&[("LARP_SHIFT_CLAMP", "0"), ("LARP_CLAMP_RANGE", "off"), ("LARP_RT_FAST_TRACE", "1")]).is_empty());
+        // A mode of a switch: fast trace passes, fast build is held back.
+        assert!(names(&[("LARP_RT_FAST_TRACE", "2")]).is_empty());
+        assert!(names(&[("LARP_RT_FAST_TRACE", "0")]).is_empty());
+        assert_eq!(names(&[("LARP_RT_FAST_TRACE", "3")]), ["LARP_RT_FAST_TRACE"]);
+        assert_eq!(names(&[("LARP_RT_FAST_TRACE", " 4 ")]), ["LARP_RT_FAST_TRACE"]);
         assert!(names(&[]).is_empty());
     }
 

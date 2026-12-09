@@ -48,6 +48,17 @@
 //!   sign-bit moves on the bits (a host `fabs`/`fneg` may flush a denormal or quiet a
 //!   signalling NaN), and `v_cvt_rpi_i32_f32` floors the exact `x + 0.5` (an f32 add first
 //!   rounds 0.49999997 up to 1.0 and moves odd integers in [2^23, 2^24) by one).
+//!
+//! From larpcity/larp PR #272 (uwutaube; GPL-3.0-or-later; CREDITS.md), off unless `1`:
+//!
+//! - `LARP_DXIL_EXACT`: integer `max`/`min`/`min3`/`max3`/`med3` (32- and 16-bit) as DXIL
+//!   `IMax`/`IMin`/`UMax`/`UMin` instead of a compare and a select; `v_mul_u32_u24` and
+//!   `v_mad_u32_u24` take their 24-bit operands by one mask instead of two shifts; packed
+//!   16-bit float halves are not masked to 16 bits again (the narrowing gives no more);
+//!   with `LARP_F16_NATIVE=1` too, an f16 result that is already a half (`max`, `min`,
+//!   `min3`, `max3`, `med3` and the roundings of halves, clamped or not, no output
+//!   modifier) is narrowed without rounding (GIMZZY's exact `f16_short`). The same switch
+//!   adds `bitcode::opt::EXACT`. Exact: the same bits for every input.
 
 use std::collections::HashSet;
 
@@ -92,6 +103,11 @@ pub(super) fn minmax_skips(m: &Module, a: V, b: V) -> bool {
 fn never_both_zero(a: Option<f32>, b: Option<f32>) -> bool {
     let nonzero = |k: Option<f32>| k.is_some_and(|k| k.to_bits() & 0x7FFF_FFFF != 0);
     nonzero(a) || nonzero(b)
+}
+
+/// `LARP_DXIL_EXACT=1`: see the module comment (one switch with `bitcode::opt::EXACT`).
+pub(super) fn dxil_exact_on() -> bool {
+    crate::emit::dxil_exact_on()
 }
 
 pub(super) fn bfe_native_on() -> bool {

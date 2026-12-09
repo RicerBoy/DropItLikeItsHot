@@ -80,7 +80,7 @@ right click puts it back to its default. The settings the F10 menu also has
 frame rate cap, texture detail, first person, HUD placement and scale, the performance panel's position and size)
 and the Ray tracing row (Auto, Ultra, High, Medium, Low: the sun's and local
 shadows, the structures' quality and the moving and distant-light shadows
-together; sun and lamp shadows stay Medium at least; a mix made in F10 shows as
+together; sun shadows stay Medium at least and lamp shadows Low; a mix made in F10 shows as
 Custom and is left alone) are written to the game's `settings.ini` and read from it, so the launcher and
 the F10 menu show and change the same values; the others are given as `LARP_*`
 variables. It moves the game's window onto the chosen display and makes it
@@ -211,6 +211,12 @@ without them Windows' Segoe UI and Consolas stand in). Text is rasterised at the
 - Pages: Display, Upscaling, Ray tracing, Detail (the game's own detail settings), Frame generation, Controller,
   Performance overlay, About. A row's RESTART mark: taken at the next start; UNTESTED: the game reads it, its
   effect here is not known; ENV: a `LARP_*` variable fixes it.
+- A player's run shows only the rows F10 can change: a setting held to one value (lamp shadows Medium, soft
+  shadows Low), one a `LARP_*` variable fixes for the run (a launch variable, the launcher's Further switches)
+  and the experimental ones (the untested group, rows labelled "(untested)") are hidden, their values applied
+  as before; a page with nothing left (Ray tracing) is skipped, and a page with hidden rows ends with "Some
+  settings are hidden: DEV=1 in the launcher's Further switches shows all." Rows greyed out by another row stay.
+  In a developer's run (`LARP_DEV=1`) every row shows, as before.
 - Pad: up / down move, left / right step the value (A sets it, B cancels), Y back to default, LB / RB pages, B
   closes. Keyboard: arrows, Enter, Escape, Delete or Backspace, Page Up / Page Down or Tab. The game gets no input
   while the menu is open.
@@ -1051,6 +1057,8 @@ stay as the title asked, and the prebuild sizes the title is told take the same 
 | `0` (default) | none: the title's flags |
 | `1` | top levels, and bottom levels built without `ALLOW_UPDATE` (never refitted) |
 | `2` | every build, updates included |
+| `3` | as 1, and `PREFER_FAST_BUILD` on bottom levels built with `ALLOW_UPDATE` (PR #272; on the breaking list: ignored unless `LARP_DEV=1`) |
+| `4` | `PREFER_FAST_BUILD` on every build (PR #272; on the breaking list: ignored unless `LARP_DEV=1`) |
 
 The mode is logged once; the RT report line of a diagnostics build
 (`--features diagnostics`, `LARP_LOG=info,larp_gpu::rt=debug`)
@@ -1062,6 +1070,8 @@ counts the builds it changed a frame.
 buffers they wrote alone (UAV barriers on those resources) instead of on every unordered-access write before them.
 Less card idle inside the structure builds where other compute work is in flight. From CNF's larp 2026-12-07 by way
 of cuddlyblanket/larp-frontier (bdbfdeb50; on by default there), `crates/larp-gpu/src/rt.rs` `uav_barrier_for`.
+Since 1.3 (PR #272, uwutaube) the barrier after a call's builds is narrowed the same way: on what the builds wrote
+alone (the scratch, the destinations, the positions pool, the post-build buffer).
 The instance-table pass keeps the full barrier either way: the title's own compute writes to the instance buffer it
 reads must land first (funk-larp 13fdf3c31).
 
@@ -1091,10 +1101,12 @@ a `larp run` option asks. The nearest safe or sensible value runs instead and th
 | Setting or switch | Bad value | What it breaks | Evidence | Now |
 |---|---|---|---|---|
 | `rt_directional_shadows` (ray-traced sun shadows) | Low (the title's own value) | blocky shadow tiles | run N12-122-sunLow, 6a8d14ccd | Medium at least; not offered in F10 or the launcher |
+| `rt_local_shadows` (ray-traced lamp shadows) | Medium, High, Ultra | black stair-stepped 16 x 16 blocks where lamps cast shadows (Low's cost: no self-shadow on hair, brighter backlit hair) | #244, 1.3 playtest (RTX 4080 SUPER, Medium) | Low only; not offered above Low in F10 or the launcher |
 | `LARP_NVIDIA_SHADOW_REPLACE` | `1` | 16 x 16 shadow blocks above Low soft and lamp shadows (#180); NVIDIA 616.x drivers run out of memory compiling it | 6049d96b2, gamingwithhomie/larp #249 | ignored unless `LARP_DEV=1` |
 | `LARP_AMD_GLASS_PREPASS` | `1` | AMD cards: amdxc64 crashes compiling the breakable-glass prepass | c4d9f9c4f | ignored unless `LARP_DEV=1` |
 | `LARP_NO_SCREEN_GRADIENT` (the launcher's Screen gradient Off) | `1` | the sky: blocks around the sun for some players | #203 | ignored unless `LARP_DEV=1`; the launcher row is held On |
 | `LARP_SHIFT_CLAMP`, `LARP_CLAMP_RANGE` (perf/shader-overhead, not in 1.2.4) | on | the card: device removed at load | runs PERF-SO-arm1, PERF-SO-arm2 | ignored unless `LARP_DEV=1` |
+| `LARP_RT_FAST_TRACE` | `3`, `4` | reflections: PREFER_FAST_BUILD on bottom levels gives possibly blocky reflections | BLAS FAST_BUILD, run AO177 | ignored unless `LARP_DEV=1` |
 
 **For developers:** `LARP_DEV=1` (the launcher: `DEV=1` in Advanced → Further switches) turns every guard off,
 for testing a fix; not for normal play. The switches above take effect, and every setting the safe settings
@@ -1103,15 +1115,16 @@ whole list (low to ultra), settings.ini reads them, and what is written runs as 
 the defaults stay a player's (soft shadows and global illumination keep the title's own). The log says
 `LARP_DEV=1: every settings guard is off (developer override)` at the start and
 `LARP_DEV=1: <key>=<value> allowed (normally refused: breaks <what>)` once for each value or switch it let
-through; F10's header shows `(dev mode: settings unlocked)` after the version. The launcher's own rows are
-unchanged (its ray-tracing presets keep lamp shadows at Medium), but a mix set in F10 reads as Custom there
+through; F10's header shows `(dev mode: settings unlocked)` after the version, and F10 shows every row (a
+player's run hides the ones it cannot change: see The F10 menu). The launcher's own rows are
+unchanged (its ray-tracing presets keep lamp shadows at Low), but a mix set in F10 reads as Custom there
 and Play leaves it alone. Without `LARP_DEV=1` the switches above are taken out of the environment at the
 start, so nothing reads them. (The "makes no sense" fixes, such as DLSS on a card without it or a value
 that is not a choice, stay on.)
 
-Since 1.2.3's shadow fixes, soft shadows High and lamp shadows Low draw clean and are not limited. Left at
-"default", soft shadows and the ray-tracing structures run at Low (the title's own: High) and lamp shadows at
-the title's own Low: the fastest setup that still looked right in the tests (N12-sb-lo).
+Left at "default", soft shadows and the ray-tracing structures run at Low (the title's own: High) and lamp
+shadows at the title's own Low: the fastest setup that still looked right in the tests (N12-sb-lo). Lamp
+shadows are Low until the Medium black-block bug is fixed: held at Low whatever is asked (1.3).
 
 **Values that make no sense:**
 - A `settings.ini` value that is not one of the option's (a typo, a number not listed, garbage) runs as default.
@@ -1273,6 +1286,29 @@ the title's own Low: the fastest setup that still looked right in the tests (N12
 - `LARP_STAGED_FENCE=1` (off; 1.3): an ended staged view's slot (and a set's slots) go back, and their resources go,
   only once the submissions running then have finished, on top of the order of lists, which already waits for every
   list that may name them to have run. For a test where textures go missing (SomeRandomGame).
+- `LARP_PAGE_SENDS=1` (off; 1.3): a buffer object's close after the one that sent it whole sends only its 4 KiB pages
+  whose 256-bit fingerprint changed, one copy per run of them, into their place in the card's copy; the pages are read
+  and compared under the copy's own lock, not the lock every upload takes. Only objects still of the CPU-written class
+  (a shader write or a title copy into one sends it whole from then on); whole at the first close, when three quarters
+  or more changed, and in diagnostics builds. The 5 s line `LARP_PAGE_SENDS a frame` counts it (luannzin's
+  port-gellhorn 0.8.4; molodayamama, larpcity #3900).
+- `LARP_CELL_CACHE=1` (off; 1.3): the added recording threads find a texture record's queue-slot cells and a shadow
+  map's view in a per-thread cache (2048 and 512 slots), then in 64 locked maps, instead of one lock for all
+  (`apps/larp/src/subrender.rs`; DriifterSelf, larpcity #2697).
+- `LARP_LAZY_TOUCH=1` (off; 1.3): a submission sent ahead works out what its lists touch, for the other host queue's
+  order, only if that queue has flights in the air or when it first asks; the shaders' declared ranges are gathered
+  once, by a map (ExzoTikStyle, larpcity #1447). The same waits either way.
+- `LARP_PLAY_COMPILERS=<n>` (off; 1.3; `2` in the A/B): once the world is in (a frame of 500 draws or more, after the
+  menu's hold), at most `n` pipeline workers compile at once, a third tier after the menu's and the loading's.
+  `LARP_PRELOAD_THREADS` still sets those two (larping-clanker, larpcity #3740).
+- `LARP_OVERLAY_THREAD=1` (off; 1.3): the performance panel and the top panels (the pipelines' progress, notices) are
+  rasterized on a thread of the overlay's own; the present draws the last finished picture of the panel shown now
+  (a panel shown or changed appears a present or so later). The F10 menu is still drawn on the present (ninjsi,
+  larpcity #2505).
+- `LARP_REGION_KEEP=1` (off; 1.3): a writable memory region the console instruction layer remembered stays remembered
+  until another takes its slot instead of expiring after 4096 answers, so the zeroing loop no longer waits for a
+  `VirtualQuery` (milliseconds in the game's large heaps) now and then; on Intel and pre-Zen CPUs. The answer only
+  decides how many lines one exception zeroes, never whether a line is written (JiaTonyL33t, larpcity #4396).
 
 ## Video memory limit (1.2.4)
 
@@ -1500,6 +1536,41 @@ Fixes from LarpCeption to try, off by default (each read once at start):
 | `LARP_PLACE_ATOMIC=1` | off | The check that copies placed in the card's memory stay under four fifths of its budget, and the count of what it allowed, are one atomic step: copies made at once on several threads could each pass on the same count. |
 | `LARP_SHADER_FLAGS_EXACT=1` | off | After the shader clean-up, the rasterizer-ordered-views flag is cleared when no ordered view is left and the wave operations flag is set when the code has one, so the flags match the code (the validator's rule). Translates the shaders again. |
 | `LARP_RT_NULL_GUARD=1` | off | The reads of the game's ray-tracing and BVH structures refuse any address under 64 KiB (a null pointer plus a field's offset) without asking the kernel, as they refuse 0. |
+
+## PR #272 ports (1.3)
+
+From uwutaube's pull request #272 on the public repository (GPL-3.0-or-later; CREDITS.md names each community author
+it carried). Ported by hand onto 1.3. Every switch is off by default, to be A/B tested (`scripts/bench-ab.ps1
+-Experiment pr272`, a paired bench from the same PR); each is read once at start. Left out: `LARP_SHIFT_CLAMP` and
+`LARP_CLAMP_RANGE` (on the breaking list) and the shader clean-up that would drop a buffer clamp the same way, the
+PR's bottom-level refit in place (1.3 has its own, `LARP_RT_REFIT` from perf/rt-builds, off), the fast-math float lowering (`LARP_HOST_FLOAT`; the PR withdrew it),
+and the PR's defaults that turned switches on (`LARP_VRS`, which lowers the shading rate, among them).
+
+| Switch | What it does |
+|---|---|
+| `LARP_DXIL_EXACT=1` | More exact clean-up of translated shaders (integer folds and reassociation, shift and mask idioms, compares a value's known bounds decide, boolean selects, cast chains, commutative reuse) and native integer min/max and 24-bit multiplies in the lowering; with `LARP_F16_NATIVE=1` also no rounding of a half that is already exact (GIMZZY's `f16_short`). The same results for every input. Part of the shader cache key: its first run translates every shader again. |
+| (no switch) | The ray-tracing build stats are 1.3's own (perf/rt-builds, `crates/larp-gpu/src/rtbuilds.rs`), always on, so the PR's `LARP_RT_BUILD_STATS` switch is not ported: an info line each report counting the host's ray-tracing builds by kind (calls; top levels, bottom levels in full, updates, rehydrates with their prims and MB; fresh, same-shape, same-input and refittable full bottom builds; top levels rebuilt with no bottom level changed; instance table uploads and barriers). In `LARP_CARD_TIMES` runs each kind gets a card zone of its own. |
+| `LARP_RT_TOP_BATCH=1` | The top levels of one build call share one upload of the bottom levels' table and one barrier before their instance passes. |
+| `LARP_RT_FEWER_BARRIERS=1` | The ray-tracing builds leave out three barriers others cover: the one before a call of top levels alone (not with `LARP_RT_NARROW_BARRIERS`), the one beside the post-build transition, and the last one when no compacted size was copied. |
+| `LARP_BARRIER_SUBSUME=1` | A global barrier that another of the same title barrier call covers (every stage and access it orders) is left out, with or without `LARP_BARRIER_DEDUP`. |
+| `LARP_SUBMIT_TRIMS=1` | What submissions let go of goes to the reaper thread in batches (one entry a send, not one an object), the reaper with room for 256 MB and 256 batches at normal priority; upload arenas of 32 MB with pieces up to 16 MB; small texture uploads cut from the list's scratch memory instead of an upload buffer each; allocators given back outside their lock. |
+| `LARP_COPY_PARALLEL=1` | A submission's large run of copy-queue copies (256 or more after joining) is recorded on up to four threads, the later runs behind a barrier on one more list, all sent in one call. |
+| `LARP_OPT_SKIP_UNTOUCHED_LISTS=1` | A title command list with nothing recorded on it (no work, no barrier, no occlusion query) is left out of its submission (Logan, larpcity/larp #1230). |
+| `LARP_EARLY_COPY_SIGNAL=1` | The copy queue is signalled right after a submission's small and heap copies, so it starts on them while the rest is prepared (larpcity/larp #1161). |
+| `LARP_UNMAP_AFTER_COPIES=1` | Tile unmaps of reserved buffers wait for every copy-queue write sent so far (vanya890, larpcity/larp #2378). |
+| `LARP_DRAW_DEDUP=1` | Draw state set again as it stands is not sent again (topology, viewports, scissors, blend factor, stencil reference, depth bounds, shading rate, vertex and index buffers; larpcity/larp #1557), root constants send only the words that changed (gamingwithhomie #1065), and a list's repeated refresh asks skip its lock. |
+| `LARP_INDIRECT_CLAMP_FAST=1` | The indirect-argument clamp's compute pass charges a group whose records all fit in one step and counts its diagnostics once a group (eyyun, larpcity/larp #1477 with its saturation fix). |
+| `LARP_BIG_CARD_COPIES=1` | Host copies of the game's buffers in the card's memory up to 4 GiB (from 1) and mapped windows up to 8 GiB (from 4), still under the card's budget: for 16-24 GB cards. |
+| `LARP_DETILE_LUT=1` | Textures copy a mip outside the tail one 64 KB/4 KB/256 B block at a time with precomputed swizzle tables, rows sharing a 64-byte line copied together (upstream #1716). The same bytes as the row copy (tested); falls back to it when a block lies past the memory given. |
+| `LARP_DSP_REAL_FFT=1` | The reverb's transforms run as half-size real FFTs, about half the work, the same output up to float rounding (gamingwithhomie #1824). |
+| `LARP_FILES_FAST_DRIVES=1` | A game path on a drive letter nothing mounted is passed on without taking the drives' lock or converting it (RussianSanta12, #1952). |
+| `LARP_DEFER_UNUSED_COMPUTE=1` | The PR's `LARP_PIPELINE_TIERS` is the same change as PR #261, already in 1.3, so it is not a switch of its own: `LARP_DEFER_UNUSED_COMPUTE=1` makes the compute pipelines no earlier run dispatched with in the background after the hold, and the listed pipelines are always queued largest first (a cold first start went from 13.0 to 8.4 min in the PR). 1.3's worker tiers (menu, play, `LARP_PLAY_COMPILERS`) set the worker count. `LARP_PSO_CSV=<file>`: one row per program from the offline `larp translate --pipelines`. |
+
+Also from the PR: modes `3` and `4` of `LARP_RT_FAST_TRACE` (on the breaking list) and the post-build barrier of
+`LARP_RT_NARROW_BARRIERS` (both above). On by default, as fixes with nothing to choose: paths on `\\?\` and UNC roots
+and drive-root mounts translated correctly (#1952); a destroyed descriptor heap's cached views go with it (#1836); a
+slot given back keeps a new owner's resource (#1735); the diagnostics allocator's realloc race (#2537); host lists'
+ray-tracing, mesh, depth-bounds, resolve and shading-rate calls without a QueryInterface each time.
 
 ## Profiling (DILIH port)
 

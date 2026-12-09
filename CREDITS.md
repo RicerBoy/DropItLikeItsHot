@@ -382,6 +382,33 @@ branch `port/larpcity-130`, for 1.3), read from its source and ported by hand, a
 - #3196 by staticman256 (from ReVIctory c8e29fa): `sampler_in_views` (`crates/larp-gpu/src/descriptor/host.rs`);
 - #2389: the sync scope rules in `crates/larp-gpu/src/barriers.rs` `side`.
 
+From uwutaube's pull request #272 on the public repository (RicerBoy/DropItLikeItsHot, "perf 1.2.4.2", GPL-3.0-or-later;
+branch `port/pr272`, for 1.3), read from its commits and ported by hand, every switch off by default; README "PR #272
+ports" lists them. By uwutaube: the exact DXIL folds and lowering (`LARP_DXIL_EXACT`, `crates/larp-shader/src/emit/
+bitcode/opt.rs`, `lower.rs`), the ray-tracing build stats, top batch and barrier trims (`crates/larp-gpu/src/rtbuilds.rs`,
+`rt.rs`), `LARP_BARRIER_SUBSUME` (`barriers.rs`), `LARP_SUBMIT_TRIMS` (`host/trims.rs`, `staging.rs`, the retirements),
+`LARP_COPY_PARALLEL` (`host/copyrec.rs`), `LARP_DRAW_DEDUP`'s refresh cache (`draw.rs`), `LARP_BIG_CARD_COPIES`,
+the pipeline tiers (in 1.3 as PR #261's `LARP_DEFER_UNUSED_COMPUTE`) and `LARP_PSO_CSV` (`pipeline/make.rs`, `apps/larp/src/translate.rs`), and the paired bench
+(`scripts/bench-ab.ps1`, `bench-read.ps1`, PowerShell here). The community work it carried, each named in its commit:
+- eyyun: #1477 and its saturation fix (`LARP_INDIRECT_CLAMP_FAST`, `indirect.rs`); #1450 (residency priorities) was here
+  already (`LARP_RESIDENCY_PRIORITY`); #1526 and #1566 (seqlocks in `regions.rs`, `finals.rs`) are not ported (the
+  heap-range checks are lock-free here already with `LARP_HEAP_RANGES_LOCKFREE`); #1602 (heap-feed copies joined) was
+  here already as `LARP_HEAPFEED_COALESCE`;
+- Logan: #1230 (`LARP_OPT_SKIP_UNTOUCHED_LISTS`, `host.rs`, `query.rs`, `list.rs`, `barriers.rs`);
+- vanya890: #2378 (`LARP_UNMAP_AFTER_COPIES`, `host.rs` `tiles_send`); #2389 was here already;
+- RussianSanta12: #1952 (`crates/larp-hle/src/modules/files.rs`: the path fixes, `LARP_FILES_FAST_DRIVES`);
+- RedactedMule / Bad3r: #1836 (`draw.rs` `forget_heap`, `memory.rs`, `descriptor.rs`);
+- HyDRAdmt: #1735 (`descriptor/host.rs` `give_back`);
+- SnakeD / staticman256: #3196, here already (`sampler_in_views`);
+- Pavan Rikhi: #2537 (`copystat.rs` `realloc`);
+- egemego: #3033, here already (`FenceRef`);
+- GIMZZY: the exact `f16_short` path (with `LARP_DXIL_EXACT` and `LARP_F16_NATIVE`);
+- gamingwithhomie/larp: #1065 (root constants by changed words, `LARP_DRAW_DEDUP`), #1824 (`LARP_DSP_REAL_FFT`,
+  `crates/larp-hle/src/modules/dsp.rs`); #1537 (buffer-object bounds) not ported;
+- larpcity/larp: #1557 (draw state set once, `LARP_DRAW_DEDUP`; the List7 calls), #1161 (`LARP_EARLY_COPY_SIGNAL`),
+  #1716 (macro-tile detile, `LARP_DETILE_LUT`, `crates/larp-formats/src/texture.rs`); #484 (`LARP_HOST_FLOAT`) not
+  ported (the PR withdrew it).
+
 From larpcity/larp's open pull requests (github.com/larpcity/larp, GPL-3.0-or-later; branch
 `port/upstream-prs-124`, for 1.2.4): read from each PR's diff and ported by hand, one commit per PR naming it and
 its author:
@@ -773,3 +800,25 @@ For 1.3 (branch `port/pr261`):
   workers only while the game is held at its menu (`active_workers`), the background tier off unless
   `LARP_DEFER_UNUSED_COMPUTE=1` (the PR had it on, `LARP_HOLD_UNUSED_COMPUTE=1` off) with its counts and drop lines,
   and `LARP_DXIL_SALT` for the PR's salted cold-compile bench (the bench's salt was not in the PR).
+
+For 1.3 (branch `port/fork-cpu`), each behind a switch that is off by default (all GPL-3.0-or-later):
+- luannzin's port-gellhorn (github.com/luannzin/port-gellhorn), 0.8.4 `44c001c58` "buffer objects send their changed
+  pages" and its research entry "Buffer objects' pages read under their own lock" (as of `31e352bb6`), with the same
+  idea in molodayamama's larpcity #3900 (head 6c92a28c11): the 256-bit page fingerprint and the changed pages as runs
+  copied into their place (`LARP_PAGE_SENDS`; `crates/larp-gpu/src/shadow/pagesend.rs`, `shadow.rs` `page_upload`).
+  Ours: the class check (only objects the CPU alone writes), whole sends when most pages changed, the arena's count
+  per run, the 5 s counts and the tests.
+- DriifterSelf, larpcity #2697 (head 5a96916775): the per-thread direct-mapped caches and 64 sharded maps of the
+  recording threads' record cells and shadow views, and the address mix (`LARP_CELL_CACHE`;
+  `apps/larp/src/subrender.rs`).
+- ExzoTikStyle, larpcity #1447 (merged as 0bc14e6fd): the flight's touch made when first asked (`FlightTouch`), the
+  no-flights checks (`flies_above`, `compute_lists_no_flights`) and the declared ranges gathered once by a map
+  (`LARP_LAZY_TOUCH`; `crates/larp-gpu/src/host/lazytouch.rs`). Not ported: its `plan_card_order` and fused per-list loops
+  (ours has the latter already).
+- larping-clanker, larpcity #3740 (head 80b85a3fc6): the pipeline workers held to two in play, here a third tier of
+  `active_workers` once the world is in (`LARP_PLAY_COMPILERS`; `crates/larp-gpu/src/pipeline/make.rs`).
+- ninjsi, larpcity #2505 (head 4e21fb7cf0): the overlay's panels rasterized on a thread of its own, one job per place
+  waiting at most, the present taking the last finished picture (`LARP_OVERLAY_THREAD`;
+  `crates/larp-gpu/src/overlay/thread.rs`). Ours: the top panels too, a picture taken only for the panel shown now.
+- JiaTonyL33t, larpcity #4396 (head 8afbbacdd6): a remembered writable region kept until its slot is taken, and why
+  that is safe (`LARP_REGION_KEEP`; `crates/larp-loader/src/console_insn.rs`).

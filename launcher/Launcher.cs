@@ -634,20 +634,21 @@ namespace Larp
             list.Add(new Opt(Group.Picture, "raytracing", "Ray tracing", "auto",
                 new string[] { "auto", "ultra", "high", "medium", "low", "custom" },
                 new string[] { "Auto", "Ultra", "High", "Medium", "Low", "Custom (set in F10)" },
-                "The game's ray-traced shadows: the sun's, the lamps' and those of moving things and distant lights, and the detail of the structures the rays are traced through. Soft shadows are held at Low (above Low gave 16 x 16 shadow blocks); sun shadows at Medium at least (below it: blocky tiles) and lamp shadows at Medium only (below it hair loses its shadows, above it intermittent 16 x 16 light blocks)." + f10)
+                "The game's ray-traced shadows: the sun's, the lamps' and those of moving things and distant lights, and the detail of the structures the rays are traced through. Soft shadows are held at Low (above Low gave 16 x 16 shadow blocks); sun shadows at Medium at least (below it: blocky tiles) and lamp shadows at Low only (above it black 16 x 16 blocks in lamp shadows until fixed; at Low backlit hair is brighter)." + f10)
                 {
                     Inis = new string[] { "rt_directional_shadows", "rt_local_shadows", "bvh_quality", "rt_dynamic_shadows", "rt_lod_light_shadows" },
                     Presets = new string[][] {
                         new string[] { "default", "default", "default", "default", "default" },
-                        // Lamp shadows Medium only in every preset (owner 2026-12-09: above it, intermittent 16 x 16 light blocks).
-                        new string[] { "ultra", "medium", "ultra", "on", "on" },
-                        new string[] { "high", "medium", "high", "on", "on" },
-                        new string[] { "medium", "medium", "medium", "default", "default" },
-                        // The sun and the lamps stay Medium (the sun's Low gave blocky tiles; the lamps' Low takes hair's shadows).
-                        new string[] { "medium", "medium", "low", "default", "off" },
+                        // Lamp shadows Low only in every preset (owner 2026-12-09: from Medium up, black 16 x 16 blocks
+                        // in lamp shadows until fixed; larp holds them at Low whatever is written).
+                        new string[] { "ultra", "low", "ultra", "on", "on" },
+                        new string[] { "high", "low", "high", "on", "on" },
+                        new string[] { "medium", "low", "medium", "default", "default" },
+                        // The sun stays Medium (its Low gave blocky tiles); the lamps are Low.
+                        new string[] { "medium", "low", "low", "default", "off" },
                         null },
-                    Notes = new string[] { "The game's own for the console chosen, with structures and soft shadows at Low and sun and lamp shadows Medium at least.", "Slowest: the most detailed sun shadows and ray-tracing structures (lamp shadows stay Medium).", "More detailed shadows than Medium, more work for the card.", "What larp is tested with.",
-                        "Fastest: less detailed structures, no distant-light shadows; sun and lamp shadows stay Medium (below it: blocky tiles, hair without shadows).", "A mix chosen in the F10 menu: Play leaves it as it is." }
+                    Notes = new string[] { "The game's own for the console chosen, with structures, soft shadows and lamp shadows at Low and sun shadows Medium at least.", "Slowest: the most detailed sun shadows and ray-tracing structures (lamp shadows stay Low).", "More detailed shadows than Medium, more work for the card.", "What larp is tested with.",
+                        "Fastest: less detailed structures, no distant-light shadows; sun shadows stay Medium (below it: blocky tiles), lamp shadows Low.", "A mix chosen in the F10 menu: Play leaves it as it is." }
                 });
             list.Add(new Opt(Group.Game, "console", "Console", "series-x",
                 new string[] { "series-x", "series-s" },

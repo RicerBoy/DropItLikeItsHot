@@ -80,12 +80,24 @@ pub const LICM: u32 = 256;
 pub const FOLD_MORE: u32 = 512;
 /// The passes `LARP_DXIL_OPT=1` adds to the default.
 pub const DXIL_OPT: u32 = LICM | FOLD_MORE;
+/// With [`FOLD`], larpcity/larp PR #272's exact integer folds (uwutaube): bounds
+/// ([`Module::upper_bound`]) that decide unsigned compares and drop masks that keep
+/// every bit a value can have, bit packing and unpacking through disjoint masks,
+/// complements and absorption, distributed masks, sums and differences that cancel,
+/// constants of the same operation or shift in a row made one, compares with a
+/// constant moved through an add, sub or xor, inverted select conditions, boolean
+/// selects as `and`/`or`, bit casts through a select, cast chains, constant `UMin`/
+/// `UMax`/`IMin`/`IMax`/`Ubfe`, nested `UMin`s, and compares and integer min/max
+/// with their operands in one order (so [`REUSE`] finds them). Not the PR's fold of a
+/// clamp (`UMin`) whose operand's bound is within it: that is `LARP_CLAMP_RANGE`
+/// (held back: device removed at load). Off by default (`LARP_DXIL_EXACT=1`).
+pub const EXACT: u32 = 1024;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | DXIL_OPT;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | DXIL_OPT | EXACT;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
-/// The passes when `LARP_SHADER_OPT` is unset: all but [`DXIL_OPT`]'s.
-pub const DEFAULT: u32 = ALL & !DXIL_OPT;
+/// The passes when `LARP_SHADER_OPT` is unset: all but [`DXIL_OPT`]'s and [`EXACT`].
+pub const DEFAULT: u32 = ALL & !DXIL_OPT & !EXACT;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -930,6 +942,505 @@ impl Module {
         }
     }
 
+    /// An upper bound on the unsigned value of the 32-bit integer `v` (`u32::MAX` where
+    /// none is known), from constants, clamps (`UMin`), masks, bit field extracts, thread
+    /// numbers, and the shifts, sums and products of those that cannot wrap; `depth`
+    /// instructions deep at most. A join is unknown (its operands may come later); so is a
+    /// division by what may be zero (D3D gives all ones). [`EXACT`] (PR #272, uwutaube).
+    pub(crate) fn upper_bound(&self, v: V, depth: u32) -> u64 {
+        const ANY: u64 = 0xFFFF_FFFF;
+        if let Some((_, k)) = self.int_k(v) {
+            return k.min(ANY);
+        }
+        let (Some(depth), V::Inst(i)) = (depth.checked_sub(1), v) else { return ANY };
+        let ub = |x: V| self.upper_bound(x, depth);
+        let fit = |b: u64| b.min(ANY);
+        let k = |x: V| self.int_k(x).map(|k| k.1);
+        let inst = &self.insts[i as usize];
+        if self.int_bits(inst.ty) != Some(32) {
+            return ANY;
+        }
+        match &inst.op {
+            Op::Bin(op, a, b) => match op {
+                Bin::And => ub(*a).min(ub(*b)),
+                // (a | b and a ^ b are at most a + b; a bound past 2^32 - 1 is none)
+                Bin::Add | Bin::Or | Bin::Xor => fit(ub(*a).saturating_add(ub(*b))),
+                Bin::Mul => fit(ub(*a).saturating_mul(ub(*b))),
+                Bin::Shl => match k(*b) {
+                    Some(s) if s < 32 => fit(ub(*a) << s),
+                    _ => ANY,
+                },
+                Bin::LShr => match k(*b) {
+                    Some(s) if s < 32 => ub(*a) >> s,
+                    _ => ANY,
+                },
+                Bin::UDiv => match k(*b) {
+                    Some(d) if d > 0 => ub(*a) / d,
+                    _ => ANY,
+                },
+                Bin::URem => match k(*b) {
+                    Some(d) if d > 0 => ub(*a).min(d - 1),
+                    _ => ANY,
+                },
+                _ => ANY,
+            },
+            Op::Select(_, a, b) => ub(*a).max(ub(*b)),
+            Op::Cast(Cast::ZExt, x) => self.int_bits(self.type_of(*x)).map_or(ANY, |bits| ub(*x).min(mask(bits))),
+            Op::Call(f, args) if self.funcs[*f as usize].name.starts_with("dx.op.") => {
+                match args.first().and_then(|a| k(*a)) {
+                    // UMax(a, b)
+                    Some(39) if args.len() == 3 => ub(args[1]).max(ub(args[2])),
+                    // UMin(a, b)
+                    Some(40) if args.len() == 3 => ub(args[1]).min(ub(args[2])),
+                    // Ubfe(width, offset, value): the width taken mod 32, 0 giving 0
+                    Some(52) if args.len() == 4 => k(args[1]).map_or(ANY, |w| (1u64 << (w & 31)) - 1),
+                    // ThreadIdInGroup, FlattenedThreadIdInGroup: below a group's 1,024 threads
+                    Some(95 | 96) => 1023,
+                    // LegacyF32ToF16: the half in the low 16 bits
+                    Some(130) => 0xFFFF,
+                    _ => ANY,
+                }
+            }
+            _ => ANY,
+        }
+    }
+
+    /// [`EXACT`]'s folds of instruction `i`, as [`Self::simplify`]: the value it is known
+    /// to have, or simpler operands for it (`changed`).
+    fn simplify_exact(&mut self, i: u32, changed: &mut bool) -> Option<V> {
+        let ty = self.insts[i as usize].ty;
+        match &self.insts[i as usize].op {
+            &Op::Bin(op, a, b) => self.exact_bin(i, ty, op, a, b, changed),
+            &Op::Cmp(p, a, b) => self.exact_cmp(i, p, a, b, changed),
+            &Op::Select(c, t, f) => self.exact_select(i, ty, c, t, f, changed),
+            &Op::Cast(op, x) => self.exact_cast(i, ty, op, x, changed),
+            Op::Call(f, args) if args.len() >= 3 => {
+                let (f, args) = (*f, args.clone());
+                self.exact_call(i, ty, f, &args, changed)
+            }
+            _ => None,
+        }
+    }
+
+    /// Gives instruction `i` the operation `op` (equal in value), and says so.
+    fn exact_set(&mut self, i: u32, op: Op, changed: &mut bool) -> Option<V> {
+        self.insts[i as usize].op = op;
+        *changed = true;
+        None
+    }
+
+    /// A constant and the other operand of `x op y`, when exactly one is a constant.
+    fn exact_split(&self, x: V, y: V) -> Option<(V, u64)> {
+        match (self.int_k(x), self.int_k(y)) {
+            (None, Some((_, c))) => Some((x, c)),
+            (Some((_, c)), None) => Some((y, c)),
+            _ => None,
+        }
+    }
+
+    fn exact_bin(&mut self, i: u32, ty: Ty, op: Bin, a: V, b: V, changed: &mut bool) -> Option<V> {
+        let bits = self.int_bits(ty)?;
+        let (ka, kb) = (self.int_k(a).map(|k| k.1), self.int_k(b).map(|k| k.1));
+        if ka.is_some() && kb.is_some() {
+            return None;
+        }
+        let all = mask(bits);
+        if matches!(op, Bin::Sub | Bin::Xor) && a == b {
+            return Some(self.k(ty, bits, 0));
+        }
+        let bin = |m: &Self, v: V| match v {
+            V::Inst(x) => match m.insts[x as usize].op {
+                Op::Bin(o, p, q) => Some((o, p, q)),
+                _ => None,
+            },
+            _ => None,
+        };
+        // A mask that keeps every bit the value can have; a mask of bits one side of an or
+        // cannot have.
+        if op == Bin::And
+            && let Some((val, m)) = self.exact_split(a, b)
+            && m != 0
+        {
+            if let V::Inst(vi) = val
+                && let Op::Cast(Cast::ZExt, src) = self.insts[vi as usize].op
+                && let Some(src_bits) = self.int_bits(self.type_of(src))
+                && m & mask(src_bits) == mask(src_bits)
+            {
+                return Some(val);
+            }
+            if bits == 32 && m & (m + 1) == 0 && self.upper_bound(val, 4) <= m {
+                return Some(val);
+            }
+            if let Some((Bin::Or, p, q)) = bin(self, val) {
+                let disjoint = |x: V| match bin(self, x) {
+                    Some((Bin::And, r, s)) => {
+                        self.int_k(r).is_some_and(|k| k.1 & m == 0) || self.int_k(s).is_some_and(|k| k.1 & m == 0)
+                    }
+                    Some((Bin::Shl, _, s)) => {
+                        self.int_k(s).is_some_and(|k| k.1 < u64::from(bits) && (all << k.1) & all & m == 0)
+                    }
+                    _ => false,
+                };
+                let keep = if disjoint(p) {
+                    Some(q)
+                } else if disjoint(q) {
+                    Some(p)
+                } else {
+                    None
+                };
+                if let Some(keep) = keep {
+                    let mk = self.k(ty, bits, m);
+                    return self.exact_set(i, Op::Bin(Bin::And, keep, mk), changed);
+                }
+            }
+        }
+        // The high half of an or whose other side is below the shift: `(low | hi) >> s`.
+        if op == Bin::LShr
+            && bits == 32
+            && let Some(s) = kb
+            && s > 0
+            && s < 32
+            && let Some((Bin::Or, p, q)) = bin(self, a)
+        {
+            let limit = 1u64 << s;
+            if self.upper_bound(p, 3) < limit {
+                return self.exact_set(i, Op::Bin(Bin::LShr, q, b), changed);
+            }
+            if self.upper_bound(q, 3) < limit {
+                return self.exact_set(i, Op::Bin(Bin::LShr, p, b), changed);
+            }
+        }
+        // Complements, absorption, idempotence: `a & !a`, `a | !a`, `a & (a | z)`,
+        // `a | (a & z)`, `(a & z) & a`, `(a | z) | a`.
+        if matches!(op, Bin::And | Bin::Or) {
+            let is_not = |x: V, y: V| match bin(self, y) {
+                Some((Bin::Xor, p, q)) => {
+                    (p == x && self.int_k(q).is_some_and(|k| k.1 == all))
+                        || (q == x && self.int_k(p).is_some_and(|k| k.1 == all))
+                }
+                _ => false,
+            };
+            if is_not(a, b) || is_not(b, a) {
+                return Some(self.k(ty, bits, if op == Bin::And { 0 } else { all }));
+            }
+            let pair = |x: V, y: V| match bin(self, y) {
+                Some((op2, p, q)) if p == x || q == x => {
+                    if op2 == op {
+                        Some(y)
+                    } else if matches!(op2, Bin::And | Bin::Or) {
+                        Some(x)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(r) = pair(a, b).or_else(|| pair(b, a)) {
+                return Some(r);
+            }
+        }
+        // Masks distributed: `(x & c1) | (x & c2)` and `(x & c1) ^ (x & c2)`.
+        if matches!(op, Bin::Or | Bin::Xor)
+            && let (Some((Bin::And, p1, q1)), Some((Bin::And, p2, q2))) = (bin(self, a), bin(self, b))
+            && let (Some((x1, c1)), Some((x2, c2))) = (self.exact_split(p1, q1), self.exact_split(p2, q2))
+            && x1 == x2
+        {
+            let merged = if op == Bin::Or { c1 | c2 } else { c1 ^ c2 };
+            let mk = self.k(ty, bits, merged);
+            return self.exact_set(i, Op::Bin(Bin::And, x1, mk), changed);
+        }
+        // Sums and differences that cancel (modulo 2^bits): `(x + y) - y`, `(x + y) - x`,
+        // `x - (x - y)`, `(x - y) + y`, `y + (x - y)`.
+        if op == Bin::Sub {
+            if let Some((Bin::Add, x, y)) = bin(self, a) {
+                if b == y {
+                    return Some(x);
+                }
+                if b == x {
+                    return Some(y);
+                }
+            }
+            if let Some((Bin::Sub, x, y)) = bin(self, b)
+                && a == x
+            {
+                return Some(y);
+            }
+        } else if op == Bin::Add {
+            if let Some((Bin::Sub, x, y)) = bin(self, a)
+                && b == y
+            {
+                return Some(x);
+            }
+            if let Some((Bin::Sub, x, y)) = bin(self, b)
+                && a == y
+            {
+                return Some(x);
+            }
+        }
+        // A constant right operand: shift and mask idioms, constants of one operation in a row.
+        let (Some(c2), Some((op2, ix, iy))) = (kb, bin(self, a)) else { return None };
+        let small = |c: u64| c < u64::from(bits);
+        match (op, op2) {
+            // `(x << s) >> s`, `(x >> s) << s` (logical): a mask.
+            (Bin::LShr, Bin::Shl) | (Bin::Shl, Bin::LShr) if small(c2) && self.int_k(iy).is_some_and(|k| k.1 == c2) => {
+                let m = if op == Bin::LShr { all >> c2 } else { (all << c2) & all };
+                let mk = self.k(ty, bits, m);
+                self.exact_set(i, Op::Bin(Bin::And, ix, mk), changed)
+            }
+            (Bin::Shl, Bin::Shl) | (Bin::LShr, Bin::LShr)
+                if small(c2) && let Some((_, c1)) = self.int_k(iy) && small(c1) =>
+            {
+                if c1 + c2 >= u64::from(bits) {
+                    return Some(self.k(ty, bits, 0));
+                }
+                let k = self.k(ty, bits, c1 + c2);
+                self.exact_set(i, Op::Bin(op, ix, k), changed)
+            }
+            (Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor, _) if op2 == op => {
+                let (x, c1) = self.exact_split(ix, iy)?;
+                let c = match op {
+                    Bin::Add => c1.wrapping_add(c2),
+                    Bin::Mul => c1.wrapping_mul(c2),
+                    Bin::And => c1 & c2,
+                    Bin::Or => c1 | c2,
+                    _ => c1 ^ c2,
+                };
+                let k = self.k(ty, bits, c & all);
+                self.exact_set(i, Op::Bin(op, x, k), changed)
+            }
+            // `(x + c1) - c2`
+            (Bin::Sub, Bin::Add) => {
+                let (x, c1) = self.exact_split(ix, iy)?;
+                let k = self.k(ty, bits, c1.wrapping_sub(c2) & all);
+                self.exact_set(i, Op::Bin(Bin::Add, x, k), changed)
+            }
+            // `(x - c1) - c2`, `(x - c1) + c2`
+            (Bin::Sub | Bin::Add, Bin::Sub) if self.int_k(ix).is_none() => {
+                let (_, c1) = self.int_k(iy)?;
+                let (o, c) = if op == Bin::Sub { (Bin::Sub, c1.wrapping_add(c2)) } else { (Bin::Add, c2.wrapping_sub(c1)) };
+                let k = self.k(ty, bits, c & all);
+                self.exact_set(i, Op::Bin(o, ix, k), changed)
+            }
+            _ => None,
+        }
+    }
+
+    fn exact_cmp(&mut self, i: u32, p: u8, a: V, b: V, changed: &mut bool) -> Option<V> {
+        if !(pred::EQ..=pred::SLE).contains(&p) {
+            return None;
+        }
+        // `(x + c1) == c2` is `x == c2 - c1`; `(x - c1) == c2`, `(x ^ c1) == c2` likewise (and `!=`).
+        if matches!(p, pred::EQ | pred::NE)
+            && let (V::Inst(ai), Some((bits, c2))) = (a, self.int_k(b))
+        {
+            let all = mask(bits);
+            let moved = match self.insts[ai as usize].op {
+                Op::Bin(Bin::Add, ix, iy) => self.exact_split(ix, iy).map(|(x, c1)| (x, c2.wrapping_sub(c1) & all)),
+                Op::Bin(Bin::Sub, x, iy) if self.int_k(x).is_none() => {
+                    self.int_k(iy).map(|(_, c1)| (x, c2.wrapping_add(c1) & all))
+                }
+                Op::Bin(Bin::Xor, ix, iy) => self.exact_split(ix, iy).map(|(x, c1)| (x, c2 ^ c1)),
+                _ => None,
+            };
+            if let Some((x, c)) = moved {
+                let k = self.k(self.type_of(a), bits, c);
+                return self.exact_set(i, Op::Cmp(p, x, k), changed);
+            }
+        }
+        // Unsigned 32-bit compares a bound decides.
+        if let Some((32, kb)) = self.int_k(b) {
+            let ub = self.upper_bound(a, 8);
+            let holds = match p {
+                pred::IULT | pred::NE if ub < kb => Some(true),
+                pred::IULE if ub <= kb => Some(true),
+                pred::IUGT if ub <= kb => Some(false),
+                pred::IUGE | pred::EQ if ub < kb => Some(false),
+                _ => None,
+            };
+            if let Some(holds) = holds {
+                return Some(self.bool(holds));
+            }
+        }
+        // Two values compared in one order (for [`REUSE`]).
+        if let (V::Inst(_), V::Inst(_)) = (a, b)
+            && b < a
+        {
+            let swapped = match p {
+                pred::EQ | pred::NE => p,
+                pred::IUGT => pred::IULT,
+                pred::IULT => pred::IUGT,
+                pred::IUGE => pred::IULE,
+                pred::IULE => pred::IUGE,
+                pred::SGT => pred::SLT,
+                pred::SLT => pred::SGT,
+                pred::SGE => pred::SLE,
+                _ => pred::SGE,
+            };
+            return self.exact_set(i, Op::Cmp(swapped, b, a), changed);
+        }
+        None
+    }
+
+    fn exact_select(&mut self, i: u32, ty: Ty, c: V, t: V, f: V, changed: &mut bool) -> Option<V> {
+        // `select(!c, t, f)` is `select(c, f, t)`.
+        if let V::Inst(cx) = c
+            && let Op::Bin(Bin::Xor, xa, xb) = self.insts[cx as usize].op
+        {
+            let inner = if self.int_k(xb) == Some((1, 1)) {
+                Some(xa)
+            } else if self.int_k(xa) == Some((1, 1)) {
+                Some(xb)
+            } else {
+                None
+            };
+            if let Some(inner) = inner {
+                return self.exact_set(i, Op::Select(inner, f, t), changed);
+            }
+        }
+        // Booleans: `select(c, t, false)` is `c & t`, `select(c, true, f)` is `c | f`.
+        if self.int_bits(ty) == Some(1) {
+            if self.int_k(f).is_some_and(|k| k.1 == 0) {
+                return self.exact_set(i, Op::Bin(Bin::And, c, t), changed);
+            }
+            if self.int_k(t).is_some_and(|k| k.1 == 1) {
+                return self.exact_set(i, Op::Bin(Bin::Or, c, f), changed);
+            }
+        }
+        None
+    }
+
+    fn exact_cast(&mut self, i: u32, ty: Ty, op: Cast, x: V, changed: &mut bool) -> Option<V> {
+        let V::Inst(xi) = x else { return None };
+        let from = self.type_of(x);
+        let inner = match self.insts[xi as usize].op {
+            Op::Select(c, t, f) => Op::Select(c, t, f),
+            Op::Cast(o, z) => Op::Cast(o, z),
+            Op::Bin(o, p, q) => Op::Bin(o, p, q),
+            _ => return None,
+        };
+        match (op, inner) {
+            // `bitcast(select(c, bitcast(a), bitcast(b)))` is `select(c, a, b)` (a float
+            // select made on the bits, `v_cndmask_b32`).
+            (Cast::Bitcast, Op::Select(c, t, f)) => {
+                let to_float = matches!(self.types[ty.0 as usize], TypeDef::Float);
+                let to_i32 = self.int_bits(ty) == Some(32);
+                let unwrap = |m: &mut Self, v: V| -> Option<V> {
+                    match v {
+                        V::Inst(vi) => match m.insts[vi as usize].op {
+                            Op::Cast(Cast::Bitcast, z) if m.type_of(z) == ty => Some(z),
+                            _ => None,
+                        },
+                        V::Const(ci) => match m.consts[ci as usize].1 {
+                            Const::Int(bits) if to_float && m.int_bits(from) == Some(32) => Some(m.f32(bits as u32)),
+                            Const::Float(bits) if to_i32 => Some(m.int_const(ty, i64::from(bits as i32))),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                };
+                let (Some(ta), Some(fa)) = (unwrap(self, t), unwrap(self, f)) else { return None };
+                self.exact_set(i, Op::Select(c, ta, fa), changed)
+            }
+            // `zext(zext x)`, `sext(zext x)`: `zext x`; `trunc(trunc x)`: `trunc x`.
+            (Cast::ZExt | Cast::SExt, Op::Cast(Cast::ZExt, z)) => self.exact_set(i, Op::Cast(Cast::ZExt, z), changed),
+            (Cast::Trunc, Op::Cast(Cast::Trunc, z)) => self.exact_set(i, Op::Cast(Cast::Trunc, z), changed),
+            // `trunc(x & m)` where `m` keeps every bit the result has: `trunc x`.
+            (Cast::Trunc, Op::Bin(Bin::And, p, q)) => {
+                let low = mask(self.int_bits(ty)?);
+                let keep = if self.int_k(q).is_some_and(|k| k.1 & low == low) {
+                    p
+                } else if self.int_k(p).is_some_and(|k| k.1 & low == low) {
+                    q
+                } else {
+                    return None;
+                };
+                self.exact_set(i, Op::Cast(Cast::Trunc, keep), changed)
+            }
+            _ => None,
+        }
+    }
+
+    fn exact_call(&mut self, i: u32, ty: Ty, func: u32, args: &[V], changed: &mut bool) -> Option<V> {
+        let bits = self.int_bits(ty)?;
+        let all = mask(bits);
+        let opcode = self.int_k(args[0])?.1;
+        let (binary, tertiary) = {
+            let name = self.funcs[func as usize].name.as_str();
+            (name.starts_with("dx.op.binary."), name.starts_with("dx.op.tertiary."))
+        };
+        if binary && args.len() == 3 && (37..=40).contains(&opcode) {
+            let (a, b) = (args[1], args[2]);
+            let (ka, kb) = (self.int_k(a).map(|k| k.1), self.int_k(b).map(|k| k.1));
+            if let (Some(x), Some(y)) = (ka, kb) {
+                let (sx, sy) = (signed(bits, x), signed(bits, y));
+                let r = match opcode {
+                    37 => sx.max(sy) as u64,
+                    38 => sx.min(sy) as u64,
+                    39 => x.max(y),
+                    _ => x.min(y),
+                };
+                return Some(self.k(ty, bits, r));
+            }
+            if a == b {
+                return Some(a);
+            }
+            match opcode {
+                // UMin: of 0, 0; of all ones, the other; of an inner UMin by a constant, the
+                // smaller constant.
+                40 => {
+                    if kb == Some(0) || ka == Some(all) {
+                        return Some(b);
+                    }
+                    if ka == Some(0) || kb == Some(all) {
+                        return Some(a);
+                    }
+                    if let Some((val, k2)) = self.exact_split(a, b)
+                        && let V::Inst(vi) = val
+                        && let Op::Call(f2, inner) = &self.insts[vi as usize].op
+                        && *f2 == func
+                        && inner.len() == 3
+                        && self.int_k(inner[0]).is_some_and(|k| k.1 == 40)
+                        && let Some((x, k1)) = self.exact_split(inner[1], inner[2])
+                    {
+                        if k1 <= k2 {
+                            return Some(val);
+                        }
+                        let km = self.k(ty, bits, k2);
+                        return self.exact_set(i, Op::Call(func, vec![args[0], x, km]), changed);
+                    }
+                }
+                // UMax: of 0, the other; of all ones, all ones.
+                39 => {
+                    if kb == Some(0) || ka == Some(all) {
+                        return Some(a);
+                    }
+                    if ka == Some(0) || kb == Some(all) {
+                        return Some(b);
+                    }
+                }
+                _ => {}
+            }
+            // Two values in one order (for [`REUSE`]).
+            if let (V::Inst(_), V::Inst(_)) = (a, b)
+                && b < a
+            {
+                return self.exact_set(i, Op::Call(func, vec![args[0], b, a]), changed);
+            }
+            return None;
+        }
+        // Ubfe(width, offset, value) of constants.
+        if tertiary && opcode == 52 && bits == 32 && args.len() == 4 {
+            let w = self.int_k(args[1])?.1 & 31;
+            if w == 0 {
+                return Some(self.k(ty, 32, 0));
+            }
+            let off = self.int_k(args[2])?.1 & 31;
+            let val = self.int_k(args[3])?.1;
+            return Some(self.k(ty, 32, (val >> off) & ((1u64 << w) - 1)));
+        }
+        None
+    }
+
     /// What kind of instruction `i` is for merging.
     fn class(&self, effects: &[Effect], i: u32) -> Effect {
         match &self.insts[i as usize].op {
@@ -1360,7 +1871,9 @@ impl Module {
                     continue;
                 }
                 if passes & FOLD != 0
-                    && let Some(v) = self.simplify(i, passes & FOLD_MORE != 0, &mut changed)
+                    && let Some(v) = self.simplify(i, passes & FOLD_MORE != 0, &mut changed).or_else(|| {
+                        if passes & EXACT != 0 { self.simplify_exact(i, &mut changed) } else { None }
+                    })
                 {
                     repl[i as usize] = Some(v);
                     changed = true;
@@ -1836,7 +2349,7 @@ mod tests {
         assert!(ref_map.is_empty());
     }
 
-    fn build_random_module(seed: u64) -> Module {
+    pub(super) fn build_random_module(seed: u64) -> Module {
         let mut rng = seed ^ 0x517c_c1b7_2722_0a95;
         let mut next = || {
             rng ^= rng << 13;
@@ -2214,5 +2727,252 @@ mod tests {
             "200 large shaders (Shader::op+opt+write+md5): {:.2}ms ({big_bytes} bytes)",
             elapsed_big.as_secs_f64() * 1e3
         );
+    }
+}
+
+/// [`EXACT`]'s folds (larpcity/larp PR #272's tests, uwutaube, on this module's API).
+#[cfg(test)]
+mod exact_tests {
+    use super::*;
+    use crate::emit::shader::Shader;
+
+    /// [`Module::simplify`] then, where it gives nothing, [`Module::simplify_exact`].
+    fn fold(m: &mut Module, v: V, changed: &mut bool) -> Option<V> {
+        let V::Inst(i) = v else { panic!("{v:?}") };
+        m.simplify(i, false, changed).or_else(|| m.simplify_exact(i, changed))
+    }
+
+    fn op_of(m: &Module, v: V) -> Op {
+        let V::Inst(i) = v else { panic!("{v:?}") };
+        m.insts[i as usize].op.clone()
+    }
+
+    #[test]
+    fn upper_bounds_follow_the_arithmetic() {
+        const ANY: u64 = 0xFFFF_FFFF;
+        let mut s = Shader::new(false);
+        let (b, i32t) = (s.entry, s.t.i32);
+        let x = s.m.undef(i32t);
+        let k = |s: &mut Shader, v: u32| s.m.i32(v);
+        let (k0, k2, k5, k255, k304) = (k(&mut s, 0), k(&mut s, 2), k(&mut s, 5), k(&mut s, 255), k(&mut s, 304));
+        let low = s.m.bin(b, Bin::LShr, x, k5);
+        let table = s.m.bin(b, Bin::Shl, low, k2);
+        assert_eq!(s.m.upper_bound(table, 12), (ANY >> 5) << 2);
+        let byte = s.m.bin(b, Bin::And, x, k255);
+        let at = s.m.bin(b, Bin::Add, byte, k304);
+        assert_eq!(s.m.upper_bound(at, 12), 255 + 304);
+        let kmax = k(&mut s, 0x7fff_ffc0);
+        let clamp = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[x, kmax]);
+        assert_eq!(s.m.upper_bound(clamp, 12), 0x7fff_ffc0);
+        let (k4, k24) = (k(&mut s, 4), k(&mut s, 24));
+        let field = s.op(b, "tertiary.i32", Attr::ReadNone, i32t, 52, &[k4, k24, x]);
+        assert_eq!(s.m.upper_bound(field, 12), 15);
+        let tid = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+        let four = s.m.bin(b, Bin::Shl, tid, k2);
+        assert_eq!(s.m.upper_bound(four, 12), 1023 * 4);
+        let c = s.m.cmp(b, pred::IULT, x, k5);
+        let pick = s.m.select(b, c, byte, k5);
+        assert_eq!(s.m.upper_bound(pick, 12), 255);
+        let wide = s.m.cast(b, Cast::ZExt, c, i32t);
+        assert_eq!(s.m.upper_bound(wide, 12), 1);
+        // (none where an operation may wrap, nor for a division by what may be zero)
+        assert_eq!(s.m.upper_bound(x, 12), ANY);
+        let shifted = s.m.bin(b, Bin::Shl, x, k2);
+        assert_eq!(s.m.upper_bound(shifted, 12), ANY);
+        let twice = s.m.bin(b, Bin::Add, clamp, kmax);
+        assert_eq!(s.m.upper_bound(twice, 12), 2 * 0x7fff_ffc0);
+        let past = s.m.bin(b, Bin::Add, clamp, x);
+        assert_eq!(s.m.upper_bound(past, 12), ANY);
+        let less = s.m.bin(b, Bin::Sub, byte, k5);
+        assert_eq!(s.m.upper_bound(less, 12), ANY);
+        let by_x = s.m.bin(b, Bin::UDiv, byte, x);
+        assert_eq!(s.m.upper_bound(by_x, 12), ANY, "x may be 0: D3D gives all ones");
+        let by_zero = s.m.bin(b, Bin::UDiv, byte, k0);
+        assert_eq!(s.m.upper_bound(by_zero, 12), ANY);
+        let by_five = s.m.bin(b, Bin::UDiv, byte, k5);
+        assert_eq!(s.m.upper_bound(by_five, 12), 51);
+    }
+
+    #[test]
+    fn exact_folds_algebra_compares_and_clamps() {
+        let mut s = Shader::new(false);
+        let (b, i32t) = (s.entry, s.t.i32);
+        let x = s.m.undef(i32t);
+        let (k16, k32, k255, k4) = (s.m.i32(16), s.m.i32(32), s.m.i32(255), s.m.i32(4));
+        let k_raw = s.m.i32(0x7fff_ffc0);
+        let mut ch = false;
+        // x - x, x ^ x
+        for op in [Bin::Sub, Bin::Xor] {
+            let v = s.m.bin(b, op, x, x);
+            assert_eq!(fold(&mut s.m, v, &mut ch).and_then(|v| s.m.int_k(v)), Some((32, 0)));
+        }
+        // (x + 16) + 32 -> x + 48
+        let add1 = s.m.bin(b, Bin::Add, x, k16);
+        let add2 = s.m.bin(b, Bin::Add, add1, k32);
+        ch = false;
+        assert!(fold(&mut s.m, add2, &mut ch).is_none() && ch);
+        let Op::Bin(Bin::Add, l, r) = op_of(&s.m, add2) else { panic!() };
+        assert_eq!((l, s.m.int_k(r)), (x, Some((32, 48))));
+        // (x >> 4) << 4 -> x & 0xffff_fff0
+        let shr = s.m.bin(b, Bin::LShr, x, k4);
+        let shl = s.m.bin(b, Bin::Shl, shr, k4);
+        ch = false;
+        assert!(fold(&mut s.m, shl, &mut ch).is_none() && ch);
+        let Op::Bin(Bin::And, l, r) = op_of(&s.m, shl) else { panic!() };
+        assert_eq!((l, s.m.int_k(r)), (x, Some((32, 0xffff_fff0))));
+        // UMin of constants; nested UMin
+        let umin_const = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[k32, k_raw]);
+        assert_eq!(fold(&mut s.m, umin_const, &mut ch).and_then(|v| s.m.int_k(v)), Some((32, 32)));
+        let umin_inner = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[x, k32]);
+        let umin_outer = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[umin_inner, k_raw]);
+        assert_eq!(fold(&mut s.m, umin_outer, &mut ch), Some(umin_inner));
+        // A clamp whose operand's bound is within it stays (LARP_CLAMP_RANGE's, held back).
+        let masked = s.m.bin(b, Bin::And, x, k255);
+        let umin_masked = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[masked, k_raw]);
+        ch = false;
+        assert_eq!(fold(&mut s.m, umin_masked, &mut ch), None);
+        assert!(!ch, "the clamp is kept as it was");
+        // select(!c, 16, 32) -> select(c, 32, 16)
+        let c = s.m.cmp(b, pred::IULT, x, k32);
+        let t = s.m.bool(true);
+        let not_c = s.m.bin(b, Bin::Xor, c, t);
+        let sel = s.m.select(b, not_c, k16, k32);
+        ch = false;
+        assert!(fold(&mut s.m, sel, &mut ch).is_none() && ch);
+        assert!(matches!(op_of(&s.m, sel), Op::Select(sc, st, sf) if sc == c && st == k32 && sf == k16));
+        // compares a bound decides
+        let k300 = s.m.i32(300);
+        let lt = s.m.cmp(b, pred::IULT, masked, k300);
+        let eq = s.m.cmp(b, pred::EQ, masked, k300);
+        assert_eq!(fold(&mut s.m, lt, &mut ch).and_then(|v| s.m.int_k(v)), Some((1, 1)));
+        assert_eq!(fold(&mut s.m, eq, &mut ch).and_then(|v| s.m.int_k(v)), Some((1, 0)));
+        // complements, absorption, boolean selects
+        let tid = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+        let c1 = s.m.cmp(b, pred::IULT, x, tid);
+        let and_not = s.m.bin(b, Bin::And, c, not_c);
+        let or_not = s.m.bin(b, Bin::Or, c, not_c);
+        let or_c = s.m.bin(b, Bin::Or, c, c1);
+        let absorb = s.m.bin(b, Bin::And, c, or_c);
+        assert_eq!(fold(&mut s.m, and_not, &mut ch).and_then(|v| s.m.int_k(v)), Some((1, 0)));
+        assert_eq!(fold(&mut s.m, or_not, &mut ch).and_then(|v| s.m.int_k(v)), Some((1, 1)));
+        assert_eq!(fold(&mut s.m, absorb, &mut ch), Some(c));
+        let f = s.m.bool(false);
+        let sel_and = s.m.select(b, c, c1, f);
+        ch = false;
+        assert!(fold(&mut s.m, sel_and, &mut ch).is_none() && ch);
+        assert!(matches!(op_of(&s.m, sel_and), Op::Bin(Bin::And, p, q) if p == c && q == c1));
+        // (x + 16) == 48 -> x == 32
+        let k48 = s.m.i32(48);
+        let cmp_off = s.m.cmp(b, pred::EQ, add1, k48);
+        ch = false;
+        assert!(fold(&mut s.m, cmp_off, &mut ch).is_none() && ch);
+        let Op::Cmp(pred::EQ, l, r) = op_of(&s.m, cmp_off) else { panic!() };
+        assert_eq!((l, s.m.int_k(r)), (x, Some((32, 32))));
+        // compares and min/max of two values in one order
+        let cc1 = s.m.cmp(b, pred::IULT, masked, tid);
+        let cc2 = s.m.cmp(b, pred::IUGT, tid, masked);
+        let u1 = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[masked, tid]);
+        let u2 = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[tid, masked]);
+        for v in [cc1, cc2, u1, u2] {
+            let _ = fold(&mut s.m, v, &mut ch);
+        }
+        assert!(inst_key_eq(&s.m.insts, &s.m.types, id(cc1), id(cc2)), "{:?} {:?}", op_of(&s.m, cc1), op_of(&s.m, cc2));
+        assert!(inst_key_eq(&s.m.insts, &s.m.types, id(u1), id(u2)));
+    }
+
+    fn id(v: V) -> u32 {
+        let V::Inst(i) = v else { panic!("{v:?}") };
+        i
+    }
+
+    #[test]
+    fn exact_folds_bit_packing_cancellation_and_casts() {
+        let mut s = Shader::new(false);
+        let (b, i32t, f32t) = (s.entry, s.t.i32, s.t.f32);
+        let (x, y, old) = (s.m.undef(i32t), s.m.undef(i32t), s.m.undef(i32t));
+        let (fa, fb) = (s.m.undef(f32t), s.m.undef(f32t));
+        let c = s.m.undef(s.t.i1);
+        let mut ch = false;
+        // the low half of a pack whose high half keeps the old bits
+        let h = s.op(b, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[fa]);
+        let (k16, klo, khi) = (s.m.i32(16), s.m.i32(0xFFFF), s.m.i32(0xFFFF_0000));
+        let keep_hi = s.m.bin(b, Bin::And, old, khi);
+        let pack_lo = s.m.bin(b, Bin::Or, keep_hi, h);
+        let unpack_lo = s.m.bin(b, Bin::And, pack_lo, klo);
+        assert!(fold(&mut s.m, unpack_lo, &mut ch).is_none() && ch);
+        assert_eq!(fold(&mut s.m, unpack_lo, &mut ch), Some(h));
+        // the high half
+        let keep_lo = s.m.bin(b, Bin::And, old, klo);
+        let sh_hi = s.m.bin(b, Bin::Shl, h, k16);
+        let pack_hi = s.m.bin(b, Bin::Or, keep_lo, sh_hi);
+        let unpack_hi = s.m.bin(b, Bin::LShr, pack_hi, k16);
+        ch = false;
+        assert!(fold(&mut s.m, unpack_hi, &mut ch).is_none() && ch);
+        assert!(matches!(op_of(&s.m, unpack_hi), Op::Bin(Bin::LShr, p, _) if p == sh_hi));
+        // distributed masks
+        let (k0f, kf0, kff) = (s.m.i32(0x0F), s.m.i32(0xF0), s.m.i32(0xFF));
+        let m1 = s.m.bin(b, Bin::And, x, k0f);
+        let m2 = s.m.bin(b, Bin::And, x, kf0);
+        let m3 = s.m.bin(b, Bin::And, x, kff);
+        let or_m = s.m.bin(b, Bin::Or, m1, m2);
+        let xor_m = s.m.bin(b, Bin::Xor, m3, m1);
+        for (v, want) in [(or_m, 0xFF), (xor_m, 0xF0)] {
+            ch = false;
+            assert!(fold(&mut s.m, v, &mut ch).is_none() && ch);
+            assert!(matches!(op_of(&s.m, v), Op::Bin(Bin::And, l, r) if l == x && s.m.int_k(r) == Some((32, want))));
+        }
+        // sums and differences that cancel
+        let add_xy = s.m.bin(b, Bin::Add, x, y);
+        let sub_xy = s.m.bin(b, Bin::Sub, x, y);
+        let c1 = s.m.bin(b, Bin::Sub, add_xy, y);
+        let c2 = s.m.bin(b, Bin::Sub, add_xy, x);
+        let c3 = s.m.bin(b, Bin::Sub, x, sub_xy);
+        let c4 = s.m.bin(b, Bin::Add, sub_xy, y);
+        let c5 = s.m.bin(b, Bin::Add, y, sub_xy);
+        for (v, want) in [(c1, x), (c2, y), (c3, y), (c4, x), (c5, x)] {
+            assert_eq!(fold(&mut s.m, v, &mut ch), Some(want));
+        }
+        // a pack's low half masked again
+        let hi = s.m.bin(b, Bin::Shl, y, k16);
+        let lo = s.m.bin(b, Bin::And, x, klo);
+        let packed = s.m.bin(b, Bin::Or, hi, lo);
+        let unpacked = s.m.bin(b, Bin::And, packed, klo);
+        ch = false;
+        assert!(fold(&mut s.m, unpacked, &mut ch).is_none() && ch);
+        assert_eq!(fold(&mut s.m, unpacked, &mut ch), Some(lo));
+        // a float select made on the bits
+        let ba = s.m.cast(b, Cast::Bitcast, fa, i32t);
+        let bb = s.m.cast(b, Cast::Bitcast, fb, i32t);
+        let sel = s.m.select(b, c, ba, bb);
+        let out = s.m.cast(b, Cast::Bitcast, sel, f32t);
+        ch = false;
+        assert!(fold(&mut s.m, out, &mut ch).is_none() && ch);
+        assert!(matches!(op_of(&s.m, out), Op::Select(sc, st, sf) if sc == c && st == fa && sf == fb));
+        // Ubfe of constants; IMin/IMax of constants (signed)
+        let (k4, k8, kv) = (s.m.i32(4), s.m.i32(8), s.m.i32(0x1234_5678));
+        let field = s.op(b, "tertiary.i32", Attr::ReadNone, i32t, 52, &[k4, k8, kv]);
+        assert_eq!(fold(&mut s.m, field, &mut ch).and_then(|v| s.m.int_k(v)), Some((32, 6)));
+        let kneg = s.m.i32(u32::MAX);
+        let imin = s.op(b, "binary.i32", Attr::ReadNone, i32t, 38, &[kneg, k4]);
+        let umin = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[kneg, k4]);
+        assert_eq!(fold(&mut s.m, imin, &mut ch).and_then(|v| s.m.int_k(v)), Some((32, 0xFFFF_FFFF)));
+        assert_eq!(fold(&mut s.m, umin, &mut ch).and_then(|v| s.m.int_k(v)), Some((32, 4)));
+    }
+
+    #[test]
+    fn the_default_passes_leave_out_exact_and_exact_writes_alike() {
+        assert_eq!(DEFAULT & EXACT, 0);
+        assert_ne!(ALL & EXACT, 0);
+        for seed in 0..30u64 {
+            let mut m1 = super::tests::build_random_module(seed);
+            let mut m2 = super::tests::build_random_module(seed);
+            m1.optimise(DEFAULT | EXACT);
+            m2.optimise(DEFAULT | EXACT);
+            m1.single_latches();
+            m2.single_latches();
+            let (b1, b2) = (m1.write(), m2.write());
+            assert_eq!(b1, b2, "seed {seed}");
+            assert!(b1.starts_with(b"BC\xC0\xDE"));
+        }
     }
 }

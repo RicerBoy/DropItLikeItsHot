@@ -518,6 +518,60 @@ impl Global {
         self.sync.iter().all(|&s| s & !SYNC_IMAGE == 0) && self.access.iter().all(|&a| access(a))
     }
 
+    /// Whether `self` orders every stage and access `other` does, as a
+    /// global barrier of the same `Barrier` call (uwutaube's PR #272): its
+    /// syncs cover `other`'s (ALL covers any; DRAW and ALL_SHADING their
+    /// stages; NONE is covered by any) and its accesses `other`'s (NO_ACCESS
+    /// is covered by any; COMMON covers the accesses of the common layout
+    /// and of buffers, not render-target, depth, resolve or acceleration
+    /// structure accesses; others by their bits).
+    fn subsumes(&self, other: &Self) -> bool {
+        const SYNC_DRAW: u32 = 0x2;
+        const SYNC_VERTEX_SHADING: u32 = 0x8;
+        const SYNC_PIXEL_SHADING: u32 = 0x10;
+        const SYNC_RENDER_TARGET: u32 = 0x40;
+        fn expand(s: u32) -> u32 {
+            let mut out = s;
+            if out & SYNC_DRAW != 0 {
+                out |= SYNC_INDEX_INPUT | SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_DEPTH_STENCIL | SYNC_RENDER_TARGET;
+            }
+            if out & SYNC_ALL_SHADING != 0 {
+                out |= SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING | SYNC_RAYTRACING;
+            }
+            out
+        }
+        fn sync_covers(a: u32, b: u32) -> bool {
+            if a & SYNC_ALL != 0 || b == SYNC_NONE {
+                return true;
+            }
+            let (ea, eb) = (expand(a), expand(b));
+            ea & eb == eb
+        }
+        fn access_covers(a: u32, b: u32) -> bool {
+            if b == ACCESS_NO_ACCESS {
+                return true;
+            }
+            if a == ACCESS_NO_ACCESS {
+                return false;
+            }
+            if a == ACCESS_COMMON {
+                // (the texture accesses of layouts other than the common one, and the
+                // acceleration structures', which COMMON does not name)
+                const ALL_TEX: u32 = LAYOUTS[0] | LAYOUTS[1] | LAYOUTS[2] | LAYOUTS[3] | LAYOUTS[4];
+                const NOT_COMMON: u32 = (ALL_TEX & !LAYOUTS[0]) | ACCESS_RTAS_READ | ACCESS_RTAS_WRITE;
+                return b & NOT_COMMON == 0;
+            }
+            if b == ACCESS_COMMON {
+                return false;
+            }
+            a & b == b
+        }
+        sync_covers(self.sync[0], other.sync[0])
+            && sync_covers(self.sync[1], other.sync[1])
+            && access_covers(self.access[0], other.access[0])
+            && access_covers(self.access[1], other.access[1])
+    }
+
     #[cfg(feature = "diagnostics")]
     pub(crate) fn text(&self) -> String {
         format!(
@@ -770,13 +824,31 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
 }
 
 impl Read {
-    /// `LARP_BARRIER_DEDUP=1` (off by default): an entry the same as an
+    /// `same` (`LARP_BARRIER_DEDUP=1`, off by default): an entry the same as an
     /// earlier one of the call is recorded once (DelusionFix 1.5.2, by way of
-    /// CNF's larp source of 2026-12-07).
-    fn dedup_globals(&mut self) {
-        if self.kept.len() > 1 {
+    /// CNF's larp source of 2026-12-07). `subsumed` (`LARP_BARRIER_SUBSUME=1`,
+    /// off by default; uwutaube's PR #272): an entry another of the same call
+    /// covers ([`Global::subsumes`]: every stage and access it orders) is left
+    /// out too; of two that cover each other the first stays. The entries of
+    /// one `Barrier` call run as one, so the one left stands for both.
+    fn dedup_globals(&mut self, same: bool, subsumed: bool) {
+        if same && self.kept.len() > 1 {
             self.kept.retain(|g| self.seen_globals.insert(*g));
             crate::host::Reuse::reuse(&mut self.seen_globals);
+        }
+        if subsumed && self.kept.len() > 1 {
+            let n = self.kept.len();
+            let mut write = 0;
+            for i in 0..n {
+                let g = self.kept[i];
+                let before = self.kept[..write].iter().any(|other| other.subsumes(&g));
+                let after = !before && self.kept[i + 1..n].iter().any(|other| other.subsumes(&g) && !g.subsumes(other));
+                if !before && !after {
+                    self.kept[write] = g;
+                    write += 1;
+                }
+            }
+            self.kept.truncate(write);
         }
     }
 
@@ -1116,9 +1188,16 @@ fn dedup_on() -> bool {
     switch_on("LARP_BARRIER_DEDUP", &ON)
 }
 
+/// `LARP_BARRIER_SUBSUME=1` (off by default; uwutaube's PR #272): [`Read::dedup_globals`].
+fn subsume_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    switch_on("LARP_BARRIER_SUBSUME", &ON)
+}
+
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
+    list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     {
         let line = || format!("wait (ours, {}): global {}", wait.name(), wait.global().text());
@@ -1178,8 +1257,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
-        if dedup_on() {
-            read.dedup_globals();
+        let (same, subsumed) = (dedup_on(), subsume_on());
+        if same || subsumed {
+            read.dedup_globals(same, subsumed);
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
@@ -1205,6 +1285,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             list.twin_out(&read.copies[*at], twin, *sub);
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
+            list.noted_barrier();
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
             record(&list.list7, &read.kept, &read.textures);
@@ -1263,6 +1344,9 @@ pub(crate) fn batch_transitions() -> bool {
 /// [`title_transition`] records it; with [`batch_transitions`] in as few
 /// `Barrier` calls as [`transition_runs`] allows.
 pub(crate) fn title_transitions(list: &HostList, transitions: &[Transition]) {
+    if !transitions.is_empty() {
+        list.noted_barrier();
+    }
     thread_local! {
         static RECORDS: std::cell::RefCell<Vec<TextureRecord>> = const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -1347,6 +1431,7 @@ mod transition_run_tests {
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
+    list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
     record(&list.list7, &[FULL], &[]);
@@ -1874,10 +1959,47 @@ mod tests {
         let other_access = Global { access: [ACCESS_COPY_DEST, ACCESS_COPY_DEST], ..one };
         let other_sync = Global { sync: [SYNC_ALL, SYNC_COPY], ..one };
         let mut read = Read { kept: vec![one, other_access, one, other_sync, other_access], ..Read::default() };
-        read.dedup_globals();
+        read.dedup_globals(true, false);
         assert_eq!(read.kept, [one, other_access, other_sync]);
-        read.dedup_globals();
+        read.dedup_globals(true, false);
         assert_eq!(read.kept, [one, other_access, other_sync]);
+    }
+
+    #[test]
+    fn subsume_drops_narrower_global_barriers_safely() {
+        let copy = Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_DEST, ACCESS_COPY_SOURCE] };
+        let compute_to_srv = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let compute_to_compute = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        // FULL covers common-layout barriers, but not render-target access.
+        let rt = Global { sync: [SYNC_ALL, SYNC_ALL], access: [0x8, 0x8] };
+        let mut read = Read { kept: vec![copy, compute_to_compute, FULL, rt], ..Read::default() };
+        read.dedup_globals(false, true);
+        assert_eq!(read.kept, [FULL, rt]);
+        // nor acceleration structure access
+        let rtas = Global { sync: [SYNC_BUILD_RTAS, SYNC_RAYTRACING], access: [ACCESS_RTAS_WRITE, ACCESS_RTAS_READ] };
+        let mut read = Read { kept: vec![FULL, rtas], ..Read::default() };
+        read.dedup_globals(false, true);
+        assert_eq!(read.kept, [FULL, rtas]);
+        // ALL_SHADING covers COMPUTE_SHADING with the same accesses.
+        let mut read = Read { kept: vec![compute_to_compute, compute_to_srv], ..Read::default() };
+        read.dedup_globals(false, true);
+        assert_eq!(read.kept, [compute_to_srv]);
+        // Two that cover each other: the first stays, never neither.
+        let all_a = Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COPY_DEST, ACCESS_COPY_SOURCE] };
+        let all_b = Global { sync: [SYNC_ALL | SYNC_COPY, SYNC_COPY], ..all_a };
+        let mut read = Read { kept: vec![all_a, all_b], ..Read::default() };
+        read.dedup_globals(false, true);
+        assert_eq!(read.kept, [all_a]);
+        // Off: nothing dropped.
+        let mut read = Read { kept: vec![compute_to_compute, compute_to_srv], ..Read::default() };
+        read.dedup_globals(false, false);
+        assert_eq!(read.kept, [compute_to_compute, compute_to_srv]);
     }
 
     #[test]

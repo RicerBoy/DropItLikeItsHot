@@ -1358,13 +1358,13 @@ fn floor(key: &str, written: Option<f64>, title: f64) -> Option<f64> {
             }
             if holds(WHY, MEDIUM) { Some(MEDIUM) } else { written }
         }
-        // Lamp (local) shadows: Medium only (owner 2026-12-08: Medium at least; 2026-12-09: "dont allow
-        // anything other than medium"), whatever is written or the title's default: at Low hair loses its
-        // self-shadow (over-bright backlit hair); above Medium a playtest saw intermittent 16 x 16 light
-        // blocks. The trails behind moving people and cars are fixed by the shadow atlas layout.
-        "rt_local_shadows" if value != MEDIUM => {
-            let why = if value < MEDIUM { "hair loses its shadows below Medium" } else { "intermittent 16 x 16 light blocks above Medium" };
-            if holds(why, MEDIUM) { Some(MEDIUM) } else { written }
+        // Lamp (local) shadows: Low only (owner 2026-12-09: "lamp shadows should go down to low if that
+        // fixes the issue"), whatever is written or the title's default (its own is Low already). From
+        // Medium up players saw black 16 x 16 stair-stepped blocks where lamps cast shadows (#244 at Medium
+        // on 1.2.4.2; the 1.3 Medium lock). Low's trade-off: hair loses its self-shadow (brighter backlit
+        // hair, #244/#275). A developer's run (`LARP_DEV=1`) lets Medium, High and Ultra through to test them.
+        "rt_local_shadows" if value != LOW => {
+            if holds("16 x 16 black blocks above Low until fixed", LOW) { Some(LOW) } else { written }
         }
         // Soft shadows: Low only (owner 2026-12-08), whatever is written: above Low the 16 x 16 shadow
         // blocks came back for players (#180). A developer's run (`LARP_DEV=1`) keeps the title's own
@@ -1408,15 +1408,15 @@ mod floor_tests {
     }
 
     #[test]
-    fn rt_local_shadows_never_below_medium() {
-        // Medium only (owner 2026-12-09): Low and the title's Low are raised, High and Ultra lowered.
-        assert_eq!(floor("rt_local_shadows", None, 0.0), Some(1.0)); // the title's Low is raised
-        assert_eq!(floor("rt_local_shadows", Some(0.0), 2.0), Some(1.0));
-        assert_eq!(floor("rt_local_shadows", None, 1.0), None);
-        assert_eq!(floor("rt_local_shadows", Some(1.0), 3.0), Some(1.0));
-        assert_eq!(floor("rt_local_shadows", Some(2.0), 0.0), Some(1.0));
-        assert_eq!(floor("rt_local_shadows", Some(3.0), 0.0), Some(1.0));
-        assert_eq!(floor("rt_local_shadows", None, 2.0), Some(1.0)); // the title's High is lowered
+    fn rt_local_shadows_low_only() {
+        // Low only (owner 2026-12-09): Medium, High and Ultra are lowered, written or the title's own.
+        assert_eq!(floor("rt_local_shadows", None, 0.0), None); // the title's Low stays
+        assert_eq!(floor("rt_local_shadows", Some(0.0), 2.0), Some(0.0));
+        assert_eq!(floor("rt_local_shadows", None, 1.0), Some(0.0)); // the title's Medium is lowered
+        assert_eq!(floor("rt_local_shadows", Some(1.0), 0.0), Some(0.0));
+        assert_eq!(floor("rt_local_shadows", Some(2.0), 0.0), Some(0.0));
+        assert_eq!(floor("rt_local_shadows", Some(3.0), 0.0), Some(0.0));
+        assert_eq!(floor("rt_local_shadows", None, 2.0), Some(0.0)); // the title's High is lowered
     }
 
     #[test]
@@ -1478,9 +1478,11 @@ mod floor_tests {
 
     #[test]
     fn the_developer_override_lets_every_written_value_through() {
-        // Lamp shadows: High stays High with the override, Medium without.
+        // Lamp shadows: Medium and High stay with the override, Low without.
+        assert_eq!(floor_dev(true, "rt_local_shadows", Some(1.0), 0.0), Some(1.0));
+        assert_eq!(floor_dev(false, "rt_local_shadows", Some(1.0), 0.0), Some(0.0));
         assert_eq!(floor_dev(true, "rt_local_shadows", Some(2.0), 0.0), Some(2.0));
-        assert_eq!(floor_dev(false, "rt_local_shadows", Some(2.0), 0.0), Some(1.0));
+        assert_eq!(floor_dev(false, "rt_local_shadows", Some(2.0), 0.0), Some(0.0));
         assert_eq!(floor_dev(true, "rt_local_shadows", Some(0.0), 0.0), Some(0.0));
         assert_eq!(floor_dev(true, "rt_local_shadows", Some(3.0), 0.0), Some(3.0));
         // Sun shadows Low.
@@ -1499,7 +1501,8 @@ mod floor_tests {
     #[test]
     fn the_developer_override_leaves_the_defaults_alone() {
         // Left at default, the defaults are a player's ...
-        assert_eq!(floor_dev(true, "rt_local_shadows", None, 0.0), Some(1.0));
+        assert_eq!(floor_dev(true, "rt_local_shadows", None, 0.0), None);
+        assert_eq!(floor_dev(true, "rt_local_shadows", None, 2.0), Some(0.0));
         assert_eq!(floor_dev(true, "rt_directional_shadows", None, 0.0), Some(1.0));
         assert_eq!(floor_dev(true, "bvh_quality", None, 2.0), Some(0.0));
         // ... but soft shadows and global illumination keep the title's own, as before.
@@ -1512,7 +1515,10 @@ mod floor_tests {
     fn a_developers_run_reads_the_held_back_values_from_settings_ini() {
         let def = larp_game::settings::SETTINGS.iter().find(|d| d.key == "rt_local_shadows").unwrap();
         larp_core::sense::dev_for_this_thread(Some(false));
-        assert_eq!(super::parse(super::unlocked(def), "high"), None, "a player's run: not one of its values");
+        let player = super::unlocked(def);
+        assert_eq!(super::parse(player, "high"), None, "a player's run: not one of its values");
+        assert_eq!(super::parse(player, "medium"), None, "a player's run: Low only");
+        assert_eq!(super::parse(player, "low").map(|p| p.map(|i| player.choices[i].value)), Some(Some(0.0)));
         larp_core::sense::dev_for_this_thread(Some(true));
         let open = super::unlocked(def);
         larp_core::sense::dev_for_this_thread(None);

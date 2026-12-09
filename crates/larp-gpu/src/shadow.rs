@@ -52,6 +52,9 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+/// `LARP_PAGE_SENDS`: buffer objects' closes by changed pages.
+mod pagesend;
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     pub(crate) buffer: ID3D12Resource,
@@ -128,6 +131,9 @@ pub(crate) struct Shadow {
     /// but its truth is title memory, whose bytes go up to it at its first
     /// use and at each close of a write lock on it.
     uploaded: Option<Arc<crate::bufobj::Object>>,
+    /// Of such a copy, with `LARP_PAGE_SENDS`: the fingerprints of the bytes
+    /// a close last sent up whole or by pages ([`pagesend`]).
+    prints: pagesend::Prints,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
@@ -236,6 +242,14 @@ const CARD_LEAST: u64 = 1 << 20;
 /// The most bytes of copies in the card's memory (their "before" twins not
 /// counted: a copy shaders write takes its size twice).
 const CARD_MOST: u64 = 1024 << 20;
+/// [`CARD_MOST`] with `LARP_BIG_CARD_COPIES=1`: 4 GiB, for 16-24 GB cards (PR #272; still under
+/// the card budget, `crate::cardmem::may_place`).
+const CARD_MOST_BIG: u64 = 4096 << 20;
+
+/// [`CARD_MOST`], or [`CARD_MOST_BIG`] with `LARP_BIG_CARD_COPIES=1`.
+fn card_most() -> u64 {
+    if crate::perf_flags::big_card_copies() { CARD_MOST_BIG } else { CARD_MOST }
+}
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -273,7 +287,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
+    let (least, most) = (CARD_LEAST, card_most());
     if size < least || size >= 1 << 30 {
         return None;
     }
@@ -320,6 +334,9 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 /// A window is mapped while the bytes are under this number and the card
 /// has room by the layer's budget, as for title buffers (`card_for`).
 const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
+/// [`WINDOW_MAPPED_MOST`] with `LARP_BIG_CARD_COPIES=1`: 8 GiB (PR #272), so a 16-24 GB card keeps
+/// the title's windows in its memory (still under the card budget).
+const WINDOW_MAPPED_MOST_BIG: u64 = 8192 << 20;
 
 /// Mapped windows ([`WINDOW_MAPPED_MOST`]): bytes alive, windows made,
 /// windows left in the PC's memory for room, and declarations of shader
@@ -383,7 +400,9 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
     let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size
+        > if crate::perf_flags::big_card_copies() { WINDOW_MAPPED_MOST_BIG } else { WINDOW_MAPPED_MOST }
+    {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
@@ -1580,13 +1599,13 @@ pub(crate) fn let_go_idle() {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
         });
     }
-    for shadow in gone {
+    for shadow in &gone {
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
-        // Nothing runs now and nothing names it: freed at once unless a
-        // submission is running after all.
-        crate::host::retire(shadow);
     }
+    // Nothing runs now and nothing names them: freed at once unless a
+    // submission is running after all.
+    crate::host::retire_all(0, gone);
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -1626,7 +1645,15 @@ unsafe impl Send for Shadow {}
 unsafe impl Sync for Shadow {}
 
 impl Shadow {
+    /// The host GPU address of the buffer's start: `buffer`'s own, asked once when the copy
+    /// was made (every copy is made with it), so a view needs no host call (PR #272).
+    #[inline]
+    pub(crate) fn gpu_base(&self) -> u64 {
+        self.gpu
+    }
+
     /// The host GPU address of a title address inside the buffer.
+    #[inline]
     pub(crate) fn gpu(&self, address: u64) -> u64 {
         self.gpu + (address - self.start)
     }
@@ -1853,6 +1880,7 @@ impl Shadow {
             fed: false,
             lines: None,
             uploaded: None,
+            prints: Mutex::new(None),
             readback: None,
             held: Default::default(),
             slab: None,
@@ -3604,9 +3632,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
         // other change is: no find sees the new map with the old count.
         crate::descriptor::stage::changed(start, told);
     }
-    for shadow in stale {
-        crate::host::retire(shadow);
-    }
+    crate::host::retire_all(0, stale);
     if take.is_some() {
         let windows = {
             let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
@@ -3639,9 +3665,7 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
             })
             .collect()
     };
-    for shadow in gone {
-        crate::host::retire(shadow);
-    }
+    crate::host::retire_all(0, gone);
 }
 
 /// A write lock on the buffer object `object` (`crate::bufobj`) closed:
@@ -3736,9 +3760,7 @@ pub(crate) fn let_go_taken(start: u64) -> bool {
             .collect()
     };
     let any = !gone.is_empty();
-    for shadow in gone.into_iter().flatten() {
-        crate::host::retire(shadow);
-    }
+    crate::host::retire_all(0, gone.into_iter().flatten().collect());
     any
 }
 
@@ -3758,12 +3780,13 @@ pub(crate) enum Upload {
 
 /// An upload of title memory to a copy in the card's memory, waiting for
 /// the next submission ([`owned_sends`]): the caller copies `len` bytes
-/// from `offset` in `upload` to the start of `copy` ahead of the
-/// submission's lists.
+/// from `offset` in `upload` to offset `at` of `copy` ahead of the
+/// submission's lists (`at` is 0 but for `LARP_PAGE_SENDS`' pages).
 pub(crate) struct OwnedSend {
     pub(crate) copy: Arc<Shadow>,
     pub(crate) upload: ID3D12Resource,
     pub(crate) offset: u64,
+    pub(crate) at: u64,
     pub(crate) len: u64,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
@@ -3855,13 +3878,31 @@ fn first_sends(
 /// queued in one section of [`OWNED_SENDS`]: a later upload holds later
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
+///
+/// `LARP_PAGE_SENDS` ([`pagesend`]): a close of a buffer object of the
+/// class takes the copy's own lock ([`Shadow::prints`]) first and holds it
+/// to the end, so that its closes queue in turn; after the first close it
+/// reads and compares the pages under that lock alone, and takes
+/// [`OWNED_SENDS`] only to cut the piece and queue the changed pages. (The
+/// two nest in this order only.)
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
     let mut made: Option<crate::staging::Made> = None;
+    let by_pages = matches!(why, Upload::Written)
+        && !cfg!(feature = "diagnostics")
+        && shadow.uploaded.as_ref().is_some_and(|o| o.in_class())
+        && crate::perf_flags::page_sends();
+    let mut prints = by_pages.then(|| shadow.prints.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some(prints) = prints.as_mut()
+        && page_upload(shadow, prints)
+    {
+        return;
+    }
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         match sends.staging.cut_from(shadow.len, &mut made) {
             Ok(piece) => {
-                owned_upload_held(sends, piece, shadow, why);
+                owned_upload_held_keep(&mut sends, piece, shadow, why, prints.as_deref_mut());
+                drop(sends);
                 // (Made for another length: dropped unlocked.)
                 drop(made);
                 return;
@@ -3880,6 +3921,82 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
         }
     }
 }
+
+/// `LARP_PAGE_SENDS`: a close of the buffer object's copy `shadow` after
+/// the one that sent it whole (`prints`, held): only its pages that changed
+/// go up, each run into its place ([`pagesend::changed`]). False where it
+/// goes whole instead (no fingerprints yet, or most pages changed); the
+/// caller then sends it whole and keeps the fingerprints.
+fn page_upload(shadow: &Arc<Shadow>, prints: &mut Option<Vec<[u64; 4]>>) -> bool {
+    let Some(object) = &shadow.uploaded else { return false };
+    if prints.as_ref().is_some_and(|p| p.len() != pagesend::pages(shadow.len)) {
+        *prints = None;
+    }
+    let Some(last) = prints.as_mut() else { return false };
+    let start = shadow.start as usize;
+    let changed = pagesend::changed(shadow.len, last, |at, into| {
+        if !crate::host::read_title((start + at as usize) as *const u8, into) {
+            into.fill(0);
+        }
+    });
+    if changed.bytes.is_empty() {
+        crate::bufobj::sent(object, crate::bufobj::Sent::Close, &[]);
+        PAGE_SENDS[0].fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    if pagesend::whole_instead(changed.bytes.len(), shadow.len) {
+        return false;
+    }
+    let len = changed.bytes.len() as u64;
+    let mut made: Option<crate::staging::Made> = None;
+    loop {
+        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        match sends.staging.cut_from(len, &mut made) {
+            Ok(piece) => {
+                let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
+                // SAFETY: the upload memory's mapping, `len` bytes at least.
+                unsafe { std::ptr::copy_nonoverlapping(changed.bytes.as_ptr(), data, changed.bytes.len()) };
+                let mut from = 0;
+                for (i, &(at, n)) in changed.runs.iter().enumerate() {
+                    if i > 0 {
+                        // Each send of the piece is taken on its own (`owned_sends`).
+                        sends.staging.shared(arena);
+                    }
+                    sends.sends.push(OwnedSend { copy: shadow.clone(), upload: upload.clone(), offset: offset + from, at, len: n, arena });
+                    from += n;
+                }
+                OWNED_WAITING.store(true, Ordering::Release);
+                drop(sends);
+                for &(page, print) in &changed.now {
+                    last[page] = print;
+                }
+                crate::bufobj::sent(object, crate::bufobj::Sent::Close, &changed.bytes);
+                PAGE_SENDS[1].fetch_add(1, Ordering::Relaxed);
+                PAGE_SENDS[2].fetch_add(len, Ordering::Relaxed);
+                PAGE_SENDS[3].fetch_add(shadow.len, Ordering::Relaxed);
+                drop(made);
+                return true;
+            }
+            Err(want) => {
+                drop(sends);
+                drop(made.take());
+                match want.make() {
+                    Some(m) => made = Some(m),
+                    None => {
+                        // Nothing went up: the fingerprints stay those of
+                        // what the card holds, the next close sends these too.
+                        no_upload(shadow);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `LARP_PAGE_SENDS` since the start: closes with no page changed; closes
+/// sent by pages, their bytes, and the bytes they would have sent whole.
+pub(crate) static PAGE_SENDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// No upload memory could be made for the copy `shadow`'s upload: its bytes
 /// did not go up (counted; said once).
@@ -3904,15 +4021,18 @@ fn owned_upload_held(
     shadow: &Arc<Shadow>,
     why: Upload,
 ) {
-    owned_upload_held_keep(&mut sends, piece, shadow, why);
+    owned_upload_held_keep(&mut sends, piece, shadow, why, None);
 }
 
 /// [`owned_upload_held`] with the lock's guard lent, kept by the caller.
+/// `prints`: a buffer object's [`Shadow::prints`], held by a close with
+/// `LARP_PAGE_SENDS`, given the fingerprints of the bytes sent.
 fn owned_upload_held_keep(
     sends: &mut std::sync::MutexGuard<'static, Sends>,
     piece: crate::staging::Piece,
     shadow: &Arc<Shadow>,
     why: Upload,
+    prints: Option<&mut Option<Vec<[u64; 4]>>>,
 ) {
     let len = shadow.len;
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
@@ -3934,13 +4054,29 @@ fn owned_upload_held_keep(
                 }
                 into.copy_from_slice(&beside);
                 crate::bufobj::sent(object, why, &beside);
+                // (Whole sends only: no close takes the fingerprints here.)
+                let _ = prints;
             }
             #[cfg(not(feature = "diagnostics"))]
-            {
-                if !crate::host::read_title(shadow.start as *const u8, into) {
-                    into.fill(0);
+            match prints {
+                // `LARP_PAGE_SENDS`: read beside (the upload memory is
+                // write-combined), and the fingerprints of what goes up kept
+                // for the next close.
+                Some(prints) => {
+                    let mut beside = vec![0u8; len as usize];
+                    if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
+                        beside.fill(0);
+                    }
+                    into.copy_from_slice(&beside);
+                    *prints = Some(pagesend::prints_of(&beside));
+                    crate::bufobj::sent(object, why, &beside);
                 }
-                crate::bufobj::sent(object, why, into);
+                None => {
+                    if !crate::host::read_title(shadow.start as *const u8, into) {
+                        into.fill(0);
+                    }
+                    crate::bufobj::sent(object, why, into);
+                }
             }
         }
         None => {
@@ -3964,7 +4100,7 @@ fn owned_upload_held_keep(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, at: 0, len, arena });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -3986,7 +4122,7 @@ fn slab_fill_held(
         // length, then the send widened to the whole piece with the tail
         // zeroed in the same section of the lock.
         let before = sends.sends.len();
-        owned_upload_held_keep(&mut sends, piece, shadow, Upload::First);
+        owned_upload_held_keep(&mut sends, piece, shadow, Upload::First, None);
         // SAFETY: the piece's mapping, `bytes` long (cut for `bytes`).
         unsafe { std::ptr::write_bytes(data.add(len as usize), 0, (bytes - len) as usize) };
         if let Some(send) = sends.sends.get_mut(before) {
@@ -3997,7 +4133,7 @@ fn slab_fill_held(
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
     // SAFETY: the piece's mapping, `bytes` long.
     unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len: bytes, arena });
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, at: 0, len: bytes, arena });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -4689,7 +4825,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 None => {}
             }
             if let Some(old) = old {
-                crate::host::retire(old);
+                crate::host::retire_one(0, old);
             }
             if copy.card.is_some() {
                 CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&copy));

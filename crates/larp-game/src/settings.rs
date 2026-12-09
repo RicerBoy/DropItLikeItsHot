@@ -652,7 +652,19 @@ impl Setting {
     pub fn all_choices(&self) -> &'static [Choice] {
         if HELD_BACK.contains(&self.choices) { QUALITY } else { self.choices }
     }
+
+    /// Whether the option is experimental: one of the title's raw fields ([`Page::Untested`], the file's
+    /// `[untested]` group) or one of the layer's own not verified yet ([`UNVERIFIED`], labelled
+    /// "(untested)"). F10 shows these rows in a developer's run alone (`LARP_DEV=1`); their values apply
+    /// either way.
+    pub fn experimental(&self) -> bool {
+        self.page == Page::Untested || UNVERIFIED.contains(&self.key)
+    }
 }
+
+/// The layer's own options not verified yet (their labels say "(untested)"): experimental like the
+/// untested group ([`Setting::experimental`]). One that is verified leaves this list and its label's mark.
+const UNVERIFIED: &[&str] = &["rt_clarity", "gi_high_plus"];
 
 /// An option given at the launch alone has a variable to be given by.
 const _: () = {
@@ -699,15 +711,14 @@ const QUALITY_UP_TO_HIGH: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high
 /// blocks on lit floors, walls and people are not this setting's doing (seen at Medium too);
 /// ISSUES.md tracks them.
 const QUALITY_MEDIUM_UP: &[Choice] = &[c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
-/// Low only (owner, 2026-12-08: "only allow low soft shadows"): above Low the 16 x 16 shadow
-/// blocks came back for players (#180).
+/// Low only. Soft shadows (owner, 2026-12-08: "only allow low soft shadows"): above Low the 16 x 16
+/// shadow blocks came back for players (#180). Lamp shadows (owner, 2026-12-09: "lamp shadows should
+/// go down to low if that fixes the issue"): from Medium up, black 16 x 16 blocks where lamps cast
+/// shadows (#244); Low's cost is hair's self-shadow (brighter backlit hair).
 const QUALITY_LOW_ONLY: &[Choice] = &[c("low", 0.0)];
-/// Medium only (owner, 2026-12-09: "dont allow anything other than medium" for lamp shadows): Low takes
-/// hair's self-shadow, and above Medium players saw intermittent 16 x 16 light blocks.
-const QUALITY_MEDIUM_ONLY: &[Choice] = &[c("medium", 1.0)];
 /// The quality lists shorter than the title's own because the safe settings hold values back: in a
 /// developer's run each is [`QUALITY`] ([`Setting::all_choices`]). A new list of that kind goes here.
-const HELD_BACK: &[&[Choice]] = &[QUALITY_UP_TO_HIGH, QUALITY_MEDIUM_UP, QUALITY_LOW_ONLY, QUALITY_MEDIUM_ONLY];
+const HELD_BACK: &[&[Choice]] = &[QUALITY_UP_TO_HIGH, QUALITY_MEDIUM_UP, QUALITY_LOW_ONLY];
 
 const fn field(at: usize, kind: Kind) -> Target {
     Target::Field { at, kind }
@@ -1782,7 +1793,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("ped_prop_max_texture_quality", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
     untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun: Medium at least.", 0x588, Kind::I32, QUALITY_MEDIUM_UP, When::Now),
-    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights: Medium only (below it hair loses its shadows; above it intermittent 16 x 16 light blocks).", 0x58c, Kind::I32, QUALITY_MEDIUM_ONLY, When::Now),
+    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights: Low only (above it black 16 x 16 blocks in lamp shadows until fixed; at Low backlit hair is brighter, without its own shadow).", 0x58c, Kind::I32, QUALITY_LOW_ONLY, When::Now),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
     untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),
@@ -1835,6 +1846,21 @@ mod tests {
         for t in TOPICS {
             assert!(SETTINGS.iter().any(|s| !s.at_launch() && s.topic() == t), "{} is empty", t.name());
         }
+    }
+
+    #[test]
+    fn the_experimental_options_are_the_untested_group_and_the_rows_labelled_untested() {
+        for s in SETTINGS {
+            let marked = s.label.contains("(untested)");
+            assert_eq!(s.experimental(), s.page == Page::Untested || marked, "{}", s.key);
+            assert_eq!(UNVERIFIED.contains(&s.key), marked, "{}: UNVERIFIED and the label's mark agree", s.key);
+        }
+        for key in UNVERIFIED {
+            assert!(SETTINGS.iter().any(|s| s.key == *key), "{key} is an option");
+        }
+        let of = |key: &str| SETTINGS.iter().find(|s| s.key == key).unwrap().experimental();
+        assert!(of("water_quality") && of("rt_local_shadows") && of("rt_clarity") && of("gi_high_plus"));
+        assert!(!of("upscaler") && !of("frame_rate") && !of("ds_bt_haptics"));
     }
 
     #[test]

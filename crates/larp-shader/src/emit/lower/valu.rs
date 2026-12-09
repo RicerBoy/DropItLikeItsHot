@@ -1383,7 +1383,8 @@ impl<'a> Lower<'a> {
             let f = self.half_fsrc(inst, 0)?;
             return self.write_f(inst, f, guard);
         }
-        let float_result = |l: &mut Self, mut f: V| -> Result<(), Why> {
+        // `exact`: `f` is a half already (`Self::f16_narrow_exact`), with no output modifier.
+        let float_result = |l: &mut Self, mut f: V, exact: bool| -> Result<(), Why> {
             match v.omod {
                 0 => {}
                 k => {
@@ -1395,13 +1396,13 @@ impl<'a> Lower<'a> {
             if v.clamp {
                 f = l.unary(7, f);
             }
-            // Rounded as MODE says ([`Self::f16_narrow`]).
-            let h = l.f16_narrow(f);
+            // Rounded as MODE says ([`Self::f16_narrow`]); a clamp keeps a half a half.
+            let h = l.f16_narrow_exact(f, exact && v.omod == 0);
             l.write_half(inst, h, guard)
         };
         if name == "v_cvt_f16_f32" {
             let f = self.fsrc(inst, 0)?;
-            return float_result(self, f);
+            return float_result(self, f, false);
         }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
@@ -1413,7 +1414,7 @@ impl<'a> Lower<'a> {
                 "v_max_f16" => self.max_min(true, a, b),
                 _ => self.max_min(false, a, b),
             };
-            return float_result(self, r);
+            return float_result(self, r, matches!(name, "v_max_f16" | "v_min_f16"));
         }
         if float3.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
@@ -1450,7 +1451,8 @@ impl<'a> Lower<'a> {
                 }
                 _ => self.med3(a, b, acc),
             };
-            return float_result(self, r);
+            let exact = !matches!(name, "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16");
+            return float_result(self, r, exact);
         }
         if float1.contains(&name) {
             let r = match name {
@@ -1494,7 +1496,9 @@ impl<'a> Lower<'a> {
                     }
                 }
             };
-            return float_result(self, r);
+            // (Round_ne, Round_ni, Round_pi, Round_z of a half: a half)
+            let exact = matches!(name, "v_rndne_f16" | "v_floor_f16" | "v_ceil_f16" | "v_trunc_f16");
+            return float_result(self, r, exact);
         }
         if matches!(name, "v_cvt_u16_f16" | "v_cvt_i16_f16") {
             if v.clamp || v.omod != 0 {
@@ -1562,6 +1566,16 @@ impl<'a> Lower<'a> {
                         _ => Bin::AShr,
                     };
                     self.s.m.bin(c, op, x, sh)
+                }
+                // (`LARP_DXIL_EXACT`: DXIL's own UMax, UMin, IMax, IMin)
+                _ if levers::dxil_exact_on() => {
+                    let op = match name {
+                        "v_max_u16" => 39,
+                        "v_min_u16" => 40,
+                        "v_max_i16" => 37,
+                        _ => 38,
+                    };
+                    self.ibinary(op, a, b)
                 }
                 _ => {
                     let p = match name {
@@ -1726,7 +1740,7 @@ impl<'a> Lower<'a> {
                 if v.clamp {
                     f = self.unary(7, f);
                 }
-                self.f16_narrow(f)
+                self.f16_narrow_exact(f, matches!(op, "min_f16" | "max_f16"))
             } else {
                 let k16 = self.s.m.i32(16);
                 let sext = |l: &mut Self, x: V| {
@@ -1761,6 +1775,15 @@ impl<'a> Lower<'a> {
                         };
                         self.s.m.bin(c, o, x, sh)
                     }
+                    _ if levers::dxil_exact_on() => {
+                        let iop = match op {
+                            "max_u16" => 39,
+                            "min_u16" => 40,
+                            "max_i16" => 37,
+                            _ => 38,
+                        };
+                        self.ibinary(iop, xs[0], xs[1])
+                    }
                     _ => {
                         let p = match op {
                             "max_u16" => pred::IUGT,
@@ -1773,8 +1796,13 @@ impl<'a> Lower<'a> {
                     }
                 }
             };
-            let m = self.s.m.i32(0xFFFF);
-            halves.push(self.s.m.bin(c, Bin::And, r, m));
+            if float && levers::dxil_exact_on() {
+                // (the narrowing gives 16 bits and no more)
+                halves.push(r);
+            } else {
+                let m = self.s.m.i32(0xFFFF);
+                halves.push(self.s.m.bin(c, Bin::And, r, m));
+            }
         }
         let k16 = self.s.m.i32(16);
         let hi = self.s.m.bin(c, Bin::Shl, halves[1], k16);
@@ -1862,6 +1890,13 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
+            "v_mul_u32_u24" if levers::dxil_exact_on() => {
+                let (a, b) = (s(self, 0)?, s(self, 1)?);
+                let m24 = k(self, 0x00FF_FFFF);
+                let a = self.s.m.bin(c, Bin::And, a, m24);
+                let b = self.s.m.bin(c, Bin::And, b, m24);
+                self.s.m.bin(c, Bin::Mul, a, b)
+            }
             "v_mul_u32_u24" | "v_mul_i32_i24" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
                 let (sh, op) = (
@@ -1890,6 +1925,16 @@ impl<'a> Lower<'a> {
                 let x = self.s.m.bin(c, Bin::And, m, a);
                 let y = self.s.m.bin(c, Bin::And, nm, b);
                 self.s.m.bin(c, Bin::Or, x, y)
+            }
+            "v_max_i32" | "v_min_i32" | "v_max_u32" | "v_min_u32" if levers::dxil_exact_on() => {
+                let (a, b) = (s(self, 0)?, s(self, 1)?);
+                let op = match name {
+                    "v_max_i32" => 37,
+                    "v_min_i32" => 38,
+                    "v_max_u32" => 39,
+                    _ => 40,
+                };
+                self.ibinary(op, a, b)
             }
             "v_max_i32" | "v_min_i32" | "v_max_u32" | "v_min_u32" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
@@ -1939,6 +1984,14 @@ impl<'a> Lower<'a> {
                     .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 31, &[a]);
                 self.s.m.bin(c, Bin::Add, n, b)
             }
+            "v_mad_u32_u24" if levers::dxil_exact_on() => {
+                let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
+                let m24 = k(self, 0x00FF_FFFF);
+                let a = self.s.m.bin(c, Bin::And, a, m24);
+                let b = self.s.m.bin(c, Bin::And, b, m24);
+                let m = self.s.m.bin(c, Bin::Mul, a, b);
+                self.s.m.bin(c, Bin::Add, m, d)
+            }
             "v_mad_u32_u24" | "v_mad_i32_i24" => {
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
                 let (sh, op) = (
@@ -1965,7 +2018,18 @@ impl<'a> Lower<'a> {
                 } else {
                     (pred::IULT, pred::IUGT)
                 };
+                // (`LARP_DXIL_EXACT`: DXIL's own IMin/IMax/UMin/UMax)
+                let native = levers::dxil_exact_on();
                 let pick = |l: &mut Self, p, x, y| {
+                    if native {
+                        let op = match p {
+                            pred::SLT => 38,
+                            pred::SGT => 37,
+                            pred::IULT => 40,
+                            _ => 39,
+                        };
+                        return l.ibinary(op, x, y);
+                    }
                     let t = l.s.m.cmp(c, p, x, y);
                     l.s.m.select(c, t, x, y)
                 };

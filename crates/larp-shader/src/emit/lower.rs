@@ -4196,6 +4196,18 @@ impl<'a> Lower<'a> {
         )
     }
 
+    /// DXIL's integer `binary.i32` `op`: 37 IMax, 38 IMin, 39 UMax, 40 UMin (`LARP_DXIL_EXACT`).
+    fn ibinary(&mut self, op: u32, a: V, b: V) -> V {
+        self.s.op(
+            self.cur,
+            "binary.i32",
+            Attr::ReadNone,
+            self.s.t.i32,
+            op,
+            &[a, b],
+        )
+    }
+
     fn binary(&mut self, op: u32, a: V, b: V) -> V {
         self.s.op(
             self.cur,
@@ -4250,7 +4262,19 @@ impl<'a> Lower<'a> {
     // set it differently join, or a write of a register), rounds to nearest even; the
     // title has neither.
     fn f16_narrow(&mut self, f: V) -> V {
+        self.f16_narrow_exact(f, false)
+    }
+
+    /// [`Self::f16_narrow`] of `f` that is a half already (`exact`: an infinity, a NaN or
+    /// a value with no more than a half's bits, as a maximum, minimum, median or rounding of
+    /// halves is, clamped or not): with `LARP_F16_NATIVE=1` and `LARP_DXIL_EXACT=1`, without
+    /// the rounding, which leaves such a value as it is (GIMZZY's exact `f16_short`, by way of
+    /// larpcity/larp PR #272).
+    fn f16_narrow_exact(&mut self, f: V, exact: bool) -> V {
         let rtz = self.mode16 == Some(3);
+        if exact && levers::dxil_exact_on() && super::f16native::f16_native_live() {
+            return self.f16_short(f, rtz, true);
+        }
         self.f16_bits(f, rtz)
     }
 
@@ -4261,7 +4285,7 @@ impl<'a> Lower<'a> {
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         if super::f16native::f16_native_live() {
-            return self.f16_short(f, rtz);
+            return self.f16_short(f, rtz, false);
         }
         let c = self.cur;
         let x = self.as_int(f);
@@ -4340,7 +4364,12 @@ impl<'a> Lower<'a> {
     /// `fptoui(round(|x| * 2^24))`, the product made exactly by adding 24 to the exponent
     /// field; the NaN as there. Proof: [`super::f16native`]'s tests (every half, a sample
     /// of f32, every f32 behind `--ignored`).
-    fn f16_short(&mut self, f: V, rtz: bool) -> V {
+    ///
+    /// `exact` (`f` a half already, [`Self::f16_narrow_exact`]): no rounding. A half's
+    /// mantissa has its low 13 bits clear, so the normal shift drops nothing; a half below
+    /// the smallest normal one times 2^24 is an integer, so `fptoui` needs no rounding; a
+    /// half is never past the largest one, so only an infinity is one (toward zero too).
+    fn f16_short(&mut self, f: V, rtz: bool, exact: bool) -> V {
         let c = self.cur;
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -4353,7 +4382,7 @@ impl<'a> Lower<'a> {
         // Normal halves: the exponent rebased, the mantissa rounded.
         let bias = k(self, 0x3800_0000);
         let rebased = self.s.m.bin(c, Bin::Sub, a, bias);
-        let normal = if rtz {
+        let normal = if exact || rtz {
             self.s.m.bin(c, Bin::LShr, rebased, k13)
         } else {
             let one = k(self, 1);
@@ -4367,7 +4396,7 @@ impl<'a> Lower<'a> {
         let inf = k(self, 0x7C00);
         let over = self.s.m.cmp(c, pred::IUGE, normal, inf);
         let infinity = k(self, 0x7F80_0000);
-        let normal = if rtz {
+        let normal = if rtz && !exact {
             // An overflow is the largest half toward zero; an infinity stays one.
             let big = k(self, 0x7BFF);
             let normal = self.s.m.select(c, over, big, normal);
@@ -4382,8 +4411,8 @@ impl<'a> Lower<'a> {
         let scale = k(self, 0x0C00_0000);
         let scaled = self.s.m.bin(c, Bin::Add, a, scale);
         let scaled = self.as_float(scaled);
-        // (DXIL unary 29 Round_z, 26 Round_ne)
-        let scaled = self.unary(if rtz { 29 } else { 26 }, scaled);
+        // (DXIL unary 29 Round_z, 26 Round_ne; none for a half, an integer here already)
+        let scaled = if exact { scaled } else { self.unary(if rtz { 29 } else { 26 }, scaled) };
         let den = self.s.m.cast(c, Cast::FpToUi, scaled, self.s.t.i32);
         let min_normal = k(self, 0x3880_0000);
         let small = self.s.m.cmp(c, pred::IULT, a, min_normal);

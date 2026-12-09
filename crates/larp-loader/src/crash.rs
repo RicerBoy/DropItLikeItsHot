@@ -110,6 +110,7 @@ pub fn report_crashes() {
     // ours and calls `report_unhandled` first.
     // Read here, not in the handlers: reading the environment allocates.
     GUARD.store(std::env::var_os("LARP_CRASH_GUARD").is_some_and(|v| v == "1"), std::sync::atomic::Ordering::Relaxed);
+    crate::console_insn::read_switches();
     unsafe {
         AddVectoredExceptionHandler(0, Some(handler));
         SetUnhandledExceptionFilter(Some(filter));
