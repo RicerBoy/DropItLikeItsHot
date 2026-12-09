@@ -4,7 +4,7 @@
 - **No more getting stuck in first person.** When the game came up in first person on its own (for example from a
   session that saved in it), switching first person off (F7 or F10) had no third-person view to go back to; it now
   gives third person back once, at the switch.
-- **Shorter first-start "Compiling pipelines" wait** (uwutaube, PR #261). The pipelines are compiled largest
+- **Shorter first-start "Compiling pipelines" wait** (sozialamt, PR #261). The pipelines are compiled largest
   first, so no long compile is left for the end, and while the game waits at its menu for them it uses one compile
   thread per logical processor of your CPU (16 instead of 12 on an 8-core, 16-thread CPU); once you are in the game
   it goes back to the old count, so play keeps its CPU headroom. A test switch, off by default:
