@@ -339,11 +339,12 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if crate::perf_flags::opt_list_reuse() {
         let mut states = Vec::with_capacity(lists.len());
         let mut to_idle = Vec::with_capacity(lists.len());
+        let mut live_serials = Vec::with_capacity(lists.len());
         let idle_len = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
         let mut projected = idle_len;
         for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
             if let Some(mut state) = _state {
-                state.clear();
+                state.clear_defer_live(&mut live_serials);
                 states.push(state);
             }
             drop(_uploads);
@@ -362,6 +363,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             to_idle.push((host, bytes));
             projected += 1;
         }
+        crate::descriptor::stage::end_many(&live_serials);
         if !states.is_empty() {
             let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
             for state in states {
@@ -1354,13 +1356,23 @@ extern "system" fn copy_texture_region(
             };
             placed
         } else {
-            let Some((buffer, staging)) = list.upload(host, bytes) else {
-                return;
+            // Sub-allocate <= SCRATCH_CHUNK footprint uploads from the list's
+            // pooled scratch chunks (512-byte aligned per D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)
+            // to avoid per-frame upload buffer creation/release churn.
+            let (buffer, offset, staging) = if bytes <= crate::host::SCRATCH_CHUNK
+                && let Some((buf, off, _, ptr)) = list.scratch_view_aligned(bytes, 512)
+            {
+                (buf.to_owned(), off, ptr)
+            } else {
+                let Some((buffer, staging)) = list.upload(host, bytes) else {
+                    return;
+                };
+                (buffer, 0, staging)
             };
-            // The list owns this mapped D3D12 upload buffer. Wine can report
-            // its address as MEM_FREE, so use the host-upload path.
+            // The list owns this mapped buffer. Wine can report its address as
+            // MEM_FREE, so use the host-upload path.
             list.defer_fill(staging, data, bytes as usize, crate::host::StepFrom::FillFootprint);
-            (buffer, 0)
+            (buffer, offset)
         };
         from.resource = buffer.as_raw().cast_const().cast();
         from.footprint.offset = offset;

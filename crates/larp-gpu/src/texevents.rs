@@ -679,7 +679,7 @@ impl Drop for Hosted {
         by[1].fetch_sub(bytes, Relaxed);
         RETIRED[self.kind].fetch_add(1, Relaxed);
         // A running submission may still read it.
-        crate::host::retire(texture);
+        crate::host::retire_release(bytes as usize, texture);
     }
 }
 

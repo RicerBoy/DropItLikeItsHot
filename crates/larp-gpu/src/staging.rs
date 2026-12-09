@@ -28,10 +28,10 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::host;
 
-/// Bytes of an upload arena.
-const ARENA: u64 = 16 << 20;
+/// Bytes of an upload arena (matches `heaps::MOST` so arenas still place cleanly).
+const ARENA: u64 = 32 << 20;
 /// An upload of more than this gets a buffer of its own.
-const ARENA_PIECE_MOST: u64 = 4 << 20;
+const ARENA_PIECE_MOST: u64 = 16 << 20;
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.

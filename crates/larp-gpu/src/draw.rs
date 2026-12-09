@@ -2198,6 +2198,17 @@ impl State {
     /// `held`, the state's place in the order of lists and the root slots'
     /// copies, goes after the slots).
     pub(crate) fn clear(&mut self) {
+        self.clear_inner(None);
+    }
+
+    /// As [`State::clear`], but appends this state's [`stage::Live`] serial to
+    /// `live_serials` so a batch recycler can end all lists under one `ORDER`
+    /// lock via `crate::descriptor::stage::end_many`.
+    pub(crate) fn clear_defer_live(&mut self, live_serials: &mut Vec<u64>) {
+        self.clear_inner(Some(live_serials));
+    }
+
+    fn clear_inner(&mut self, live_serials: Option<&mut Vec<u64>>) {
         use crate::host::Reuse;
         let State {
             hud_radar_group,
@@ -2307,7 +2318,14 @@ impl State {
         *heap_tables = [(0, [0; 2], 0); 2];
         dynamic.reuse();
         held.reuse();
-        live.end();
+        if let Some(batch) = live_serials {
+            let serial = live.take();
+            if serial != 0 {
+                batch.push(serial);
+            }
+        } else {
+            live.end();
+        }
         seen.clear();
         root_uav_slots.reuse();
         // (Kept with their vectors' room: a list reset forgets them.)

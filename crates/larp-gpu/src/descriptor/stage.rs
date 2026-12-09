@@ -272,7 +272,7 @@ impl Drop for Staged {
         }
         // A running submission may still read it.
         if let Some(resource) = self.resource.take() {
-            crate::host::retire(resource);
+            crate::host::retire_release(0, resource);
         }
     }
 }
@@ -376,7 +376,7 @@ impl Drop for FrameSet {
                 heap.owner[slot as usize].store(0, Release);
             }
         }
-        retire(Ended::Set(inner));
+        retire(Ended::Set(Some(inner)));
     }
 }
 
@@ -448,15 +448,15 @@ impl Order {
 /// resources let go then.
 enum Ended {
     Kept(#[allow(dead_code)] Arc<Kept>),
-    Set(SetInner),
+    Set(Option<SetInner>),
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Ended {}
 
 impl Drop for Ended {
     fn drop(&mut self) {
-        let Ended::Set(inner) = self else { return };
-        let SetInner { slots, resources, framed } = std::mem::take(inner);
+        let Ended::Set(slot) = self else { return };
+        let Some(SetInner { slots, resources, framed }) = slot.take() else { return };
         SETS[2].fetch_add(1, Relaxed);
         SETS[3].fetch_add(slots.len() as u64, Relaxed);
         if let Some(heap) = heap()
@@ -469,10 +469,59 @@ impl Drop for Ended {
         }
         drop(framed);
         // A running submission may still read them.
-        for resource in resources {
-            crate::host::retire(resource);
+        if !resources.is_empty() {
+            crate::host::retire_release(0, resources);
         }
     }
+}
+
+/// Drops a batch of ready [`Ended`] views/sets, coalescing `Ended::Set` slot
+/// returns into a single `heap.free` lock and all their resources into a single
+/// `retire_release` entry (offloaded to `larp-reaper` off `larp-relay`).
+fn drop_ready(ready: Vec<Ended>) {
+    if ready.is_empty() {
+        return;
+    }
+    if ready.len() == 1 {
+        drop(ready);
+        return;
+    }
+    let mut slots_all: Vec<u32> = Vec::new();
+    let mut resources_all: Vec<ID3D12Resource> = Vec::new();
+    let mut framed_all: Vec<Vec<Arc<Framed>>> = Vec::new();
+    let mut kept_all: Vec<Ended> = Vec::new();
+    let mut sets = 0u64;
+    for mut ended in ready {
+        if let Ended::Set(slot) = &mut ended {
+            if let Some(SetInner { slots, resources, framed }) = slot.take() {
+                sets += 1;
+                slots_all.extend(slots);
+                resources_all.extend(resources);
+                if !framed.is_empty() {
+                    framed_all.push(framed);
+                }
+            }
+        } else {
+            kept_all.push(ended);
+        }
+    }
+    if sets > 0 {
+        SETS[2].fetch_add(sets, Relaxed);
+        SETS[3].fetch_add(slots_all.len() as u64, Relaxed);
+        if let Some(heap) = heap()
+            && !slots_all.is_empty()
+        {
+            for &slot in &slots_all {
+                heap.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
+            }
+            heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots_all);
+        }
+        drop(framed_all);
+        if !resources_all.is_empty() {
+            crate::host::retire_release(0, resources_all);
+        }
+    }
+    drop(kept_all);
 }
 
 /// `ended`, which answers no more to any look begun from now on (the
@@ -514,7 +563,7 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
         }
         ready
     };
-    drop(ready);
+    drop_ready(ready);
 }
 
 /// Ended views and sets waiting past which [`retire`] says so once.
@@ -549,6 +598,12 @@ impl Live {
         self.0
     }
 
+    /// Takes this list's serial without locking [`ORDER`], for batch ending via
+    /// [`end_many`].
+    pub(crate) fn take(&mut self) -> u64 {
+        std::mem::replace(&mut self.0, 0)
+    }
+
     /// It is live no more: what ended and waited only for it is given back.
     pub(crate) fn end(&mut self) {
         if self.0 == 0 {
@@ -560,8 +615,24 @@ impl Live {
             order.ready()
         };
         self.0 = 0;
-        drop(ready);
+        drop_ready(ready);
     }
+}
+
+/// Ends many [`Live`] serials under a single [`ORDER`] lock and drops all
+/// newly-ready ended views/sets in one coalesced batch.
+pub(crate) fn end_many(serials: &[u64]) {
+    if serials.is_empty() {
+        return;
+    }
+    let ready = {
+        let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        for &serial in serials {
+            order.live.remove(&serial);
+        }
+        order.ready()
+    };
+    drop_ready(ready);
 }
 
 impl Drop for Live {

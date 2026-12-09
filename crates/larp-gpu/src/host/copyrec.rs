@@ -88,10 +88,11 @@ pub(super) fn chunk_count(merged_len: usize) -> usize {
     }
 }
 
-type ChunkResult = Result<(Small, [u64; 2 * COPY_CLASSES]), windows::core::Error>;
+type ChunkResult = Result<(ID3D12CommandList, [u64; 2 * COPY_CLASSES]), windows::core::Error>;
 
 struct ChunkTask {
     host_ptr: usize,
+    number: u64,
     copies_ptr: usize,
     copies_len: usize,
     merged_ptr: usize,
@@ -150,6 +151,10 @@ fn worker_loop(w: usize) {
     frame_thread();
     let (lock, cv) = &pool().slots[w];
     let mut seen = 0u64;
+    // Per-worker copy command list ring: eliminates all `COPY_LISTS` mutex
+    // contention across the 4 copy threads and lets finished leases drop
+    // (`allocator.Reset()`) off the submit thread's critical path.
+    let mut local_pool: Vec<CopyList> = Vec::with_capacity(16);
     loop {
         let task = {
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -159,33 +164,97 @@ fn worker_loop(w: usize) {
             seen = guard.gen_id;
             guard.task.take().expect("checked is_some")
         };
-        let _done = DoneGuard(task.done_ptr as *const AtomicUsize);
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // SAFETY: `record_parallel` waits for `done == active` before
-            // returning, keeping `Host`, `copies`, `merged`, and `out[w]` alive
-            // and immutable/disjoint for the entire duration of this call.
+        let mut deferred_lease: Option<crate::allocators::Lease> = None;
+        {
+            let _done = DoneGuard(task.done_ptr as *const AtomicUsize);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: `record_parallel` waits for `done == active` before
+                // returning, keeping `Host`, `copies`, `merged`, and `out[w]` alive
+                // and immutable/disjoint for the entire duration of this call.
+                unsafe {
+                    let host = &*(task.host_ptr as *const Host);
+                    let copies = std::slice::from_raw_parts(task.copies_ptr as *const CopyRef<'_>, task.copies_len);
+                    let merged = std::slice::from_raw_parts(task.merged_ptr as *const (usize, u64), task.merged_len);
+                    record_worker_chunk(
+                        host,
+                        task.number,
+                        &mut local_pool,
+                        &mut deferred_lease,
+                        copies,
+                        &merged[task.start..task.end],
+                    )
+                }
+            }));
+            let slot_out = task.out_ptr as *mut Option<ChunkResult>;
+            // SAFETY: each worker owns its distinct slot `out[w]`; submit thread
+            // does not read `out[w]` until `done` reaches `active` (Release/Acquire).
             unsafe {
-                let host = &*(task.host_ptr as *const Host);
-                let copies = std::slice::from_raw_parts(task.copies_ptr as *const CopyRef<'_>, task.copies_len);
-                let merged = std::slice::from_raw_parts(task.merged_ptr as *const (usize, u64), task.merged_len);
-                record_chunk(host, copies, &merged[task.start..task.end])
+                *slot_out = Some(match res {
+                    Ok(r) => r,
+                    Err(_) => Err(windows::core::Error::from_hresult(
+                        windows::Win32::Foundation::E_FAIL,
+                    )),
+                });
             }
-        }));
-        let slot_out = task.out_ptr as *mut Option<ChunkResult>;
-        // SAFETY: each worker owns its distinct slot `out[w]`; submit thread
-        // does not read `out[w]` until `done` reaches `active` (Release/Acquire).
-        unsafe {
-            *slot_out = Some(match res {
-                Ok(r) => r,
-                Err(_) => Err(windows::core::Error::from_hresult(
-                    windows::Win32::Foundation::E_FAIL,
-                )),
-            });
+        }
+        // Reclaim finished leases AFTER signaling `done`, so any
+        // `allocator.Reset()` runs off the submit thread's critical path.
+        drop(deferred_lease);
+        let finished = FINISHED.load(Ordering::Acquire);
+        for (n, lease, _) in &mut local_pool {
+            if *n <= finished {
+                lease.take();
+            }
         }
     }
 }
 
-fn record_chunk(host: &Host, copies: &[CopyRef<'_>], chunk: &[(usize, u64)]) -> ChunkResult {
+fn record_worker_chunk(
+    host: &Host,
+    number: u64,
+    local_pool: &mut Vec<CopyList>,
+    deferred_lease: &mut Option<crate::allocators::Lease>,
+    copies: &[CopyRef<'_>],
+    chunk: &[(usize, u64)],
+) -> ChunkResult {
+    let finished = FINISHED.load(Ordering::Acquire);
+    let kept = local_pool
+        .iter()
+        .position(|(n, ..)| *n <= finished)
+        .map(|i| local_pool.swap_remove(i));
+    let list = match kept {
+        Some((_, lease, list)) => {
+            *deferred_lease = lease;
+            list
+        }
+        None => host.closed_list(crate::allocators::COPY).ok_or_else(|| {
+            windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL)
+        })?,
+    };
+    let lease = crate::allocators::open(crate::allocators::COPY, &list)?;
+    let mut local = [0u64; 2 * COPY_CLASSES];
+    // SAFETY: `list` is open on this worker's thread-local copy allocator;
+    // buffers live until submission `number` finishes.
+    unsafe {
+        for &(idx, len) in chunk {
+            let c = &copies[idx];
+            list.CopyBufferRegion(c.to, c.at, c.from, c.offset, len);
+            local[2 * c.class as usize] += 1;
+            local[2 * c.class as usize + 1] += len;
+        }
+        list.Close()?;
+    }
+    lease.closed();
+    let cmd: ID3D12CommandList = list.cast()?;
+    local_pool.push((number, Some(lease), list));
+    Ok((cmd, local))
+}
+
+fn record_head_chunk(
+    host: &Host,
+    copies: &[CopyRef<'_>],
+    chunk: &[(usize, u64)],
+) -> Result<(Small, [u64; 2 * COPY_CLASSES]), windows::core::Error> {
     let Some((lease, list)) = host.copy_list() else {
         return Err(windows::core::Error::from_hresult(
             windows::Win32::Foundation::E_FAIL,
@@ -237,6 +306,7 @@ pub(super) fn try_send(
         let end = ((w + 2) * per).min(merged.len());
         let task = ChunkTask {
             host_ptr: std::ptr::from_ref(host) as usize,
+            number,
             copies_ptr: copies.as_ptr() as usize,
             copies_len: copies.len(),
             merged_ptr: merged.as_ptr() as usize,
@@ -255,7 +325,7 @@ pub(super) fn try_send(
 
     // Record chunk 0 on the submit thread while workers run in parallel.
     let head_end = per.min(merged.len());
-    let head_res = record_chunk(host, copies, &merged[..head_end]);
+    let head_res = record_head_chunk(host, copies, &merged[..head_end]);
 
     // If WAW tail runs exist (`runs[1..]`), record them on a barriered tail list
     // on the submit thread while workers finish chunks `1..n_chunks`.
@@ -324,7 +394,9 @@ pub(super) fn try_send(
         }
     }
 
-    let mut smalls: Vec<Small> = Vec::with_capacity(n_chunks + 1);
+    let mut submit_smalls: Vec<Small> = Vec::with_capacity(2);
+    let mut cmd_lists: [Option<ID3D12CommandList>; MAX_CHUNKS + 1] = [None, None, None, None, None];
+    let mut cmd_count = 0usize;
     let mut total_local = [0u64; 2 * COPY_CLASSES];
     let add_counts = |dst: &mut [u64; 2 * COPY_CLASSES], src: [u64; 2 * COPY_CLASSES]| {
         for (d, s) in dst.iter_mut().zip(src) {
@@ -334,15 +406,21 @@ pub(super) fn try_send(
 
     match head_res {
         Ok((small, local)) => {
-            smalls.push(small);
+            let cmd = small.1.cast::<ID3D12CommandList>().unwrap_or_else(|e| {
+                fail(format_args!("copies head list cast failed ({e})"));
+            });
+            cmd_lists[cmd_count] = Some(cmd);
+            cmd_count += 1;
+            submit_smalls.push(small);
             add_counts(&mut total_local, local);
         }
         Err(e) => fail(format_args!("copies could not be recorded on copy queue ({e})")),
     }
     for slot in worker_out.iter_mut().take(active) {
         match slot.take().expect("worker completed") {
-            Ok((small, local)) => {
-                smalls.push(small);
+            Ok((cmd, local)) => {
+                cmd_lists[cmd_count] = Some(cmd);
+                cmd_count += 1;
                 add_counts(&mut total_local, local);
             }
             Err(e) => fail(format_args!("copies worker failed on copy queue ({e})")),
@@ -352,7 +430,12 @@ pub(super) fn try_send(
     let mut fallback_tail = false;
     match tail_res {
         Some(Ok((small, local))) => {
-            smalls.push(small);
+            let cmd = small.1.cast::<ID3D12CommandList>().unwrap_or_else(|e| {
+                fail(format_args!("copies tail list cast failed ({e})"));
+            });
+            cmd_lists[cmd_count] = Some(cmd);
+            cmd_count += 1;
+            submit_smalls.push(small);
             add_counts(&mut total_local, local);
         }
         Some(Err(_)) => fallback_tail = true,
@@ -360,23 +443,18 @@ pub(super) fn try_send(
     }
 
     // Submit all parallel lists (+ optional barriered tail list) in one call.
-    let sent = unsafe {
-        crate::submitzones::host(|| -> windows::core::Result<()> {
-            let mut cmd_lists: [Option<ID3D12CommandList>; MAX_CHUNKS + 1] = [None, None, None, None, None];
-            for (i, (_, list)) in smalls.iter().enumerate() {
-                cmd_lists[i] = Some(list.cast()?);
-            }
-            host.copy_queue.ExecuteCommandLists(&cmd_lists[..smalls.len()]);
-            Ok(())
-        })
-    };
-    if let Err(e) = sent {
-        fail(format_args!("parallel copies could not be sent on the copy queue ({e})"));
+    unsafe {
+        crate::submitzones::host(|| {
+            host.copy_queue.ExecuteCommandLists(&cmd_lists[..cmd_count]);
+        });
     }
 
-    let list_count = smalls.len() as u64;
-    for small in smalls {
-        keep_copy(number, small);
+    let list_count = cmd_count as u64;
+    if !submit_smalls.is_empty() {
+        let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+        for (lease, list) in submit_smalls {
+            pool.push((number, Some(lease), list));
+        }
     }
     for (idx, val) in total_local.into_iter().enumerate() {
         if val != 0 {
