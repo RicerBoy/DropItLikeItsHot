@@ -320,8 +320,7 @@ fn amd_switches_default_on_amd_windows_only() {
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
 ///   over the blocks above it.
-///   128 loop-invariant code motion (hoists invariant handles, unchanging
-///   reads, and bounded pure ALU out of natural loops).
+///   128 opt-in loop-invariant code motion (not included in default `ALL`).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -344,7 +343,7 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
+    parsed.map_or(bitcode::opt::ALL, |n| n & (bitcode::opt::ALL | bitcode::opt::LICM))
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,

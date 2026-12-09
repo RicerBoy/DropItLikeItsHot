@@ -66,8 +66,9 @@ pub const LOADS: u32 = 16;
 /// One read for one place of a buffer the program cannot change, over the
 /// blocks above it.
 pub const FIXED: u32 = 64;
-/// Loop-invariant code motion: hoists invariant handles, unchanging reads,
-/// and bounded pure ALU out of natural loops into a preheader.
+/// Loop-invariant code motion (opt-in bit `128`, not in [`MODULE`]/[`ALL`]
+/// by default because hoisting values across large loops can raise VGPR
+/// pressure on NVIDIA GPUs).
 pub const LICM: u32 = 128;
 /// Not a pass over the module: the lowering of a first-lane read in a
 /// wave64 program run as two host waves skips the exchange that asks which
@@ -75,8 +76,8 @@ pub const LICM: u32 = 128;
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | LICM;
-/// Every pass.
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
+/// Every pass enabled by default.
 pub const ALL: u32 = MODULE | FIRST;
 
 /// What the instructions a module writes use, of the features a shader
@@ -2558,7 +2559,7 @@ mod tests {
         s.m.terminate(exit, Term::Ret);
 
         let before_blocks = s.m.blocks.len();
-        s.m.optimise(ALL);
+        s.m.optimise(ALL | LICM);
 
         // A dedicated preheader block was created so `entry` still branches on `guard`.
         assert_eq!(s.m.blocks.len(), before_blocks + 1);
@@ -2630,7 +2631,7 @@ mod tests {
         );
         s.m.terminate(exit, Term::Ret);
 
-        s.m.optimise(ALL);
+        s.m.optimise(ALL | LICM);
 
         let V::Inst(i_wave) = wave else { unreachable!() };
         let V::Inst(i_div) = div else { unreachable!() };

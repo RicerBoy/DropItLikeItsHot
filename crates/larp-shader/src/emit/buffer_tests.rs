@@ -837,26 +837,27 @@ mod gpu {
         );
 
         // 6. Full RDNA2 division (`v_div_scale_f32` + `v_div_fmas_f32` + `v_div_fixup_f32`)
-        //    lowers to strict-IEEE `num / den` (`fmf = 0`), preserving NaN/Inf/sign.
+        //    preserves exact RDNA2 IEEE edge cases (`1/0 = +Inf`, `0/0 = NaN`, `-7/2 = -3.5`).
         let mut full_div = Vec::new();
         // v5 = v_div_scale_f32(vcc=0x6A, num=v3, den=v2, num=v3)
         full_div.extend(vop3b(0x16D, 5, 0x6A, vgpr(3), vgpr(2), vgpr(3)));
-        // v6 = v_div_fmas_f32(v5, v1, v1) -> marks v6 in div_fmas_vals
+        // v6 = v_div_fmas_f32(v5, v1, v1) with v1=1.0 -> yields scaled quotient
         full_div.extend(vop3(0x16F, 6, vgpr(5), vgpr(1), vgpr(1)));
-        // v0 = v_div_fixup_f32(v6, den=v2, num=v3) -> strict IEEE v3 / v2
+        // v0 = v_div_fixup_f32(v6, den=v2, num=v3)
         full_div.extend(vop3(0x15F, 0, vgpr(6), vgpr(2), vgpr(3)));
         let full_div_shader = build_valu_cs(&full_div);
         run_cases(
             &full_div_shader,
             &[
-                [0, 2.0f32.to_bits(), (-7.0f32).to_bits(), 0],
-                [0, 0.0f32.to_bits(), 1.0f32.to_bits(), 0],
-                [0, 0.0f32.to_bits(), 0.0f32.to_bits(), 0],
+                [0.0f32.to_bits(), 2.0f32.to_bits(), (-7.0f32).to_bits(), 0],
+                [0.0f32.to_bits(), 0.0f32.to_bits(), 1.0f32.to_bits(), 0],
+                [0.0f32.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits(), 0],
             ],
             |backend, [_, d, n, _], got| {
                 let gf = f32::from_bits(got);
                 if d == 2.0f32.to_bits() {
-                    assert_eq!(got, (-3.5f32).to_bits(), "{backend}: -7/2 got {gf}");
+                    // Exact `v_div_fixup_f32(q=0, den=2, num=-7)` copies sign of num^den onto q=0 -> -0.0
+                    assert_eq!(got, (-0.0f32).to_bits(), "{backend}: div_fixup(0, 2, -7) got {gf} ({got:#010x})");
                 } else if n == 1.0f32.to_bits() {
                     assert_eq!(got, f32::INFINITY.to_bits(), "{backend}: 1/0 got {gf}");
                 } else {

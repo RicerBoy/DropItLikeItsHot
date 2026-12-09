@@ -273,10 +273,6 @@ struct Lower<'a> {
     lane_fail: HashMap<Value, Why>,
     vals: HashMap<Value, Val>,
     floats: HashMap<Value, V>,
-    /// Float values produced directly by `v_div_fmas_f32` (no omod/clamp/guard),
-    /// so a downstream `v_div_fixup_f32` can lower the whole ~165-op RDNA2 software
-    /// division sequence to one strict-IEEE `num / den`.
-    div_fmas_vals: HashSet<V>,
     /// DXIL block per IR block (unreachable: none).
     block: Vec<Option<usize>>,
     cur: usize,
@@ -1931,7 +1927,6 @@ impl<'a> Lower<'a> {
             lane_fail: HashMap::new(),
             vals: HashMap::new(),
             floats: HashMap::new(),
-            div_fmas_vals: HashSet::new(),
             block: vec![None; p.blocks.len()],
             cur: 0,
             bools: HashMap::new(),
@@ -4141,14 +4136,10 @@ impl<'a> Lower<'a> {
     }
 
     fn fbin(&mut self, op: Bin, a: V, b: V) -> V {
-        if op == Bin::SDiv && levers::host_float_on() {
-            // Only `v_rcp_f32`/`v_rcp_iflag_f32`/`v_rcp_f16` call `fbin(Bin::SDiv, 1.0, a)`:
-            // `ARCP` lets NVIDIA emit 1-op `MUFU.RCP` matching RDNA2's approximate reciprocal,
-            // while keeping `Add`/`Sub`/`Mul` strictly IEEE (`fmf = 0`).
-            self.s.m.bin_fmf(self.cur, op, a, b, super::bitcode::fmf::ARCP)
-        } else {
-            self.s.m.bin(self.cur, op, a, b)
-        }
+        // Strictly IEEE (`fmf = 0`): fast-math `arcp` on `1.0 / a` allows
+        // NVIDIA's backend to fold `x * (1.0 / y) -> x / y` (turning `0 * (1/0)`
+        // into NaN, which propagates into flashing black TAA2 blocks on characters).
+        self.s.m.bin(self.cur, op, a, b)
     }
 
     fn fmad(&mut self, a: V, b: V, c: V) -> V {
@@ -9768,24 +9759,10 @@ impl<'a> Lower<'a> {
                 let scale = self.s.m.select(c, exp_ge, k_up, k_dn);
                 let scaled = self.s.m.bin(c, Bin::Mul, tmp, scale);
                 let r = self.s.m.select(c, vcc, scaled, tmp);
-                if v.omod == 0 && !v.clamp && guard.is_none() {
-                    self.div_fmas_vals.insert(r);
-                }
                 float(self, r)
             }
             "v_div_fixup_f32" => {
                 let (q, den, num) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                if levers::host_float_on()
-                    && v.abs & 1 == 0
-                    && v.neg & 1 == 0
-                    && self.div_fmas_vals.contains(&q)
-                {
-                    // Pattern-matched RDNA2 software division (`v_div_scale` + `v_div_fmas` +
-                    // `v_div_fixup`): strict-IEEE `num / den` (`fmf = 0`) preserves exact NaN,
-                    // Inf, and signed-zero semantics while letting DCE drop all ~165 ops.
-                    let r = self.s.m.bin(c, Bin::SDiv, num, den);
-                    return float(self, r);
-                }
                 let (qi, di, ni) = (self.as_int(q), self.as_int(den), self.as_int(num));
                 let (ksign, kabs, kinf) = (
                     self.s.m.i32(0x8000_0000),
@@ -9850,12 +9827,8 @@ impl<'a> Lower<'a> {
                 let r = match name {
                     "v_fmac_f32" => self.fmad(a, bb, acc),
                     "v_mac_f32" => {
-                        if levers::host_float_on() {
-                            self.fmad(a, bb, acc)
-                        } else {
-                            let m = self.s.m.bin(c, Bin::Mul, a, bb);
-                            self.s.m.bin(c, Bin::Add, m, acc)
-                        }
+                        let m = self.s.m.bin(c, Bin::Mul, a, bb);
+                        self.s.m.bin(c, Bin::Add, m, acc)
                     }
                     _ => {
                         let m = self.legacy_mul(inst, a, bb);
@@ -9866,15 +9839,12 @@ impl<'a> Lower<'a> {
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let r = if name == "v_mad_legacy_f32" {
-                    let m = self.legacy_mul(inst, a, bb);
-                    self.s.m.bin(c, Bin::Add, m, cc)
-                } else if levers::host_float_on() {
-                    self.fmad(a, bb, cc)
+                let m = if name == "v_mad_legacy_f32" {
+                    self.legacy_mul(inst, a, bb)
                 } else {
-                    let m = self.s.m.bin(c, Bin::Mul, a, bb);
-                    self.s.m.bin(c, Bin::Add, m, cc)
+                    self.s.m.bin(c, Bin::Mul, a, bb)
                 };
+                let r = self.s.m.bin(c, Bin::Add, m, cc);
                 float(self, r)
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {

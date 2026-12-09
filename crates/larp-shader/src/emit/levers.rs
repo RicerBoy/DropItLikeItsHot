@@ -104,10 +104,12 @@ pub(super) fn bfe_native_on() -> bool {
     once!("LARP_BFE_NATIVE")
 }
 
-/// `LARP_HOST_FLOAT=1`: IEEE-safe host float lowering (`ARCP` on `v_rcp_*`,
-/// `FMad` on `v_mad_*`/`v_mac_*`, strict-IEEE `num / den` for `v_div_fmas -> v_div_fixup`).
+/// `LARP_HOST_FLOAT`: disabled (reverted — fast-math `arcp`, fused `v_mad`/`v_mac`,
+/// and `v_div_fixup` shortcuts caused NaN propagation into flashing black TAA2 blocks
+/// on characters, matching upstream's revert of #484).
+#[allow(dead_code)]
 pub(in crate::emit) fn host_float_on() -> bool {
-    once!("LARP_HOST_FLOAT")
+    false
 }
 
 fn colour_guard_on() -> bool {
