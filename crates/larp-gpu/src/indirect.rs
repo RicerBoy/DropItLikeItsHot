@@ -786,6 +786,30 @@ const OVER: &[&str] = &[
     "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized
 ];
 
+/// Additional SR and RTGI programs whose indirect dispatches can pass [`PART`]
+/// groups in x only when GI Ultra (Q3) runs full-resolution stochastic
+/// reflections (4x tile count vs Q0-Q2 half-res) or 8 px ScreenProbes at
+/// 1440p and up. Gated by [`Q3_SPLIT`] so Q0-Q2 pays zero extra clamp passes
+/// or global barriers. By hash, in order.
+const OVER_Q3: &[&str] = &[
+    "03e3e26783a5799b", // CS_RayBudgeting_Cull_RayBinning (Q3 full-res SR)
+    "63381c3250b287fa", // SpatialFilter_Std (4x larger at Q3 full-res SR)
+    "6d7fe7745ab9c6d8", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar (Q3 full-res SR)
+    "7168dd781ca7efb9", // CS_RayPrePass_Opaque_SSR (Q3 full-res SR)
+    "d2b169b82f67ec5b", // CS_RayPrePass_Alpha (Q3 full-res SR)
+    "dd411d22d78b3625", // CS_GenerateRayBins (Q3 full-res SR)
+    "f22a76fcb967ee59", // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar (8px/Q3)
+    "ff6fdf23ce0b9048", // SpatialFilter (4x larger at Q3 full-res SR)
+];
+
+/// Armed by `larp_hle::rt_clarity` while GI Ultra (Q3) full-res SR is active.
+static Q3_SPLIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Enables or disables indirect dispatch splitting for [`OVER_Q3`].
+pub(crate) fn set_q3_split(on: bool) {
+    Q3_SPLIT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The programs whose record's bound is read ([`Bound`]), by hash, in
 /// order.
 const BOUNDED: &[(&str, Bound)] = &[
@@ -875,9 +899,13 @@ const BOUNDED: &[(&str, Bound)] = &[
 ];
 
 /// Whether an indirect dispatch of program `hash` is executed as the title
-/// made it, and why: every program but those of [`OVER`].
+/// made it, and why: every program but those of [`OVER`] (and [`OVER_Q3`]
+/// while GI Ultra full-res SR is active).
 pub(crate) fn bounded(hash: &str) -> Option<Bound> {
     if OVER.binary_search(&hash).is_ok() {
+        return None;
+    }
+    if Q3_SPLIT.load(std::sync::atomic::Ordering::Relaxed) && OVER_Q3.binary_search(&hash).is_ok() {
         return None;
     }
     Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
@@ -1172,6 +1200,25 @@ mod tests {
         clamp.release();
         copy.release();
         records
+    }
+
+    #[test]
+    fn over_q3_is_sorted_disjoint_from_over_and_gated() {
+        assert!(OVER.windows(2).all(|w| w[0] < w[1]), "OVER must stay sorted");
+        assert!(OVER_Q3.windows(2).all(|w| w[0] < w[1]), "OVER_Q3 must stay sorted");
+        assert!(BOUNDED.windows(2).all(|w| w[0].0 < w[1].0), "BOUNDED must stay sorted");
+        for &h in OVER_Q3 {
+            assert!(OVER.binary_search(&h).is_err(), "{h} is already in OVER");
+        }
+        set_q3_split(false);
+        assert_eq!(bounded("63381c3250b287fa"), Some(Bound::Screen));
+        assert_eq!(bounded("ff6fdf23ce0b9048"), Some(Bound::Screen));
+        assert_eq!(bounded("03e3e26783a5799b"), Some(Bound::Unread));
+        set_q3_split(true);
+        for &h in OVER_Q3 {
+            assert_eq!(bounded(h), None, "{h} must split when Q3 is active");
+        }
+        set_q3_split(false);
     }
 
     #[test]

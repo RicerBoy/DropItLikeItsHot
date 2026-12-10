@@ -2814,11 +2814,14 @@ pub fn speech(blake3_hex: &str, base: usize) {
     }
 }
 
-/// `sr_init_reset` as it was.
+/// `sr_init_reset`, `sr_frame_update`, and `sr_destroy` as they were.
 static SR_INIT_RESET: AtomicUsize = AtomicUsize::new(0);
+static SR_FRAME_UPDATE: AtomicUsize = AtomicUsize::new(0);
+static SR_DESTROY: AtomicUsize = AtomicUsize::new(0);
 
-/// In place of `sr_init_reset(arg)` (PR #248): the Ultra row's guard and GI High+ before the
-/// title reads its RT quality table, the clarity mode again after it wrote its own values.
+/// In place of `sr_init_reset(arg)` (Ultra RT 2.0): the Ultra row's guard, decoupled Q3 probes,
+/// and GI High+ before the title reads its RT quality table, the clarity mode and full-res direct
+/// SR switch again after it wrote its own values.
 extern "system" fn sr_init_reset_hook(arg: usize) {
     larp_hle::rt_clarity::before_sr_reset();
     // SAFETY: stored before the detour is enabled; the original's signature.
@@ -2827,13 +2830,34 @@ extern "system" fn sr_init_reset_hook(arg: usize) {
     larp_hle::rt_clarity::after_sr_reset();
 }
 
-/// PR #248's ray-tracing tuning (sov87): detours `sr_init_reset` in the image at `base` only when
-/// a part of it is asked at the start (`rt_clarity`, `gi_high_plus`, `LARP_RT_Q3_NAN_GUARD=1`);
+/// In place of `sr_frame_update` (Ultra RT 2.0): lock-free per-frame enforcement of
+/// `sr_upscale_mode` (`byte_146B4DF58`) and live SR clarity globals past timecycle ticks.
+extern "system" fn sr_frame_update_hook(a: usize, b: usize, c: usize, d: usize) -> usize {
+    larp_hle::rt_clarity::on_sr_frame_update();
+    // SAFETY: stored before the detour is enabled; forwards register args and return value intact.
+    let original: extern "system" fn(usize, usize, usize, usize) -> usize =
+        unsafe { std::mem::transmute(SR_FRAME_UPDATE.load(Ordering::Acquire)) };
+    original(a, b, c, d)
+}
+
+/// In place of `sr_destroy` (Ultra RT 2.0): clears aliased Q3 tile buffer/view pointers before
+/// freeing so GI Ultra does not double-free on frame reset or shutdown.
+extern "system" fn sr_destroy_hook(a: usize, b: usize, c: usize, d: usize) -> usize {
+    larp_hle::rt_clarity::before_sr_destroy();
+    // SAFETY: stored before the detour is enabled; forwards register args and return value intact.
+    let original: extern "system" fn(usize, usize, usize, usize) -> usize =
+        unsafe { std::mem::transmute(SR_DESTROY.load(Ordering::Acquire)) };
+    original(a, b, c, d)
+}
+
+/// Ultra RT 2.0 ray-tracing tuning (sov87): detours `sr_init_reset`, `sr_frame_update`, and (when
+/// the Q3 guard is asked) `sr_destroy` in the image at `base` only when a part of it is asked at
+/// the start (`rt_clarity`, `gi_high_plus`, `LARP_RT_Q3_NAN_GUARD=1`, `LARP_GI_ULTRA_PROBES`);
 /// else nothing is placed. Call before the title runs, after the settings are loaded.
 pub fn rt_clarity(blake3_hex: &str, base: usize) {
     larp_hle::rt_clarity::read_env();
     if !larp_hle::rt_clarity::asked() {
-        tracing::debug!("rt tuning: nothing asked (rt_clarity, gi_high_plus, LARP_RT_Q3_NAN_GUARD); no hook placed");
+        tracing::debug!("rt tuning: nothing asked (rt_clarity, gi_high_plus, LARP_RT_Q3_NAN_GUARD, LARP_GI_ULTRA_PROBES); no hooks placed");
         return;
     }
     let Some(table) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.rt_clarity.as_ref()) else {
@@ -2847,12 +2871,39 @@ pub fn rt_clarity(blake3_hex: &str, base: usize) {
         Ok(()) => {
             // SAFETY: the image `table` is for.
             unsafe { larp_hle::rt_clarity::hooked(base, table) };
+            let fu = &table.sr_frame_update;
+            match unsafe {
+                larp_loader::detour(base + fu.rva, fu.entry, fu.rip_relative, sr_frame_update_hook as *const () as usize, &SR_FRAME_UPDATE)
+            } {
+                Ok(()) => tracing::debug!("rt tuning: sr_frame_update at title+{:#x} hooked", fu.rva),
+                Err(e) => tracing::warn!(
+                    "rt tuning: sr_frame_update at title+{:#x} not placed: {e}; timecycle ticks may revert SR tuning",
+                    fu.rva
+                ),
+            }
+            if larp_hle::rt_clarity::q3_guard_asked() {
+                let fd = &table.sr_destroy;
+                match unsafe {
+                    larp_loader::detour(base + fd.rva, fd.entry, fd.rip_relative, sr_destroy_hook as *const () as usize, &SR_DESTROY)
+                } {
+                    Ok(()) => tracing::debug!("rt tuning: sr_destroy at title+{:#x} hooked (Q3 double-free guard)", fd.rva),
+                    Err(e) => {
+                        larp_hle::rt_clarity::disable_q3_guard();
+                        tracing::warn!(
+                            "rt tuning: sr_destroy at title+{:#x} not placed: {e}; Q3 guard disabled to avoid double-free",
+                            fd.rva
+                        );
+                    }
+                }
+            }
             tracing::info!(
                 clarity = larp_hle::rt_clarity::mode().label(),
-                "rt tuning: sr_init_reset at title+{:#x} hooked (PR #248; each value checked at the first reflection reset)",
+                q3_guard = larp_hle::rt_clarity::q3_guard_asked(),
+                q3_probes = larp_hle::rt_clarity::q3_probes().label(),
+                "rt tuning: sr_init_reset at title+{:#x} hooked (Ultra RT 2.0; each value checked at the first reflection reset)",
                 f.rva
             );
         }
-        Err(e) => tracing::warn!("rt tuning: sr_init_reset at title+{:#x} not placed: {e}; nothing of PR #248 is applied", f.rva),
+        Err(e) => tracing::warn!("rt tuning: sr_init_reset at title+{:#x} not placed: {e}; nothing of Ultra RT 2.0 is applied", f.rva),
     }
 }
