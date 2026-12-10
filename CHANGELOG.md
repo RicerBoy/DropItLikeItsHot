@@ -1,5 +1,24 @@
 ﻿# larp-dilih changelog
 
+## Unreleased
+- `LARP_HEAP_DIRECT=1` (**off by default**): on cards with GPU upload heaps (Resizable BAR on), the game's graphics
+  heap is written straight into card memory the CPU can reach, instead of going through the copy queue that every
+  submission waits for. Measured with it on, in the test scene: about 1 ms a frame faster (36.1 -> 35.0 ms), the
+  slowest 5 % of frames 42.7 -> 40.4 ms, the GPU's wait for the copy queue 3.6 -> 1.4 ms. Unset, nothing changes;
+  cards without GPU upload heaps use the copy queue whatever it says.
+- `LARP_OBJECT_DIRECT=1` (off): buffer objects written in place too. The slowest frames are about 2.5 ms faster,
+  the average is not: its writes land on the submitting thread.
+- `LARP_UPSCALER=0` now leaves the game's own upscaler, as `off` does. The on-demand capture's length is
+  `LARP_CAPTURE_RUN` (it shared `LARP_CAPTURE_FRAMES` with the list of frames). The diagnostics build compiles
+  again (frame generation's report).
+- Diagnostics: `LARP_CARD_SPLIT=<hashes>` (a named pipeline's draws timed before, inside and after the call); with
+  `LARP_CARD_TIMES`, the game's own copies, barriers and clears and a list close's work timed on their own;
+  `LARP_HEAP_CHECK` also compares the heap on the card with what was put there; stall reports name waits on the
+  card-work and descriptor-view locks; a list reset's parts in the profiler.
+- Unattended test runs: `LARP_CPU_SAMPLE_START=<file>` starts the CPU sampler when the file appears; input
+  scripts (`LARP_INPUT_SCRIPT`) can time a step with `warm+<seconds>s` from when the game gets its input back after
+  "Loading cached pipelines".
+
 ## 1.2.4.2 (2026-12-08)
 - **DualSense: adaptive triggers, R2 notch, PS5 rumble and the game's light bar also for a pad connected after the
   start** (#239). They came on only when a DualSense was listed when the game started, so a pad plugged in later, or
