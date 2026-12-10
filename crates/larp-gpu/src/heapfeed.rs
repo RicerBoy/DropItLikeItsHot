@@ -62,6 +62,24 @@ use crate::staging::{Made, Piece, Staging, Want};
 
 /// `LARP_HEAPFEED_SHARDS`: announcements under several locks by stripe.
 mod lanes;
+/// Diagnostics: announcements to stripes the card may still read.
+#[cfg(feature = "diagnostics")]
+mod air;
+/// `LARP_HEAP_DIRECT`: announcements written in place.
+mod direct;
+
+/// The rule of a write in place ([`direct`]), for the buffer objects'
+/// (`crate::shadow`, `LARP_OBJECT_DIRECT`): marks `copy` and `direct`
+/// against the submissions sent and done.
+pub(crate) fn direct_may_write(copy: u64, direct: u64, finished: u64, started: u64) -> bool {
+    direct::may_write(copy, direct, finished, started)
+}
+
+/// `LARP_HEAP_DIRECT`: whether the fed heap is asked for in card memory the
+/// CPU maps ([`direct`]).
+pub(crate) fn direct_wanted() -> bool {
+    direct::wanted()
+}
 
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,6 +235,9 @@ struct Heap {
 /// lock again and goes on from that range ([`written`], [`fill`]).
 struct Feed {
     heap: Option<Heap>,
+    /// `LARP_HEAP_DIRECT`: where the CPU maps the card buffer, when
+    /// announcements are written in place ([`direct`]); 0 otherwise.
+    direct: usize,
     queued: Vec<Queued>,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
@@ -237,6 +258,7 @@ struct Feed {
 
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
+    direct: 0,
     queued: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
@@ -331,6 +353,9 @@ impl Feed {
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let len = (to - from) as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+        if self.direct != 0 {
+            direct::queued(from - start, to - start);
+        }
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
         #[cfg(feature = "diagnostics")]
@@ -348,6 +373,37 @@ impl Feed {
         self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
         QUEUED.store(true, Ordering::Release);
         Ok(())
+    }
+
+    /// `LARP_HEAP_DIRECT`: title bytes `[from, to)` of the heap to be written
+    /// in place into the card buffer, where [`direct::may`] allows it. The
+    /// decision and the stripes' marks are made in this section of the
+    /// feed's lock, so in order with the copies queued around it; the bytes
+    /// themselves are written by the caller once the lock is let go
+    /// (`later`): writes into card memory go over the bus, and under the one
+    /// lock they held every recording thread up (a first version wrote them
+    /// under it: 1 ms a frame slower). With the check they are written here,
+    /// through the model. False: not taken; the caller queues the range.
+    fn put_direct(&mut self, start: usize, from: usize, to: usize, later: &mut Vec<(usize, usize, usize)>) -> bool {
+        if self.direct == 0 || !direct::may(from - start, to - start) {
+            return false;
+        }
+        let dst = (self.direct + (from - start)) as *mut u8;
+        // With the check: taken into the model, and from there into the card
+        // buffer (write-combined: not read back).
+        #[cfg(feature = "diagnostics")]
+        if let Some(model) = &mut self.model {
+            let beside = &mut model[from - start..to - start];
+            take(from, beside.as_mut_ptr(), to - from);
+            // SAFETY: `dst` maps `to - from` bytes of the card buffer (the
+            // heap's range lies in it), apart from the model.
+            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, to - from) };
+            direct::wrote(from - start, to - start);
+            return true;
+        }
+        direct::wrote(from - start, to - start);
+        later.push((from, dst as usize, to - from));
+        true
     }
 }
 
@@ -410,6 +466,21 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             );
         }
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        // `LARP_HEAP_DIRECT`: announcements written in place, once this
+        // fill's copy has run ([`direct`]). Not with lanes, whose
+        // announcements take locks of their own.
+        if let Some(mapped) = shadow.fed_mapping() {
+            if lanes::count_in_use() > 1 {
+                tracing::warn!("LARP_HEAP_DIRECT: not used with LARP_HEAPFEED_SHARDS; the heap is fed through the copy queue");
+            } else {
+                feed.direct = mapped as usize;
+                direct::start(end - start);
+                tracing::info!(
+                    "the fed graphics heap in card memory the CPU maps (LARP_HEAP_DIRECT): announcements written in place, \
+                     queued where a copy into their stripe is pending or a submission in flight saw it"
+                );
+            }
+        }
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
@@ -498,6 +569,10 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    #[cfg(feature = "diagnostics")]
+    if stop != 0 {
+        air::announced(stop - start, address.max(start) - start, end.min(stop) - start);
+    }
     if lanes::count_in_use() > 1 {
         return lanes::written(address, end, len, event);
     }
@@ -507,6 +582,8 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut made: Option<Made> = None;
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
+    // Ranges taken for writing in place, written once the lock is let go.
+    let mut later: Vec<(usize, usize, usize)> = Vec::new();
     loop {
         let mut feed = feed();
         let held = std::time::Instant::now();
@@ -524,7 +601,8 @@ pub fn written(address: usize, len: usize, event: Event) {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
+                let done = if feed.put_direct(start, a, b, &mut later) { Ok(()) } else { feed.queue(start, a, b, &mut made) };
+                match done {
                     Ok(()) => {
                         kept += b - a;
                         count(2 * event as usize, 1);
@@ -553,6 +631,10 @@ pub fn written(address: usize, len: usize, event: Event) {
         }
         drop(feed);
         count(HELD_US, held.elapsed().as_micros() as u64);
+        // `LARP_HEAP_DIRECT`: the bytes taken in place, with no lock held.
+        for (from, dst, len) in later.drain(..) {
+            take(from, dst as *mut u8, len);
+        }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
@@ -702,6 +784,13 @@ fn check() {
         .filter(|(_, n)| **n > 0)
         .map(|(i, n)| format!("{} {n}", feed.regions.get(i).map_or("elsewhere in the heap", |r| r.name)))
         .collect();
+    // `LARP_HEAP_DIRECT`: the card buffer itself against the model, the
+    // check of what the title's memory is not (both ways of putting bytes up
+    // keep the model alike): a rotating sample of stripes whose copies have
+    // run, read through the CPU's mapping.
+    if feed.direct != 0 {
+        card_check(heap, model, feed.direct, &own);
+    }
     drop(feed);
     for (c, v) in CHECKED.iter().zip([1, bytes, pages, in_own]) {
         c.fetch_add(v, Ordering::Relaxed);
@@ -717,6 +806,73 @@ fn check() {
         );
     }
 }
+
+/// Diagnostics, `LARP_HEAP_CHECK=1` with `LARP_HEAP_DIRECT=1`, at each flip
+/// under the feed's lock (no announcement writes meanwhile): [`CARD_STRIPES`]
+/// stripes of the card buffer, from where the last flip stopped, against
+/// the model; stripes whose last queued copy has not run are passed over.
+/// Bytes in the card's own ranges are counted apart (shaders write them).
+#[cfg(feature = "diagnostics")]
+fn card_check(heap: &Heap, model: &[u8], mapped: usize, own: &dyn Fn(usize) -> bool) {
+    const CARD_STRIPES: usize = 32;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let span = lanes::SPAN;
+    let len = heap.end - heap.start;
+    let stripes = len.div_ceil(span);
+    if stripes == 0 {
+        return;
+    }
+    let mut card = vec![0u8; span];
+    let (mut compared, mut passed, mut differ, mut differ_own, mut stripes_differ) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut first: Vec<(usize, u8, u8)> = Vec::new();
+    let from = NEXT.fetch_add(CARD_STRIPES as u64, Ordering::Relaxed) as usize;
+    for k in 0..CARD_STRIPES.min(stripes) {
+        let s = (from + k) % stripes;
+        if !direct::copy_landed(s) {
+            passed += 1;
+            continue;
+        }
+        let (a, b) = (s * span, ((s + 1) * span).min(len));
+        let card = &mut card[..b - a];
+        // SAFETY: the card buffer is mapped whole at `mapped` and holds the
+        // heap's range; read only (slow, write-combined, a diagnostic).
+        unsafe { std::ptr::copy_nonoverlapping((mapped + a) as *const u8, card.as_mut_ptr(), b - a) };
+        compared += 1;
+        let was = &model[a..b];
+        if card != was {
+            stripes_differ += 1;
+            for (i, (&is, &went)) in card.iter().zip(was).enumerate().filter(|(_, (x, y))| x != y) {
+                let address = heap.start + a + i;
+                if own(address) {
+                    differ_own += 1;
+                } else {
+                    differ += 1;
+                    if first.len() < 8 {
+                        first.push((address, went, is));
+                    }
+                }
+            }
+        }
+    }
+    for (c, v) in CARD_CHECKED.iter().zip([compared, passed, differ, differ_own, stripes_differ]) {
+        c.fetch_add(v, Ordering::Relaxed);
+    }
+    if differ > 0 {
+        let first: Vec<String> = first.iter().map(|(a, went, is)| format!("{a:#x} {went:02x}>{is:02x}")).collect();
+        tracing::debug!(
+            "the fed graphics heap's card buffer (LARP_HEAP_DIRECT) at the flip: {differ} bytes differ from what the feed \
+             put there in {stripes_differ} of {compared} stripes compared ({differ_own} more in the card's own ranges); \
+             the first (address, the byte put up > the byte on the card) {}",
+            first.join(", ")
+        );
+    }
+}
+
+/// The card check's sums ([`card_check`]): stripes compared, passed over,
+/// bytes that differ outside and inside the card's own ranges, stripes that
+/// differ.
+#[cfg(feature = "diagnostics")]
+static CARD_CHECKED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// The frame heaps' flips since the check began ([`flipped`]): the clock
 /// the check measures lists and announcements by. The title records the
@@ -1406,6 +1562,14 @@ pub(crate) fn report(frames: f64) {
         "the fed graphics heap's check per frame: {flips:.2} flips checked, {bytes:.0} bytes of title memory differing \
          from what went up, in {pages:.1} pages of 4 KiB, {own:.0} of the bytes in the card's own ranges"
     );
+    let [compared, passed, differ, differ_own, stripes_differ] = CARD_CHECKED.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if compared + passed > 0 {
+        tracing::debug!(
+            "the fed graphics heap's card buffer against what the feed put there (LARP_HEAP_DIRECT), since the last line: \
+             {compared} stripes compared, {passed} passed over (a copy pending), {stripes_differ} differing: {differ} bytes, \
+             {differ_own} more in the card's own ranges"
+        );
+    }
     let r = READS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
     let mut by = std::mem::take(&mut *READS_BY.lock().unwrap_or_else(|e| e.into_inner()));
     by.sort_unstable_by_key(|&(_, (ranges, _))| std::cmp::Reverse(ranges));
@@ -1539,6 +1703,16 @@ pub(crate) fn line(frames: f64) {
         n(c[FAULTED]),
     );
     lie_line(frames);
+    #[cfg(feature = "diagnostics")]
+    air::line(frames);
+    direct::line(frames);
+}
+
+/// The heap's title range's length, once known (0 before).
+#[cfg(feature = "diagnostics")]
+fn heap_len() -> usize {
+    let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    stop.saturating_sub(start)
 }
 
 /// How the copies of the sends since the last line lie in the card buffer
@@ -1626,6 +1800,9 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
         }
         // After the feed's own (the first fill), under its lock.
         lanes::drain(&mut queued, number);
+        #[cfg(feature = "diagnostics")]
+        air::sent(heap_len(), &queued, number);
+        direct::sent(&queued, number);
         let heap = feed.heap.as_ref()?;
         (queued, heap.shadow.buffer.clone())
     };
@@ -1652,6 +1829,9 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         }
         // After the feed's own (the first fill), under its lock.
         lanes::drain(&mut queued, number);
+        #[cfg(feature = "diagnostics")]
+        air::sent(heap_len(), &queued, number);
+        direct::sent(&queued, number);
         let Some(heap) = &feed.heap else { return };
         (queued, heap.shadow.buffer.clone())
     };
