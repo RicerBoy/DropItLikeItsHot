@@ -4127,7 +4127,7 @@ pub(crate) fn inflight_raise(landed: u32, k: u32) -> u32 {
 /// 0xffff_ffff reads as [`INFLIGHT_NONE`]; a flagged piece that draws it
 /// copies nothing and its landing goes the old way, once every 2^32.
 fn inflight_tickets_landed(plans: &[&CardPlan]) {
-    let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut work = crate::stall::lock(&CARD_WORK, crate::stall::Doing::CardWorkLock);
     let Some(work) = work.as_mut() else {
         return;
     };
@@ -5094,7 +5094,7 @@ fn plan_card_order(runs: &[&HostList]) {
         return;
     }
     // The card copies go in a list of the card's own work.
-    let card = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    let card = crate::stall::lock(&CARD_WORK, crate::stall::Doing::CardWorkLock).is_some();
     let (written, by_copy, owners) = {
         let line = line();
         if line.written.is_empty() {
@@ -7382,7 +7382,7 @@ impl Host {
         static READY: OnceLock<bool> = OnceLock::new();
         *READY.get_or_init(|| match self.make_card_work() {
             Ok(work) => {
-                *CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()) = Some(work);
+                *crate::stall::lock(&CARD_WORK, crate::stall::Doing::CardWorkLock) = Some(work);
                 true
             }
             Err(e) => {
@@ -7618,7 +7618,7 @@ impl Host {
         if declared.is_empty() && dirty.is_empty() && copies.is_empty() {
             return None;
         }
-        let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut work = crate::stall::lock(&CARD_WORK, crate::stall::Doing::CardWorkLock);
         let work = work.as_mut()?;
         // A copy whose shader writes are declared for the first time gets
         // its bytes from before, whole.
@@ -7932,7 +7932,7 @@ impl Host {
     /// when nothing of ours is on the card, so the compare's results start
     /// from the beginning again.
     fn card_done(&self, plan: CardPlan) {
-        let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut work = crate::stall::lock(&CARD_WORK, crate::stall::Doing::CardWorkLock);
         let Some(work) = work.as_mut() else {
             return;
         };
@@ -8075,7 +8075,7 @@ impl Host {
             }
         }
         let differs = {
-            let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+            let work = crate::stall::lock(&CARD_WORK, crate::stall::Doing::CardWorkLock);
             work.as_ref().map(|work| (work.differs.1, (work.differs.2 / 4) as usize))
         };
         let mut pieces: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)> = Vec::new();
@@ -8201,7 +8201,7 @@ impl Host {
         // yet; every one before it has (the submission lock).
         if inflight_fetch()
             && after > 1
-            && let Some(inflight) = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|w| w.inflight.as_mut())
+            && let Some(inflight) = crate::stall::lock(&CARD_WORK, crate::stall::Doing::CardWorkLock).as_mut().and_then(|w| w.inflight.as_mut())
         {
             inflight.brought.extend(pieces.iter().map(|(shadow, lo, hi, _)| (shadow.clone(), *lo, *hi, after - 1)));
         }
@@ -8277,7 +8277,7 @@ impl Host {
         type Piece = (Arc<crate::shadow::Shadow>, usize, usize, usize, u64);
         let mut pieces: Vec<Piece> = Vec::new();
         {
-            let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+            let work = crate::stall::lock(&CARD_WORK, crate::stall::Doing::CardWorkLock);
             let Some(work) = work.as_ref() else {
                 return false;
             };
@@ -8565,7 +8565,7 @@ impl Host {
         if plan.ranges.is_empty() {
             return;
         }
-        let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut work = crate::stall::lock(&CARD_WORK, crate::stall::Doing::CardWorkLock);
         let Some(work) = work.as_mut() else {
             return;
         };
@@ -10228,6 +10228,11 @@ impl HostList {
     pub(crate) fn close(&self) {
         crate::query::close(self);
         self.card_budget_out();
+        // With the sums on (`LARP_CARD_TIMES`): the close's own work under
+        // marks of its own, not in the stretch of the list's last draw.
+        if crate::cardzones::times() {
+            crate::cardzones::own(self, "layer: at the close, the fills held for it");
+        }
         // The fills held for the close (`crate::fillclose`), on the thread
         // that closes the list.
         self.deferred().at_close.run(true);
@@ -10261,8 +10266,10 @@ impl HostList {
         let started = std::time::Instant::now();
         self._alive.used();
         if !crate::perf_flags::opt_list_reuse() || self.dirty.load(Ordering::Relaxed) {
+            let _zone = larp_tracy::zone!("list reset: what the list kept");
             self.clear();
         }
+        let _zone = larp_tracy::zone!("list reset: an allocator, the list opened");
         self.open();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
@@ -10322,6 +10329,7 @@ impl HostList {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
         {
+            let _zone = larp_tracy::zone!("list reset: deferred");
             let mut deferred = self.deferred();
             deferred.clear();
             for held in &self.held_lately {
@@ -10350,6 +10358,7 @@ impl HostList {
         }
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         {
+            let _zone = larp_tracy::zone!("list reset: scratch chunks");
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
             // Every submission of the list has run: nothing reads its
@@ -10537,6 +10546,9 @@ impl HostList {
             })
             .collect();
         if !barriers.is_empty() {
+            if crate::cardzones::times() {
+                crate::cardzones::own(self, "layer: at the close, its textures back to their resting state");
+            }
             // SAFETY: an open list and live textures (`away`).
             unsafe { self.list.ResourceBarrier(&barriers) };
         }
