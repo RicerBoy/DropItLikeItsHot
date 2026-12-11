@@ -55,6 +55,7 @@ try {
     Assert (!(Get-ChildItem -LiteralPath $play -Recurse -File -Filter '*.rpf')) 'no game archives copied'
     $launch = & "$play\start-pc-enhanced.ps1" -ValidateOnly
     Assert ($launch.Enhanced -and $launch.Title -eq "$game\configured_title.exe") 'enhanced launch resolves title'
+    Assert ($env:LARP_PROMPTS -eq 'auto' -and $env:LARP_PROMPTS_LIVE -eq '1') 'enhanced launch overrides stored fixed keyboard prompts with live device following'
     $original = & "$play\start-pc-enhanced.ps1" -Original -ValidateOnly
     Assert (!$original.Enhanced -and !(Test-Path Env:LARP_PC_ENHANCED_INPUT)) 'switch-off launch uses original controls'
     Must-Fail { & $deploy -OfficialApp $official -PlayRoot $play -Initialize } 'cannot initialise over existing experiment'

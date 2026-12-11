@@ -16,6 +16,9 @@ $env:LARP_DLSS_PATH = Join-Path $play 'bin\dlss'
 $env:LARP_FSR_PATH = Join-Path $play 'bin\fsr'
 if (!$Original) {
     $env:LARP_PC_ENHANCED_INPUT = '1'
+    # Saved button_prompts=keys must not silently bypass the live contextual hook.
+    $env:LARP_PROMPTS = 'auto'
+    $env:LARP_PROMPTS_LIVE = '1'
     $env:LARP_CONTROLS_INI = Join-Path $play 'pc-enhanced-controls.ini'
 } else { $env:LARP_CONTROLS_INI = Join-Path $play 'controls.ini' }
 $options = @{ frame_rate = '60'; stream_budget = 'default' }
