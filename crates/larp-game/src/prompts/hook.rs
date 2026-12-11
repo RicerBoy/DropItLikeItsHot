@@ -147,9 +147,15 @@ fn mode() -> Mode {
 /// The look `mode` picks now: the fixed style, or in [`Mode::Auto`] key caps after the
 /// keyboard and mouse, else the pad's pictures (`None`: the title's own Xbox pictures).
 fn picked(mode: Mode) -> Option<Style> {
+    let caps = super::keyboard_caps_allowed(
+        super::SAFE_KEYCAPS.load(Ordering::Relaxed),
+        super::KEYCAPS_CURRENT.load(Ordering::Relaxed),
+        LIVE.load(Ordering::Relaxed),
+    );
     match mode {
+        Mode::Fixed(Style::KeyCaps) if !caps => None,
         Mode::Fixed(style) => Some(style),
-        Mode::Auto { .. } if larp_core::pad::keyboard_last() => Some(Style::KeyCaps),
+        Mode::Auto { .. } if larp_core::pad::keyboard_last() => caps.then_some(Style::KeyCaps),
         Mode::Auto { pad } => auto_pad_style(larp_core::pad::pad_last_playstation(), pad),
     }
 }

@@ -33,6 +33,27 @@ use super::{A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, RIGHT, RIGHT_SHOU
 
 /// The owner's keymap: the defaults, and the package's `controls.ini`.
 pub(super) const KEYMAP: &str = include_str!("keymap.txt");
+const PC_ENHANCED: &str = include_str!("pc-enhanced.txt");
+
+/// The experimental policy applies only to controls.ini's stand-in pad. Native and simple
+/// layouts keep their existing path. The default experimental file is separate; an explicit
+/// LARP_CONTROLS_INI remains a user-selected override (F10 writes to that file).
+pub(super) fn pc_enhanced() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let requested = std::env::var("LARP_PC_ENHANCED_INPUT").is_ok_and(|s| s.trim() == "1");
+        let native = std::env::var("LARP_NATIVE_INPUT").is_ok_and(|s| s.trim() == "1");
+        let simple = std::env::var_os("LARP_MNK_BINDINGS").is_some_and(|s| !s.is_empty());
+        if requested && (native || simple) {
+            tracing::warn!("PC Enhanced: unavailable with native input or bindings.ini; original selected path kept");
+        }
+        requested && !native && !simple
+    })
+}
+
+pub(super) fn default_keymap() -> &'static str {
+    if pc_enhanced() { PC_ENHANCED } else { KEYMAP }
+}
 
 /// Virtual keys for a wheel notch (unassigned in Windows).
 pub(super) const WHEEL_UP: u8 = 0x0E;
@@ -633,6 +654,7 @@ pub(super) struct Binds {
     pub(super) stick_speed: f32,
     /// The weapon wheel's keys [tab_menu]'s keep_open took (#280: the file's keep_open lacked them).
     kept_open: Vec<Key>,
+    pub(super) enhanced: bool,
 }
 
 /// `controls.ini`'s `key = value` lines, of every section (keys lowercased; `;` and `#`
@@ -799,10 +821,18 @@ const SETTINGS: &[&str] = &[
 ];
 
 impl Binds {
+    /// Labels cannot advertise a key that simultaneously dispatches another pad control.
+    pub(super) fn prompt_keys_in(&self, ctx: Ctx, out: Out) -> Vec<u8> {
+        self.keys_in(ctx, out).into_iter().filter(|&vk| {
+            !matches!(vk, 0x70 | 0x71 | 0x76 | 0x78 | 0x79)
+                && !self.list.iter().any(|b| b.out != out && self.keys_in(ctx, b.out).contains(&vk))
+        }).collect()
+    }
+
     /// The keymap's bindings, with `controls.ini`'s text `custom` over them (`""`:
     /// the keymap alone). Lines that do not read are said in the log.
     pub(super) fn from_text(custom: &str) -> Binds {
-        let (binds, problems) = Self::parse(custom);
+        let (binds, problems) = Self::parse_profile(custom, pc_enhanced());
         for p in problems {
             tracing::warn!("controls.ini: {p}");
         }
@@ -814,9 +844,14 @@ impl Binds {
     }
 
     /// [`Self::from_text`] without the log: the bindings and what did not read.
+    #[cfg(test)]
     fn parse(custom: &str) -> (Binds, Vec<String>) {
+        Self::parse_profile(custom, false)
+    }
+
+    fn parse_profile(custom: &str, enhanced: bool) -> (Binds, Vec<String>) {
         let mut problems = Vec::new();
-        let defaults = sections(KEYMAP);
+        let defaults = sections(if enhanced { PC_ENHANCED } else { KEYMAP });
         let user = sections(custom);
         let value = |lines: &[(String, String, String)], ctx: Ctx, names: &[&str]| -> Vec<String> {
             lines
@@ -941,7 +976,7 @@ impl Binds {
             };
             mouse.insert(ctx, mode);
         }
-        (Binds { list, long: Duration::from_millis(long), mouse, stick_speed, kept_open }, problems)
+        (Binds { list, long: Duration::from_millis(long), mouse, stick_speed, kept_open, enhanced }, problems)
     }
 
     /// The pad buttons of the game's `scheme`: the tables' (the default scheme's) or [`CLASSIC`]'s.
@@ -1086,6 +1121,8 @@ pub(super) struct State {
     holds: Vec<Hold>,
     /// The last poll was in [menu].
     in_menu: bool,
+    pub(super) previous: Option<Ctx>,
+    blocked: Vec<Key>,
 }
 
 /// A stick pushed by keys stays within the circle a real stick moves in: a diagonal (W+D, I+L) is as
@@ -1098,7 +1135,7 @@ pub(super) fn within_circle([x, y]: [f32; 2]) -> [f32; 2] {
 
 impl State {
     pub(super) const fn new() -> State {
-        State { each: Vec::new(), minigame: false, said: Vec::new(), holds: Vec::new(), in_menu: false }
+        State { each: Vec::new(), minigame: false, said: Vec::new(), holds: Vec::new(), in_menu: false, previous: None, blocked: Vec::new() }
     }
 
     /// The situation to bind in: [minigame] while its toggle is on (menus stay menus).
@@ -1117,8 +1154,41 @@ impl State {
     /// on a menu opening or closing (a right click that backs out of the map does not go on pressing
     /// [menu]'s B in the world). New presses always take the situation's bindings. A key let go (all of
     /// them on a focus loss: `held` is then false) ends its hold.
+    /// PC Enhanced instead quarantines unrelated held inputs until release, preserving only
+    /// the wheel opener and unchanged bindings across Foot/Aim transitions.
     pub(super) fn step(&mut self, binds: &Binds, ctx: Ctx, held: impl Fn(u8) -> bool, notch: impl Fn(u8) -> bool, now: Instant) -> Pressed {
         let layers = ctx.layers();
+        if binds.enhanced {
+            self.blocked.retain(|k| held(k.vk));
+            if self.previous.is_some_and(|last| last != ctx) {
+                let aim_edge = matches!((self.previous, ctx), (Some(Ctx::Foot), Ctx::Aim) | (Some(Ctx::Aim), Ctx::Foot));
+                let mut keep = Vec::new();
+                for h in &self.holds {
+                    // A wheel opener keeps ownership through the wheel. Aim transitions may keep
+                    // unchanged bindings, but may not turn a held interaction into shoulder switching.
+                    let wheel = ctx == Ctx::TabMenu && self.previous != Some(Ctx::Menu)
+                        && h.binds.iter().any(|&i| binds.list[i].out == P(LEFT_SHOULDER)
+                            && matches!(binds.list[i].name, "weapon_menu" | "holster" | "keep_open"));
+                    let first = layers.iter().find(|&&c| binds.list.iter().any(|b| b.ctx == c && b.keys.contains(&h.key)));
+                    let fresh: Vec<_> = binds.list.iter().enumerate()
+                        .filter(|(_, b)| Some(&b.ctx) == first && b.keys.contains(&h.key)).collect();
+                    let same = aim_edge && !fresh.is_empty() && h.binds.len() == fresh.len()
+                        && h.binds.iter().all(|&i| fresh.iter().any(|(_, b)| b.out == binds.list[i].out && b.mode == binds.list[i].mode));
+                    if wheel || same {
+                        keep.extend(h.binds.iter().copied());
+                    } else if held(h.key.vk) && !self.blocked.contains(&h.key) {
+                        self.blocked.push(h.key);
+                    }
+                }
+                for (i, each) in self.each.iter_mut().enumerate() {
+                    if !keep.contains(&i) { *each = Each::default(); }
+                }
+                self.holds.retain(|h| h.binds.iter().any(|i| keep.contains(i)));
+                tracing::info!(from = self.previous.map(Ctx::name), to = ctx.name(), "PC Enhanced: input context changed; unrelated held inputs wait for release");
+            }
+            self.previous = Some(ctx);
+        }
+        let held = |vk| held(vk) && !self.blocked.iter().any(|k| k.vk == vk);
         if !self.said.contains(&ctx) {
             self.said.push(ctx);
             let names: Vec<&str> = layers.iter().map(|c| c.name()).collect();
@@ -1959,5 +2029,139 @@ dpad_right = Right
         assert_eq!(keys(&b, Ctx::Aim, "scope_in"), vec![Key { vk: WHEEL_UP, with: 0x10 }]);
         assert_eq!(native_key(Key { vk: 0xBE, with: 0 }).as_deref(), Some("0xBE"));
         assert_eq!(native_key(Key { vk: 0x63, with: 0 }).as_deref(), Some("Numpad3"));
+    }
+}
+
+
+#[cfg(test)]
+mod pc_enhanced_tests {
+    use super::*;
+
+    fn enhanced(text: &str) -> Binds {
+        let (b, bad) = Binds::parse_profile(text, true);
+        assert!(bad.is_empty(), "{bad:?}");
+        b
+    }
+
+    fn step(s: &mut State, b: &Binds, c: Ctx, keys: &[u8], now: Instant) -> Pressed {
+        s.step(b, c, |k| keys.contains(&k), |_| false, now)
+    }
+
+    #[test]
+    fn pc_enhanced_cancel_does_not_aim_or_pause_after_menu_closes() {
+        let b = enhanced("");
+        for key in [0x02, 0x1B] {
+            let mut s = State::new();
+            let now = Instant::now();
+            assert_eq!(step(&mut s, &b, Ctx::Menu, &[key], now).buttons, B);
+            assert_eq!(step(&mut s, &b, Ctx::Foot, &[key], now), Pressed::default());
+            step(&mut s, &b, Ctx::Foot, &[], now);
+            let pressed = step(&mut s, &b, Ctx::Foot, &[key], now);
+            if key == 0x02 { assert_eq!(pressed.left_trigger, 1.0); }
+            else { assert_eq!(pressed.buttons, MENU); }
+        }
+    }
+
+    #[test]
+    fn pc_enhanced_confirm_does_not_shoot_after_menu_closes() {
+        let b = enhanced("");
+        let mut s = State::new();
+        let now = Instant::now();
+        assert_eq!(step(&mut s, &b, Ctx::Menu, &[1], now).buttons, A);
+        assert_eq!(step(&mut s, &b, Ctx::Foot, &[1], now), Pressed::default());
+        step(&mut s, &b, Ctx::Foot, &[], now);
+        assert_eq!(step(&mut s, &b, Ctx::Foot, &[1], now).right_trigger, 1.0);
+    }
+
+    #[test]
+    fn pc_enhanced_context_change_clears_pulses_and_toggle_outputs() {
+        let b = enhanced("[general]\npad_rt = V | toggle\npad_a = G | tap\n");
+        let mut s = State::new();
+        let now = Instant::now();
+        let first = step(&mut s, &b, Ctx::Foot, b"VG", now);
+        assert_eq!((first.buttons & A, first.right_trigger), (A, 1.0));
+        assert_eq!(step(&mut s, &b, Ctx::Menu, &[], now), Pressed::default());
+        assert_eq!(step(&mut s, &b, Ctx::Foot, &[], now), Pressed::default());
+    }
+
+    #[test]
+    fn pc_enhanced_wheel_opener_survives_but_other_held_inputs_wait() {
+        let b = enhanced("");
+        let mut s = State::new();
+        let now = Instant::now();
+        step(&mut s, &b, Ctx::Foot, &[9, b'W', 1], now);
+        let wheel = step(&mut s, &b, Ctx::TabMenu, &[9, b'W', 1], now);
+        assert_eq!(wheel.buttons, LEFT_SHOULDER);
+        assert_eq!(wheel.right_trigger, 0.0);
+        step(&mut s, &b, Ctx::TabMenu, &[9], now);
+        assert_eq!(step(&mut s, &b, Ctx::TabMenu, &[9, 1], now).buttons, LEFT_SHOULDER | A);
+        let back = step(&mut s, &b, Ctx::Foot, &[1], now);
+        assert_eq!(back.right_trigger, 0.0, "selection must not become a shot");
+    }
+
+    #[test]
+    fn pc_enhanced_vehicle_exit_does_not_turn_throttle_into_another_action() {
+        let b = enhanced("");
+        let mut s = State::new();
+        let now = Instant::now();
+        assert_eq!(step(&mut s, &b, Ctx::Vehicle, b"W", now).right_trigger, 1.0);
+        assert_eq!(step(&mut s, &b, Ctx::Foot, b"W", now), Pressed::default());
+        step(&mut s, &b, Ctx::Foot, &[], now);
+        assert_eq!(step(&mut s, &b, Ctx::Foot, b"W", now).left, [0.0, 1.0]);
+    }
+
+    #[test]
+    fn pc_enhanced_aim_transition_keeps_an_unchanged_held_shot() {
+        let b = enhanced("");
+        let mut s = State::new();
+        let now = Instant::now();
+        step(&mut s, &b, Ctx::Foot, &[1], now);
+        assert_eq!(step(&mut s, &b, Ctx::Aim, &[1, 2], now).right_trigger, 1.0);
+    }
+
+    #[test]
+    fn pc_enhanced_profile_reads_and_custom_overrides_win() {
+        let b = enhanced("");
+        assert_eq!(b.keys_in(Ctx::Foot, P(UP)), vec![b'T', 0x26]);
+        assert!(b.keys_in(Ctx::Menu, P(A)).starts_with(&[1, 0x20]));
+        let b = enhanced("[general]\nphone = G | tap\n[foot]\ninteract = Shift+E | held\n");
+        assert!(b.keys_in(Ctx::Foot, P(UP)).contains(&b'G'));
+        assert_eq!(b.list.iter().find(|x| x.ctx == Ctx::Foot && x.name == "interact").unwrap().keys,
+            vec![Key { vk: b'E', with: 0x10 }]);
+        let (old, bad) = Binds::parse_profile("", false);
+        assert!(bad.is_empty());
+        assert_eq!(old.list, Binds::parse("").0.list);
+        assert_eq!(old.keys_in(Ctx::Foot, P(UP)), vec![b'Y', 0x26]);
+    }
+
+    #[test]
+    fn pc_enhanced_wheel_routes_only_in_the_current_context() {
+        let b = enhanced("");
+        let now = Instant::now();
+        for (ctx, buttons, rt) in [(Ctx::Foot, 0, 0.0), (Ctx::Menu, UP, 0.0), (Ctx::TabMenu, 0, 1.0)] {
+            let p = State::new().step(&b, ctx, |_| false, |vk| vk == WHEEL_UP, now);
+            assert_eq!((p.buttons, p.right_trigger), (buttons, rt), "{ctx:?}");
+        }
+    }
+
+    #[test]
+    fn pc_enhanced_prompts_exclude_keys_that_dispatch_conflicting_outputs() {
+        let b = enhanced("[foot]\ninteract = E | held\nshoot = E | held\n");
+        assert!(!b.prompt_keys_in(Ctx::Foot, P(Y)).contains(&b'E'));
+        assert!(!b.prompt_keys_in(Ctx::Foot, RT).contains(&b'E'));
+        assert!(b.prompt_keys_in(Ctx::Foot, RT).contains(&1));
+    }
+
+    #[test]
+    fn pc_enhanced_tap_long_press_distinction_survives() {
+        let b = enhanced("[general]\npad_a = G | tap\npad_b = G | long\n");
+        let mut s = State::new();
+        let now = Instant::now();
+        assert_eq!(step(&mut s, &b, Ctx::Foot, b"G", now).buttons, 0);
+        assert_eq!(step(&mut s, &b, Ctx::Foot, &[], now + Duration::from_millis(50)).buttons, A);
+        let mut s = State::new();
+        step(&mut s, &b, Ctx::Foot, b"G", now);
+        assert_eq!(step(&mut s, &b, Ctx::Foot, b"G", now + Duration::from_millis(600)).buttons, B);
+        assert_eq!(step(&mut s, &b, Ctx::Foot, &[], now + Duration::from_millis(650)).buttons, 0);
     }
 }

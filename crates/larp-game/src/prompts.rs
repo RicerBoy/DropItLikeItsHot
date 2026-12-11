@@ -15,7 +15,7 @@
 //! (after larpcity/larp #3135, callmejaf).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use larp_core::pad::{
@@ -185,9 +185,15 @@ pub(crate) struct Glyph {
 /// for the mouse and keyboard bindings ([`use_bound_keys`]); the stand-in
 /// pad binds none of them.
 fn key_label(virtual_key: u8) -> Option<&'static str> {
+    key_label_for(virtual_key, SAFE_KEYCAPS.load(Ordering::Relaxed))
+}
+
+fn key_label_for(virtual_key: u8, enhanced: bool) -> Option<&'static str> {
     const LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     const DIGITS: &str = "0123456789";
     Some(match virtual_key {
+        0x0E if enhanced => "Wheel+",
+        0x0F if enhanced => "Wheel-",
         0x01 => "LMB",
         0x02 => "RMB",
         0x04 => "MMB",
@@ -317,7 +323,12 @@ pub fn use_bound_keys(keys: Vec<Vec<(PadControl, Vec<u8>)>>) -> bool {
 /// drawn with the old keys is not served again. `false` when the prompts were given
 /// no bound keys at the start (they show the stand-in pad's, or none).
 pub fn replace_bound_keys(keys: Vec<Vec<(PadControl, Vec<u8>)>>) -> bool {
-    BOUND_KEYS.replace(keys)
+    let replaced = BOUND_KEYS.replace(keys);
+    if replaced && SAFE_KEYCAPS.load(Ordering::Relaxed) {
+        KEYCAPS_CURRENT.store(false, Ordering::Relaxed);
+        tracing::info!("PC Enhanced: bindings changed; cached keyboard prompts use controller icons until restart");
+    }
+    replaced
 }
 
 /// The situation the keyboard is in now: key caps drawn from now on show its keys.
@@ -1600,5 +1611,64 @@ mod tests {
         assert!(!copied_looks.is_empty());
         assert_eq!(copied_looks, looks_of(&drawn, &a_button));
         assert_ne!(copied_looks, looks_of(&title, &a_button));
+    }
+}
+
+
+/// A single cacheable key list: only keys that perform the same control in every context.
+/// Missing or conflicting bindings leave the original controller picture in place.
+pub fn context_safe_keys(lists: Vec<Vec<(PadControl, Vec<u8>)>>) -> Vec<Vec<(PadControl, Vec<u8>)>> {
+    let Some(first) = lists.first() else { return Vec::new() };
+    vec![first.iter().map(|(control, keys)| {
+        let common = keys.iter().copied().filter(|key| lists.iter().all(|list|
+            list.iter().any(|(c, ks)| c == control && ks.contains(key)))).collect();
+        (*control, common)
+    }).collect()]
+}
+
+static SAFE_KEYCAPS: AtomicBool = AtomicBool::new(false);
+static KEYCAPS_CURRENT: AtomicBool = AtomicBool::new(true);
+
+/// Opt-in policy, called before the initial bound keys are installed.
+pub fn require_context_safe_keys() {
+    if !SAFE_KEYCAPS.swap(true, Ordering::Relaxed) {
+        tracing::info!("PC Enhanced: cached keycaps show only context-invariant keys; forced/non-live keycaps keep controller icons; live rebinding uses controller icons until restart");
+    }
+}
+
+fn keyboard_caps_allowed(safe: bool, current: bool, live: bool) -> bool {
+    !safe || (current && live)
+}
+
+#[cfg(test)]
+mod pc_enhanced_prompt_tests {
+    use super::*;
+
+    #[test]
+    fn pc_enhanced_cached_labels_use_only_context_invariant_bindings() {
+        use PadControl as C;
+        let lists = vec![
+            vec![(C::Y, vec![b'E', b'F']), (C::B, vec![0x1B, 0x08])],
+            vec![(C::Y, vec![b'Q', b'F']), (C::B, vec![0x08])],
+        ];
+        let common = context_safe_keys(lists);
+        assert_eq!(common, vec![vec![(C::Y, vec![b'F']), (C::B, vec![0x08])]]);
+        assert_eq!(context_safe_keys(vec![vec![(C::Y, vec![b'E'])], vec![]]), vec![vec![(C::Y, vec![])]]);
+    }
+
+    #[test]
+    fn pc_enhanced_wheel_labels_name_the_actual_direction() {
+        assert_eq!(key_label_for(0x0E, true), Some("Wheel+"));
+        assert_eq!(key_label_for(0x0F, true), Some("Wheel-"));
+        assert_eq!(key_label_for(0x0E, false), None);
+        assert_eq!(key_label_for(0x0F, false), None);
+    }
+
+    #[test]
+    fn pc_enhanced_stale_or_nonlive_keyboard_prompts_fall_back() {
+        assert!(keyboard_caps_allowed(false, false, false));
+        assert!(keyboard_caps_allowed(true, true, true));
+        assert!(!keyboard_caps_allowed(true, false, true));
+        assert!(!keyboard_caps_allowed(true, true, false));
     }
 }

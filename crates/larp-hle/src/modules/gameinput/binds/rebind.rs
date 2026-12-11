@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
-use super::{Bind, Binds, Ctx, Dir, KEYMAP, Key, Mode, Out, SECTIONS, actions, parse_key, raw_extra, sections};
+use super::{Bind, Binds, Ctx, Dir, Key, Mode, Out, SECTIONS, actions, parse_key, raw_extra, sections};
 use super::super::{A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, RIGHT, RIGHT_SHOULDER, RIGHT_STICK, UP, VIEW, X, Y};
 
 /// A value swapped whole while readers run, with a revision each swap: a reader keeps its own copy
@@ -590,7 +590,7 @@ fn edit_text(text: &str, binds: &Binds, section: &str, name: &str, edit: Edit, s
             value_text(&keys, mode)
         }
         Edit::Clear => value_text(&[], mode),
-        Edit::Default => sections(KEYMAP)
+        Edit::Default => sections(super::default_keymap())
             .into_iter()
             .find(|(s, k, _)| s == section && k == name)
             .map_or_else(|| value_text(&[], Mode::Held), |(_, _, v)| default_value(&v)),
@@ -636,7 +636,7 @@ fn default_value(v: &str) -> String {
 /// rebind writes it whole, comments and all).
 fn file_text() -> (PathBuf, String) {
     let path = super::super::mouse::controls_path();
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|_| KEYMAP.to_owned());
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|_| super::default_keymap().to_owned());
     (path, text)
 }
 
@@ -673,7 +673,7 @@ pub(crate) fn apply(section: &str, name: &str, edit: Edit, swap: bool) -> Result
 /// Section `section` as the shipped file has it, written and in use.
 pub(crate) fn reset(section: &str) -> Done {
     let (path, text) = file_text();
-    let new = reset_section(&text, KEYMAP, section);
+    let new = reset_section(&text, super::default_keymap(), section);
     let next_start = ctx_of(section).is_some_and(|c| super::NATIVE.iter().any(|(n, _, _)| *n == c)) && super::super::mouse::native_from_controls();
     commit(path, &new, next_start)
 }
@@ -681,7 +681,7 @@ pub(crate) fn reset(section: &str) -> Done {
 /// Every section as the shipped file has it, written and in use.
 pub(crate) fn reset_everything() -> Done {
     let (path, text) = file_text();
-    let new = reset_all(&text, KEYMAP);
+    let new = reset_all(&text, super::default_keymap());
     commit(path, &new, super::super::mouse::native_from_controls())
 }
 
@@ -780,6 +780,7 @@ fn round_trips(vk: u8) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::KEYMAP;
     use super::*;
 
     const FILE: &str = "# my keys\r\n; edited by hand\r\npreset = 6\r\n\r\n[mouse]\r\nsensitivity = 1.5\r\n\r\n[general]\r\nmap = M | held\r\nmystery = 7\r\n\r\n[foot]\r\n# moving\r\nmove_forward = W | held\r\nrun = Shift | held ; sprint\r\njump = Space | held\r\nnot_an_action = Q\r\n\r\n[vehicle]\r\nhorn = H | held\r\nrun = Ctrl\r\n";

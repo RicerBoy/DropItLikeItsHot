@@ -350,6 +350,21 @@ launcher's Mouse look and Invert mouse Y rows. Still applied: the sensitivity ro
 the Vehicle camera row (`vehicle_auto_center`), button prompts (the key caps name the file's keys), hide cursor
 and short taps. Pads are read as before.
 
+## PC Enhanced (experimental input milestone)
+
+| Variable | Default | Effect |
+|---|---|---|
+| `LARP_PC_ENHANCED_INPUT` | off | `1`: selects the compiled **PC Enhanced** preset in the controls.ini stand-in path; uses `pc-enhanced-controls.ini` by default, quarantines unrelated held inputs across contexts and drops pending wheel input at a context change. Cached keyboard prompts use only conflict-free keys valid in every mapping context; otherwise the controller icon remains. After live rebinding, keyboard prompts use controller icons until restart. Fixed/non-live keyboard styles retain controller pictures. Unset or `0` keeps the original input path. Unavailable with `LARP_NATIVE_INPUT=1` or an explicit `LARP_MNK_BINDINGS`. |
+
+`LARP_CONTROLS_INI` still explicitly overrides the profile's file, including where F10 writes. To preserve an existing
+custom file, leave it unset or point it to a separate experimental copy. The isolated deployment wrapper selects the
+separate experimental file automatically. Use the standalone launcher's Advanced > Further switches to opt in; its
+original presets, controller mode and ViceLauncher remain available. F10 resets use the selected compiled preset.
+
+This milestone does not detect phone, books/inspection, swimming or parachuting automatically and does not separate
+interact/vehicle-entry or melee/reload native actions. Modifier and timing information cannot yet reach cached icon
+labels. [Audit, context evidence and limitations](experiments/pc-enhanced-input.md).
+
 ## Keyboard and mouse without bindings.ini
 
 From gamingwithhomie/larp (6ad6d8778). When no `bindings.ini` is set

@@ -321,6 +321,13 @@ page then shows only that mode's options. With Keyboard & Mouse a controller sti
 
 ### Keyboard and mouse
 
+The experimental **PC Enhanced** preset is available with `LARP_PC_ENHANCED_INPUT=1` (off by default).
+It isolates held inputs at context changes and uses conservative prompt fallbacks. It is an initial controls milestone;
+phone/inspection detection and fully dynamic keyboard prompts are still unresolved. See the
+[audit and validation guide](docs/experiments/pc-enhanced-input.md) before using it.
+
+
+
 Click into the game's window to capture the mouse; the mouse turns the camera 1:1, with raw input and no
 acceleration. **Use the game's default control scheme** (in the game: Settings > Controls > Control scheme). If you
 play on Classic, put `control_scheme = classic` under `[mouse]` in `controls.ini`.

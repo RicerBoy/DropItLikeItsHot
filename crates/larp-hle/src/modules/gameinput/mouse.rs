@@ -366,14 +366,18 @@ pub(super) fn reload_controls(text: &str) -> u64 {
 fn first_config() -> Loaded {
     {
         let mut text = String::new();
+        let controls_name = if binds::pc_enhanced() {
+            tracing::info!("PC Enhanced: experimental stand-in input, context-safe prompts; phone/inspection/swim/parachute detection unavailable");
+            "pc-enhanced-controls.ini"
+        } else { "controls.ini" };
         if let Ok(exe) = std::env::current_exe() {
             // `LARP_CONTROLS_INI` (the path the gamingwithhomie launcher templates set) first.
             let candidates = [
                 std::env::var_os("LARP_CONTROLS_INI").map(std::path::PathBuf::from),
                 exe.parent()
                     .and_then(|p| p.parent())
-                    .map(|r| r.join("controls.ini")),
-                exe.parent().map(|p| p.join("controls.ini")),
+                    .map(|r| r.join(controls_name)),
+                exe.parent().map(|p| p.join(controls_name)),
             ];
             let mut tried: Vec<String> = Vec::new();
             let mut found = false;
@@ -464,13 +468,15 @@ const CONTEXTS: [binds::Ctx; 13] = {
 /// prompts keep the stick's picture.
 pub(super) fn bound_keys() -> Vec<Vec<(larp_core::pad::PadControl, Vec<u8>)>> {
     let b = load_config();
+    if b.enhanced { larp_game::prompts::require_context_safe_keys(); }
     larp_game::prompts::set_key_context(binds::Ctx::Unknown as usize);
     all_bound_keys(&b)
 }
 
 /// [`bound_keys`] of `b`, every situation's.
 fn all_bound_keys(b: &Binds) -> Vec<Vec<(larp_core::pad::PadControl, Vec<u8>)>> {
-    CONTEXTS.iter().map(|&ctx| bound_keys_of(b, ctx)).collect()
+    let keys = CONTEXTS.iter().map(|&ctx| bound_keys_of(b, ctx)).collect();
+    if b.enhanced { larp_game::prompts::context_safe_keys(keys) } else { keys }
 }
 
 fn bound_keys_of(b: &Binds, ctx: binds::Ctx) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
@@ -492,7 +498,7 @@ fn bound_keys_of(b: &Binds, ctx: binds::Ctx) -> Vec<(larp_core::pad::PadControl,
         (C::LeftStick, LEFT_STICK),
         (C::RightStick, RIGHT_STICK),
     ];
-    let keys = |out| b.keys_in(ctx, out);
+    let keys = |out| if b.enhanced { b.prompt_keys_in(ctx, out) } else { b.keys_in(ctx, out) };
     let mut all: Vec<_> = buttons.iter().map(|&(c, bit)| (c, keys(Out::Buttons(bit)))).collect();
     all.extend([
         (C::LeftTrigger, keys(Out::LeftTrigger)),
@@ -1049,6 +1055,13 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             *state = binds::State::new();
         }
         let ctx = state.ctx(cfg.context(world_context(), held));
+        // Pending wheel notches belong to the context where they were collected.
+        let changed = cfg.enhanced && state.previous.is_some_and(|last| last != ctx);
+        if changed {
+            *WHEEL_STEPS.lock().unwrap_or_else(|e| e.into_inner()) = WheelSteps::default();
+            WHEEL_ACCUM.store(0, Ordering::Relaxed);
+        }
+        let notch = |vk| !changed && notch(vk);
         LOOK_KIND.store(sens_kind(ctx), Ordering::Relaxed);
         // The key caps of prompts loaded from now on are this situation's.
         larp_game::prompts::set_key_context(ctx as usize);
