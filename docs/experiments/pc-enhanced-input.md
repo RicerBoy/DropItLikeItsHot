@@ -141,3 +141,23 @@ For each row, record switch on/off, title build, preset/custom file, keys held o
 The existing hover/drag/zoom hooks were present, but `mnk::window_message` delegated straight to `mouse::handle_window_message` when bindings.ini was off. That branch never fed menumouse cursor events or took its pad pulses. PC Enhanced now feeds those hooks and translates menu/map click semantics back into bindable physical inputs (`pcmouse.rs`), rather than adding a second action map. Custom LMB/RMB/side-button/wheel mappings therefore remain the binding engine's. Map LMB becomes a click only on release without a drag; map zoom uses the existing native zoom hook or trigger fallback. Middle-click follows the configured middle-button action. Focus loss, F10 and controller use suppress the pointer's game input. Held menu mouse buttons wait for release after returning to the world; raw mouse camera counts are suppressed while the menu owns the pointer.
 
 Three new regression tests failed before the adapter implementation and passed afterward: click/held transition, wheel routing, and map click-release/zoom isolation. A fourth test confirms that rebinding LMB away from Select changes the actual dispatched action. Cursor hover, panning and zoom still require gameplay validation; unit tests exercise the packet and binding behavior, not a rendered game.
+
+## Final milestone results
+
+- Required `cargo build --release -p larp`: passed on pinned Rust 1.98.1; final deploy build completed in 1m 09s, repeat deployment build in 0.14s.
+- Required `powershell -ExecutionPolicy Bypass -File .\scripts\check.ps1`: passed, clippy with warnings denied. GPU 558, HLE 370, shader 143, pipeline 13, application 51 tests passed: **1,135 passed, 31 ignored, 0 failed**.
+- Additional `cargo test -p larp-game --lib -- --test-threads=1`: **87 passed**, 0 failed. The required check script does not include this library, so it was run separately.
+- New tests across both source milestones: 10 input-policy, 3 prompt-policy and 5 menu/map mouse tests. The MMB review gap was reproduced and fixed before the final suite. Independent review found no remaining blocking concern.
+- Deployment fixture suite passed, including junction rejection, explicit configured title name, build failure preservation and rollback. Real isolated setup, CLI `--help`, both launch-argument dry runs, executable rollback and redeployment passed. A first truncated CLI pipe caused a broken-pipe exit; the full captured-output CLI retry exited successfully.
+- The deployed executable's SHA-256 equals the final release artifact. No game archives were copied. The experiment holds independent copied runtime/data/cache. Real rollback/redeploy preserved experimental save and settings hashes.
+- All **20,575 official app files** matched their pre-setup SHA-256 snapshot after deployment/rollback, including original saves, controls and shader cache.
+- Asset policy passed for 612 source files at the end of implementation. Runtime/game-derived files, saves, caches, local configuration manifests, absolute private paths and logs are outside the repository.
+- No launcher source changes; launcher tests not required. No game launched, no gameplay or controller hardware validation claimed. Every manual checklist box remains unchecked.
+
+| Commit/milestone | Files modified | Root cause/change |
+|---|---|---|
+| `2ca1b8e`: input/prompt safeguards | `binds.rs`, `binds/rebind.rs`, `mouse.rs`, new `pc-enhanced.txt`; `larp-game/prompts.rs`, `prompts/hook.rs`; `README.md`, `docs/SWITCHES.md`, this audit | Menu ownership refilled held keys as new world actions; prompt keyboard children cached one context and old rebinding glyphs. Opt-in quarantine, selected preset/default resets, conflict filtering and conservative keycap fallback. |
+| `d4018cc`: menu/map mouse | `gameinput.rs`, `gameinput/mouse.rs`, new `gameinput/pcmouse.rs`; `CHANGELOG.md`, switch reference and this audit | Existing menu/map cursor hooks only had packets from the simple mapper. Connect them to the normal mapper while preserving rebinding and isolating clicks/wheel. |
+| `d3ab1aa`: deployment | New `scripts/deploy-pc-enhanced.ps1`, `scripts/start-pc-enhanced.ps1`, `scripts/test-pc-enhanced-deployment.ps1` | Build/deploy/rollback without touching official files or duplicating game archives; launcher-resolved title, copied runtime/cache/data, stopped-game checks and path isolation. |
+
+Remaining work is the unresolved context/native-action/dynamic-prompt and ergonomic coverage listed above, followed by actual on/off gameplay tests. These successful milestones are not a claim that the full requested overhaul is complete.
