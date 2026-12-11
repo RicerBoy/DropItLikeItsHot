@@ -92,12 +92,20 @@ pub const DXIL_OPT: u32 = LICM | FOLD_MORE;
 /// clamp (`UMin`) whose operand's bound is within it: that is `LARP_CLAMP_RANGE`
 /// (held back: device removed at load). Off by default (`LARP_DXIL_EXACT=1`).
 pub const EXACT: u32 = 1024;
+/// Backward guard-based select elimination (`LARP_SELECT_SINK=1`, off by default):
+/// tracks for each instruction the conjunction of lane-guard conditions that hold at
+/// every reachable observation (side effect, branch, memory/resource access, or wave/quad
+/// op). Any intermediate `select(g, t, f)` (or `i1` `and`/`or`/`xor`) that is only ever
+/// observed when `g` has a fixed polarity is replaced directly by the observed branch,
+/// eliminating redundant per-instruction EXEC-guard selects and freeing the dead old-value
+/// registers. Exact.
+pub const SELECT_SINK: u32 = 2048;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | DXIL_OPT | EXACT;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | DXIL_OPT | EXACT | SELECT_SINK;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
-/// The passes when `LARP_SHADER_OPT` is unset: all but [`DXIL_OPT`]'s and [`EXACT`].
-pub const DEFAULT: u32 = ALL & !DXIL_OPT & !EXACT;
+/// The passes when `LARP_SHADER_OPT` is unset: all but [`DXIL_OPT`]'s, [`EXACT`], and [`SELECT_SINK`].
+pub const DEFAULT: u32 = ALL & !DXIL_OPT & !EXACT & !SELECT_SINK;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -478,6 +486,101 @@ pub(super) fn effect(f: &Func) -> Effect {
     }
 }
 
+const MAX_GUARDS: usize = 8;
+
+/// Guard-conjunction lattice for [`SELECT_SINK`]:
+/// - `len == u8::MAX`: `Bottom` (never observed by any side effect, branch, memory, or wave op).
+/// - `len == 0`: `Top` (may be observed unconditionally).
+/// - `1..=MAX_GUARDS`: `Guards` — observed only on lanes where every `(g, pol)` in
+///   `guards[..len]` holds (packed as `(inst_id << 1) | u32::from(pol)`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GuardSet {
+    guards: [u32; MAX_GUARDS],
+    len: u8,
+}
+
+impl GuardSet {
+    const BOTTOM: Self = Self { guards: [0; MAX_GUARDS], len: u8::MAX };
+    const TOP: Self = Self { guards: [0; MAX_GUARDS], len: 0 };
+
+    #[inline]
+    fn is_bottom(self) -> bool {
+        self.len == u8::MAX
+    }
+
+    #[inline]
+    fn is_top(self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn pack(inst: u32, pol: bool) -> u32 {
+        (inst << 1) | u32::from(pol)
+    }
+
+    #[inline]
+    fn unpack(entry: u32) -> (u32, bool) {
+        (entry >> 1, entry & 1 != 0)
+    }
+
+    #[inline]
+    fn slice(&self) -> &[u32] {
+        if self.len == u8::MAX {
+            &[]
+        } else {
+            &self.guards[..self.len as usize]
+        }
+    }
+
+    #[inline]
+    fn contains(&self, inst: u32, pol: bool) -> bool {
+        if self.len == u8::MAX {
+            return false;
+        }
+        let key = Self::pack(inst, pol);
+        self.guards[..self.len as usize].contains(&key)
+    }
+
+    /// Lattice join: `Bottom ⊔ x = x`, `Guards(A) ⊔ Guards(B) = Guards(A ∩ B)`.
+    fn join(self, other: Self) -> Self {
+        if self.is_bottom() {
+            return other;
+        }
+        if other.is_bottom() {
+            return self;
+        }
+        if self.is_top() || other.is_top() {
+            return Self::TOP;
+        }
+        let mut out = [0u32; MAX_GUARDS];
+        let mut n = 0usize;
+        let b = other.slice();
+        for &g in self.slice() {
+            if b.contains(&g) {
+                out[n] = g;
+                n += 1;
+            }
+        }
+        Self { guards: out, len: n as u8 }
+    }
+
+    /// Adds `(inst, pol)` to a non-Bottom set if not already present (nor contradicted) and space remains.
+    fn with(mut self, inst: u32, pol: bool) -> Self {
+        debug_assert!(!self.is_bottom());
+        if inst >= (1u32 << 31) {
+            return self;
+        }
+        let key = Self::pack(inst, pol);
+        let opp = Self::pack(inst, !pol);
+        let n = self.len as usize;
+        if n < MAX_GUARDS && !self.guards[..n].contains(&key) && !self.guards[..n].contains(&opp) {
+            self.guards[n] = key;
+            self.len = (n + 1) as u8;
+        }
+        self
+    }
+}
+
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
@@ -498,6 +601,12 @@ impl Module {
             }
         };
         rounds(self);
+        if passes & SELECT_SINK != 0 && self.sink_selects() {
+            rounds(self);
+            if self.sink_selects() {
+                rounds(self);
+            }
+        }
         // What left its loops merged with what was already above them.
         if passes & LICM != 0 && self.hoist_loop_invariants() {
             rounds(self);
@@ -2042,6 +2151,467 @@ impl Module {
         self.drop_unused_tables();
     }
 
+    /// Whether a `Call` is pure single-lane math with no memory/resource/handle access,
+    /// no traps, and no cross-lane (wave/quad/derivative) reads.
+    fn is_pure_lane_math(&self, f: u32, args: &[V]) -> bool {
+        let func = &self.funcs[f as usize];
+        if func.attr != Some(Attr::ReadNone) {
+            return false;
+        }
+        let Some(name) = func.name.strip_prefix("dx.op.") else {
+            return false;
+        };
+        if name.starts_with("unary.") {
+            // Exclude quad-wide derivatives (DerivCoarseX/Y=83..84, DerivFineX/Y=85..86).
+            return !matches!(args.first().and_then(|a| self.int_k(*a)).map(|k| k.1), Some(83..=86));
+        }
+        name.starts_with("binary.")
+            || name.starts_with("tertiary.")
+            || name.starts_with("quaternary.")
+            || name.starts_with("unaryBits.")
+            || name.starts_with("isSpecialFloat.")
+            || name.starts_with("binaryWithCarryOrBorrow.")
+            || name.starts_with("dot")
+            || name.starts_with("legacyF32ToF16")
+            || name.starts_with("legacyF16ToF32")
+            || name.starts_with("makeDouble")
+            || name.starts_with("splitDouble")
+    }
+
+    /// Whether `v` (an `i1` value) has a known truth value under the conjunction `gs`.
+    fn known_under_guards(&self, gs: &GuardSet, v: V) -> Option<bool> {
+        if gs.is_bottom() || gs.is_top() {
+            return None;
+        }
+        let V::Inst(i) = v else { return None };
+        if gs.contains(i, true) {
+            return Some(true);
+        }
+        if gs.contains(i, false) {
+            return Some(false);
+        }
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::Xor, a, b) => {
+                let inner = if self.int_k(b) == Some((1, 1)) {
+                    Some(a)
+                } else if self.int_k(a) == Some((1, 1)) {
+                    Some(b)
+                } else {
+                    None
+                };
+                if let Some(V::Inst(x)) = inner {
+                    if gs.contains(x, true) {
+                        return Some(false);
+                    }
+                    if gs.contains(x, false) {
+                        return Some(true);
+                    }
+                }
+                None
+            }
+            Op::Bin(Bin::And, a, b) if self.int_bits(self.insts[i as usize].ty) == Some(1) => {
+                let ka = matches!(a, V::Inst(x) if gs.contains(x, false));
+                let kb = matches!(b, V::Inst(x) if gs.contains(x, false));
+                if ka || kb {
+                    return Some(false);
+                }
+                let ta = matches!(a, V::Inst(x) if gs.contains(x, true));
+                let tb = matches!(b, V::Inst(x) if gs.contains(x, true));
+                if ta && tb {
+                    return Some(true);
+                }
+                None
+            }
+            Op::Bin(Bin::Or, a, b) if self.int_bits(self.insts[i as usize].ty) == Some(1) => {
+                let ta = matches!(a, V::Inst(x) if gs.contains(x, true));
+                let tb = matches!(b, V::Inst(x) if gs.contains(x, true));
+                if ta || tb {
+                    return Some(true);
+                }
+                let fa = matches!(a, V::Inst(x) if gs.contains(x, false));
+                let fb = matches!(b, V::Inst(x) if gs.contains(x, false));
+                if fa && fb {
+                    return Some(false);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Adds `v == holds` (and implied conjuncts/disjuncts up to `depth`) to `gs`.
+    fn add_cond_guards(&self, mut gs: GuardSet, v: V, holds: bool, depth: u32) -> GuardSet {
+        let V::Inst(i) = v else { return gs };
+        gs = gs.with(i, holds);
+        if depth == 0 {
+            return gs;
+        }
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::And, a, b) if holds && self.int_bits(self.insts[i as usize].ty) == Some(1) => {
+                gs = self.add_cond_guards(gs, a, true, depth - 1);
+                gs = self.add_cond_guards(gs, b, true, depth - 1);
+            }
+            Op::Bin(Bin::Or, a, b) if !holds && self.int_bits(self.insts[i as usize].ty) == Some(1) => {
+                gs = self.add_cond_guards(gs, a, false, depth - 1);
+                gs = self.add_cond_guards(gs, b, false, depth - 1);
+            }
+            Op::Bin(Bin::Xor, a, b) if self.int_bits(self.insts[i as usize].ty) == Some(1) => {
+                if self.int_k(b) == Some((1, 1)) {
+                    gs = self.add_cond_guards(gs, a, !holds, depth - 1);
+                } else if self.int_k(a) == Some((1, 1)) {
+                    gs = self.add_cond_guards(gs, b, !holds, depth - 1);
+                }
+            }
+            Op::Select(c, t, f) if self.int_bits(self.insts[i as usize].ty) == Some(1) => {
+                let kt = self.int_k(t).map(|k| k.1 != 0);
+                let kf = self.int_k(f).map(|k| k.1 != 0);
+                if holds {
+                    if kt == Some(false) {
+                        gs = self.add_cond_guards(gs, c, false, depth - 1);
+                        gs = self.add_cond_guards(gs, f, true, depth - 1);
+                    } else if kf == Some(false) {
+                        gs = self.add_cond_guards(gs, c, true, depth - 1);
+                        gs = self.add_cond_guards(gs, t, true, depth - 1);
+                    } else {
+                        let gt = self.add_cond_guards(GuardSet::TOP, t, true, depth - 1);
+                        let gf = self.add_cond_guards(GuardSet::TOP, f, true, depth - 1);
+                        for &entry in gt.join(gf).slice() {
+                            let (g, pol) = GuardSet::unpack(entry);
+                            gs = gs.with(g, pol);
+                        }
+                    }
+                } else if kt == Some(true) {
+                    gs = self.add_cond_guards(gs, c, false, depth - 1);
+                    gs = self.add_cond_guards(gs, f, false, depth - 1);
+                } else if kf == Some(true) {
+                    gs = self.add_cond_guards(gs, c, true, depth - 1);
+                    gs = self.add_cond_guards(gs, t, false, depth - 1);
+                } else {
+                    let gt = self.add_cond_guards(GuardSet::TOP, t, false, depth - 1);
+                    let gf = self.add_cond_guards(GuardSet::TOP, f, false, depth - 1);
+                    for &entry in gt.join(gf).slice() {
+                        let (g, pol) = GuardSet::unpack(entry);
+                        gs = gs.with(g, pol);
+                    }
+                }
+            }
+            _ => {}
+        }
+        gs
+    }
+
+    /// [`SELECT_SINK`]: backward guard-conjunction dataflow that replaces any `select(c, t, f)`
+    /// (and `i1` `and`/`or`/`xor`) whose condition is fixed at every reachable observation.
+    /// Returns whether any instruction was rewritten.
+    fn sink_selects(&mut self) -> bool {
+        if self.blocks.is_empty() || self.insts.is_empty() {
+            return false;
+        }
+        let effects = self.effects();
+        let tree = self.dominator_tree();
+        if tree.order.is_empty() {
+            return false;
+        }
+        // O(1) dominator queries via DFS entry/exit timestamps on the dominator tree.
+        let nb = self.blocks.len();
+        let mut tin = vec![0u32; nb];
+        let mut tout = vec![0u32; nb];
+        let mut time = 0u32;
+        let mut dfs: Vec<(usize, bool)> = vec![(0, false)];
+        while let Some((b, exit)) = dfs.pop() {
+            if exit {
+                tout[b] = time;
+            } else {
+                time += 1;
+                tin[b] = time;
+                dfs.push((b, true));
+                for &c in tree.children[b].iter().rev() {
+                    dfs.push((c, false));
+                }
+            }
+        }
+        let ni = self.insts.len();
+        let mut block_of = vec![usize::MAX; ni];
+        let mut pos_in_block = vec![0u32; ni];
+        let mut is_phi = vec![false; ni];
+        for &b in &tree.order {
+            for (k, &p) in self.blocks[b].phis.iter().enumerate() {
+                block_of[p as usize] = b;
+                pos_in_block[p as usize] = k as u32;
+                is_phi[p as usize] = true;
+            }
+            for (k, &i) in self.blocks[b].body.iter().enumerate() {
+                block_of[i as usize] = b;
+                pos_in_block[i as usize] = k as u32;
+            }
+        }
+
+        let inst_dom = |g: u32, vi: u32| -> bool {
+            let (bg, bv) = (block_of[g as usize], block_of[vi as usize]);
+            if bg == usize::MAX || bv == usize::MAX {
+                return false;
+            }
+            if bg == bv {
+                !is_phi[vi as usize] && (is_phi[g as usize] || pos_in_block[g as usize] < pos_in_block[vi as usize])
+            } else {
+                tin[bg] != 0 && tin[bg] <= tin[bv] && tout[bv] <= tout[bg]
+            }
+        };
+
+        let mut need = vec![GuardSet::BOTTOM; ni];
+        let mut in_work = vec![false; ni];
+        let mut work: Vec<u32> = Vec::new();
+        let demand = |need: &mut [GuardSet], in_work: &mut [bool], work: &mut Vec<u32>, v: V, incoming: GuardSet| {
+            let V::Inst(vi) = v else { return };
+            let bv = block_of[vi as usize];
+            if bv == usize::MAX {
+                return;
+            }
+            let filtered = if incoming.is_bottom() || incoming.is_top() {
+                incoming
+            } else {
+                let mut out = [0u32; MAX_GUARDS];
+                let mut n = 0usize;
+                for &entry in incoming.slice() {
+                    let (g, _) = GuardSet::unpack(entry);
+                    if inst_dom(g, vi) {
+                        out[n] = entry;
+                        n += 1;
+                    }
+                }
+                GuardSet { guards: out, len: n as u8 }
+            };
+            let next = need[vi as usize].join(filtered);
+            if next != need[vi as usize] {
+                need[vi as usize] = next;
+                if !in_work[vi as usize] {
+                    in_work[vi as usize] = true;
+                    work.push(vi);
+                }
+            }
+        };
+
+        for &b in &tree.order {
+            for &i in &self.blocks[b].body {
+                if self.has_effect(&effects, i) {
+                    demand(&mut need, &mut in_work, &mut work, V::Inst(i), GuardSet::TOP);
+                }
+            }
+            if let Some(Term::CondBr(c, ..)) = self.blocks[b].term {
+                demand(&mut need, &mut in_work, &mut work, c, GuardSet::TOP);
+            }
+        }
+
+        while let Some(i) = work.pop() {
+            in_work[i as usize] = false;
+            let gs = need[i as usize];
+            if gs.is_bottom() {
+                continue;
+            }
+            let ty = self.insts[i as usize].ty;
+            match &self.insts[i as usize].op {
+                Op::Select(c, t, f) => {
+                    if let Some(known) = self.known_under_guards(&gs, *c) {
+                        demand(&mut need, &mut in_work, &mut work, if known { *t } else { *f }, gs);
+                    } else {
+                        demand(&mut need, &mut in_work, &mut work, *c, gs);
+                        let gt = self.add_cond_guards(gs, *c, true, 4);
+                        let gf = self.add_cond_guards(gs, *c, false, 4);
+                        demand(&mut need, &mut in_work, &mut work, *t, gt);
+                        demand(&mut need, &mut in_work, &mut work, *f, gf);
+                    }
+                }
+                Op::Bin(op, a, b) => {
+                    let bits = self.int_bits(ty);
+                    if bits == Some(1) {
+                        match op {
+                            Bin::And => {
+                                let ka = self.known_under_guards(&gs, *a);
+                                let kb = self.known_under_guards(&gs, *b);
+                                if ka == Some(false) || kb == Some(false) {
+                                    // Result is constant false under `gs`.
+                                } else if ka == Some(true) {
+                                    demand(&mut need, &mut in_work, &mut work, *b, gs);
+                                } else if kb == Some(true) {
+                                    demand(&mut need, &mut in_work, &mut work, *a, gs);
+                                } else {
+                                    demand(&mut need, &mut in_work, &mut work, *a, gs);
+                                    demand(&mut need, &mut in_work, &mut work, *b, gs);
+                                }
+                            }
+                            Bin::Or => {
+                                let ka = self.known_under_guards(&gs, *a);
+                                let kb = self.known_under_guards(&gs, *b);
+                                if ka == Some(true) || kb == Some(true) {
+                                    // Result is constant true under `gs`.
+                                } else if ka == Some(false) {
+                                    demand(&mut need, &mut in_work, &mut work, *b, gs);
+                                } else if kb == Some(false) {
+                                    demand(&mut need, &mut in_work, &mut work, *a, gs);
+                                } else {
+                                    demand(&mut need, &mut in_work, &mut work, *a, gs);
+                                    demand(&mut need, &mut in_work, &mut work, *b, gs);
+                                }
+                            }
+                            Bin::Xor => {
+                                let simplified = (self.int_k(*b) == Some((1, 1))
+                                    && self.known_under_guards(&gs, *a).is_some())
+                                    || (self.int_k(*a) == Some((1, 1))
+                                        && self.known_under_guards(&gs, *b).is_some());
+                                if !simplified {
+                                    demand(&mut need, &mut in_work, &mut work, *a, gs);
+                                    demand(&mut need, &mut in_work, &mut work, *b, gs);
+                                }
+                            }
+                            _ => {
+                                demand(&mut need, &mut in_work, &mut work, *a, gs);
+                                demand(&mut need, &mut in_work, &mut work, *b, gs);
+                            }
+                        }
+                    } else if bits.is_some() {
+                        match op {
+                            // Avoid integer division/remainder by zero on inactive lanes.
+                            Bin::UDiv | Bin::SDiv | Bin::URem => {
+                                demand(&mut need, &mut in_work, &mut work, *a, GuardSet::TOP);
+                                demand(&mut need, &mut in_work, &mut work, *b, GuardSet::TOP);
+                            }
+                            // Avoid variable out-of-range shift amounts on inactive lanes.
+                            Bin::Shl | Bin::LShr | Bin::AShr => {
+                                demand(&mut need, &mut in_work, &mut work, *a, gs);
+                                demand(
+                                    &mut need,
+                                    &mut in_work,
+                                    &mut work,
+                                    *b,
+                                    if self.int_k(*b).is_some() { gs } else { GuardSet::TOP },
+                                );
+                            }
+                            _ => {
+                                demand(&mut need, &mut in_work, &mut work, *a, gs);
+                                demand(&mut need, &mut in_work, &mut work, *b, gs);
+                            }
+                        }
+                    } else {
+                        // Float binary ops never trap in DXIL.
+                        demand(&mut need, &mut in_work, &mut work, *a, gs);
+                        demand(&mut need, &mut in_work, &mut work, *b, gs);
+                    }
+                }
+                Op::Cast(_, x) | Op::Extract(x, _) => {
+                    demand(&mut need, &mut in_work, &mut work, *x, gs);
+                }
+                Op::Cmp(_, a, b) => {
+                    demand(&mut need, &mut in_work, &mut work, *a, gs);
+                    demand(&mut need, &mut in_work, &mut work, *b, gs);
+                }
+                Op::Call(f, args) if self.is_pure_lane_math(*f, args) => {
+                    for &a in args {
+                        demand(&mut need, &mut in_work, &mut work, a, gs);
+                    }
+                }
+                Op::Phi(inc) => {
+                    // Only guards whose defining block STRICTLY dominates the Phi's block
+                    // are invariant across any loop/merge arriving at the Phi.
+                    let bp = block_of[i as usize];
+                    let gs_phi = if gs.is_top() {
+                        GuardSet::TOP
+                    } else {
+                        let mut out = [0u32; MAX_GUARDS];
+                        let mut n = 0usize;
+                        for &entry in gs.slice() {
+                            let (g, _) = GuardSet::unpack(entry);
+                            let bg = block_of[g as usize];
+                            if bg != usize::MAX && bg != bp && tin[bg] != 0 && tin[bg] <= tin[bp] && tout[bp] <= tout[bg]
+                            {
+                                out[n] = entry;
+                                n += 1;
+                            }
+                        }
+                        GuardSet { guards: out, len: n as u8 }
+                    };
+                    for &(v, _) in inc {
+                        demand(&mut need, &mut in_work, &mut work, v, gs_phi);
+                    }
+                }
+                op => {
+                    for_each_operand(op, |v| demand(&mut need, &mut in_work, &mut work, v, GuardSet::TOP));
+                }
+            }
+        }
+
+        let (yes, no) = (self.bool(true), self.bool(false));
+        let mut repl: Vec<Option<V>> = vec![None; ni];
+        let mut changed = false;
+        for &b in &tree.order {
+            for &i in &self.blocks[b].body {
+                let gs = need[i as usize];
+                if gs.is_bottom() || gs.is_top() {
+                    continue;
+                }
+                let ty = self.insts[i as usize].ty;
+                let replacement = match self.insts[i as usize].op {
+                    Op::Select(c, t, f) => self.known_under_guards(&gs, c).map(|k| if k { t } else { f }),
+                    Op::Bin(Bin::And, a, b) if self.int_bits(ty) == Some(1) => {
+                        let ka = self.known_under_guards(&gs, a);
+                        let kb = self.known_under_guards(&gs, b);
+                        if ka == Some(false) || kb == Some(false) {
+                            Some(no)
+                        } else if ka == Some(true) {
+                            Some(b)
+                        } else if kb == Some(true) {
+                            Some(a)
+                        } else {
+                            None
+                        }
+                    }
+                    Op::Bin(Bin::Or, a, b) if self.int_bits(ty) == Some(1) => {
+                        let ka = self.known_under_guards(&gs, a);
+                        let kb = self.known_under_guards(&gs, b);
+                        if ka == Some(true) || kb == Some(true) {
+                            Some(yes)
+                        } else if ka == Some(false) {
+                            Some(b)
+                        } else if kb == Some(false) {
+                            Some(a)
+                        } else {
+                            None
+                        }
+                    }
+                    Op::Bin(Bin::Xor, a, b) if self.int_bits(ty) == Some(1) => {
+                        if self.int_k(b) == Some((1, 1)) {
+                            self.known_under_guards(&gs, a).map(|k| if k { no } else { yes })
+                        } else if self.int_k(a) == Some((1, 1)) {
+                            self.known_under_guards(&gs, b).map(|k| if k { no } else { yes })
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(r) = replacement {
+                    repl[i as usize] = Some(r);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return false;
+        }
+        for blk in &mut self.blocks {
+            blk.body.retain(|&i| repl[i as usize].is_none());
+            if let Some(Term::CondBr(c, t, f)) = blk.term {
+                blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+            }
+        }
+        let (blocks, insts) = (&self.blocks, &mut self.insts);
+        for blk in blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+            }
+        }
+        true
+    }
+
     /// See [`Usage`]: over the blocks reached from the entry.
     pub(crate) fn usage(&self) -> Usage {
         let mut u = Usage::default();
@@ -2968,6 +3538,127 @@ mod exact_tests {
             let mut m2 = super::tests::build_random_module(seed);
             m1.optimise(DEFAULT | EXACT);
             m2.optimise(DEFAULT | EXACT);
+            m1.single_latches();
+            m2.single_latches();
+            let (b1, b2) = (m1.write(), m2.write());
+            assert_eq!(b1, b2, "seed {seed}");
+            assert!(b1.starts_with(b"BC\xC0\xDE"));
+        }
+    }
+
+    #[test]
+    fn select_sink_eliminates_guarded_chains_and_respects_barriers() {
+        assert_eq!(DEFAULT & SELECT_SINK, 0);
+        assert_ne!(ALL & SELECT_SINK, 0);
+
+        let count_selects = |m: &Module| -> usize {
+            m.blocks
+                .iter()
+                .flat_map(|blk| &blk.body)
+                .filter(|&&i| matches!(m.insts[i as usize].op, Op::Select(..)))
+                .count()
+        };
+
+        // 1. Chain of guarded arithmetic under `select(g, old, f(select(g, old, x)))`
+        //    plus nested `select(c, false, g)` else-EXEC guard: intermediate selects vanish.
+        let build_chain = || -> Module {
+            let mut s = Shader::new(false);
+            let (b, i32t) = (s.entry, s.t.i32);
+            let f_tid_ty = s.m.func_ty(i32t, vec![i32t, i32t]);
+            let f_tid = s.m.function("dx.op.threadId.i32", f_tid_ty, Some(Attr::ReadNone), false);
+            let f_store_ty = s.m.func_ty(s.t.void, vec![i32t, i32t]);
+            let f_store = s.m.function("dx.op.rawBufferStore.i32", f_store_ty, Some(Attr::NoUnwind), false);
+            let k0 = s.m.i32(0);
+            let k1 = s.m.i32(1);
+            let k5 = s.m.i32(5);
+            let k7 = s.m.i32(7);
+            let tid = s.m.call(b, f_tid, vec![k0, k0]);
+            let old = s.m.call(b, f_tid, vec![k0, k1]);
+            let g = s.m.cmp(b, pred::IUGT, tid, k5);
+            // Nested else-guard `ng = select(c, false, g)` (implies `!c && g` when true).
+            let c = s.m.cmp(b, pred::EQ, tid, k7);
+            let kf = s.m.bool(false);
+            let ng = s.m.select(b, c, kf, g);
+
+            // Step 1..3 under `g`:
+            let a1 = s.m.bin(b, Bin::Add, tid, k1);
+            let s1 = s.m.select(b, g, a1, old);
+            let a2 = s.m.bin(b, Bin::Mul, s1, k5);
+            let s2 = s.m.select(b, g, a2, old);
+            // Step 4 under `ng` (which implies `g == true`!):
+            let a3 = s.m.bin(b, Bin::Add, s2, k7);
+            let s3 = s.m.select(b, ng, a3, old);
+            let _ = s.m.call(b, f_store, vec![k0, s3]);
+            s.m.blocks[b].term = Some(Term::Ret);
+            s.m
+        };
+        {
+            let mut off = build_chain();
+            off.optimise(DEFAULT | EXACT);
+            let mut on = build_chain();
+            on.optimise(DEFAULT | EXACT | SELECT_SINK);
+            // Only `ng` and the final `s3` survive; `s1` and `s2` are completely eliminated.
+            assert_eq!(count_selects(&off), 4);
+            assert_eq!(count_selects(&on), 2);
+        }
+
+        // 2. Safety barriers: `UDiv`, `WaveReadLaneFirst`, and `DerivFineX` must NOT sink
+        //    selects across their operands.
+        let build_barriers = || -> Module {
+            let mut s = Shader::new(false);
+            let (b, i32t, f32t) = (s.entry, s.t.i32, s.t.f32);
+            let f_tid_ty = s.m.func_ty(i32t, vec![i32t, i32t]);
+            let f_tid = s.m.function("dx.op.threadId.i32", f_tid_ty, Some(Attr::ReadNone), false);
+            let f_wave_ty = s.m.func_ty(i32t, vec![i32t, i32t]);
+            let f_wave = s.m.function("dx.op.waveReadLaneFirst.i32", f_wave_ty, Some(Attr::ReadOnly), false);
+            let f_unary_ty = s.m.func_ty(f32t, vec![i32t, f32t]);
+            let f_unary = s.m.function("dx.op.unary.f32", f_unary_ty, Some(Attr::ReadNone), false);
+            let f_store_ty = s.m.func_ty(s.t.void, vec![i32t, i32t]);
+            let f_store = s.m.function("dx.op.rawBufferStore.i32", f_store_ty, Some(Attr::NoUnwind), false);
+            let k0 = s.m.i32(0);
+            let k1 = s.m.i32(1);
+            let k2 = s.m.i32(2);
+            let k85 = s.m.i32(85); // DerivFineX (quad op!)
+            let tid = s.m.call(b, f_tid, vec![k0, k0]);
+            let g = s.m.cmp(b, pred::NE, tid, k0);
+            // Guarded divisor: must NOT be bypassed by UDiv!
+            let safe_div = s.m.select(b, g, tid, k1);
+            let q = s.m.bin(b, Bin::UDiv, k85, safe_div);
+            let q_out = s.m.select(b, g, q, k0);
+            // Guarded wave-read operand: must NOT be bypassed by waveReadLaneFirst!
+            let w_in = s.m.select(b, g, tid, k2);
+            let w = s.m.call(b, f_wave, vec![k0, w_in]);
+            let w_out = s.m.select(b, g, w, k0);
+            // Guarded quad-derivative operand: must NOT be bypassed by DerivFineX!
+            let f_tid_val = s.m.cast(b, Cast::UiToFp, tid, f32t);
+            let f_one = s.m.f32(1.0f32.to_bits());
+            let d_in = s.m.select(b, g, f_tid_val, f_one);
+            let d = s.m.call(b, f_unary, vec![k85, d_in]);
+            let d_i = s.m.cast(b, Cast::Bitcast, d, i32t);
+            let d_out = s.m.select(b, g, d_i, k0);
+
+            let sum1 = s.m.bin(b, Bin::Add, q_out, w_out);
+            let sum2 = s.m.bin(b, Bin::Add, sum1, d_out);
+            let _ = s.m.call(b, f_store, vec![k0, sum2]);
+            s.m.blocks[b].term = Some(Term::Ret);
+            s.m
+        };
+        {
+            let mut off = build_barriers();
+            off.optimise(DEFAULT | EXACT);
+            let mut on = build_barriers();
+            on.optimise(DEFAULT | EXACT | SELECT_SINK);
+            // All 6 selects must stay intact!
+            assert_eq!(count_selects(&off), 6);
+            assert_eq!(count_selects(&on), 6);
+        }
+
+        // 3. Determinism + valid bitcode across random modules.
+        for seed in 0..30u64 {
+            let mut m1 = super::tests::build_random_module(seed);
+            let mut m2 = super::tests::build_random_module(seed);
+            m1.optimise(DEFAULT | EXACT | SELECT_SINK);
+            m2.optimise(DEFAULT | EXACT | SELECT_SINK);
             m1.single_latches();
             m2.single_latches();
             let (b1, b2) = (m1.write(), m2.write());

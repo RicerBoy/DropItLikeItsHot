@@ -254,6 +254,11 @@ pub fn loop_exit() -> bool {
     amd_switch(&ASKED, "LARP_LOOP_EXIT")
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_SELECT_SINK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// `LARP_JOIN_EDGES`: empty edge blocks are left out of the module
 /// ([`bitcode::Module::skip_empty_edges`]), so that a loop whose exits all lead to one join
 /// has one exit block, as DXC's code has, not one empty block per exit, which the AMD
@@ -326,10 +331,11 @@ fn amd_switches_default_on_amd_windows_only() {
 ///   its loops (only with `LARP_DXIL_OPT=1`, whatever the number), 512 more
 ///   constant identities (only when asked: by number, or by `LARP_DXIL_OPT=1`),
 ///   1024 PR #272's exact integer folds (only when asked: by number, or by
-///   `LARP_DXIL_EXACT=1`).
+///   `LARP_DXIL_EXACT=1`), 2048 backward guard-based select elimination
+///   (`LARP_SELECT_SINK=1`).
 ///
 /// `LARP_DXIL_OPT=1` adds 256 and 512 to what `LARP_SHADER_OPT` gives;
-/// `LARP_DXIL_EXACT=1` adds 1024.
+/// `LARP_DXIL_EXACT=1` adds 1024; `LARP_SELECT_SINK=1` adds 2048.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -340,8 +346,19 @@ pub fn shader_opt() -> u32 {
         let asked = parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref());
         // The loop pass moves code where it did not run: an A/B of its own, not in an "every pass" number.
         let asked = if more { asked | bitcode::opt::DXIL_OPT } else { asked & !bitcode::opt::LICM };
-        if dxil_exact_on() { asked | bitcode::opt::EXACT } else { asked }
+        let asked = if dxil_exact_on() { asked | bitcode::opt::EXACT } else { asked };
+        if std::env::var("LARP_SELECT_SINK").is_ok_and(|v| v.trim() == "1") {
+            asked | bitcode::opt::SELECT_SINK
+        } else {
+            asked
+        }
     });
+    #[cfg(test)]
+    let all = match TEST_SELECT_SINK.get() {
+        Some(true) => all | bitcode::opt::SELECT_SINK,
+        Some(false) => all & !bitcode::opt::SELECT_SINK,
+        None => all,
+    };
     // A program [`by_hash`]'s `OPT_PASSES` names: held to its entry's passes too.
     match by_hash::opt_passes_of(by_hash::current_hash()) {
         Some(passes) => all & passes,
