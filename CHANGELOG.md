@@ -1,5 +1,12 @@
 ﻿# larp-dilih changelog
 
+## Experimental PC controls (unreleased)
+- PC Enhanced holds unrelated keys and mouse buttons off until release after a situation change, and connects
+  menu selection and map dragging/zooming to the normal keyboard layout. Cached prompts show a keyboard key only
+  where it stays valid in every situation; otherwise controller pictures remain. Live rebinding falls back to
+  controller pictures until restart. Opt in with `LARP_PC_ENHANCED_INPUT=1`; off by default, with a separate
+  `pc-enhanced-controls.ini`. Phone and inspection detection are still unresolved.
+
 ## 1.3.1 (unreleased)
 - The views' table bookkeeping from 1.3 costs less CPU: a view the game writes again is looked up once (a view
   without a resource was looked up twice), a free entry is found by bits instead of an ordered set, and the pages of

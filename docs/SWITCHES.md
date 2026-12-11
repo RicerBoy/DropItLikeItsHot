@@ -354,7 +354,7 @@ and short taps. Pads are read as before.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `LARP_PC_ENHANCED_INPUT` | off | `1`: selects the compiled **PC Enhanced** preset in the controls.ini stand-in path; uses `pc-enhanced-controls.ini` by default, quarantines unrelated held inputs across contexts and drops pending wheel input at a context change. Cached keyboard prompts use only conflict-free keys valid in every mapping context; otherwise the controller icon remains. After live rebinding, keyboard prompts use controller icons until restart. Fixed/non-live keyboard styles retain controller pictures. Unset or `0` keeps the original input path. Unavailable with `LARP_NATIVE_INPUT=1` or an explicit `LARP_MNK_BINDINGS`. |
+| `LARP_PC_ENHANCED_INPUT` | off | `1`: selects the compiled **PC Enhanced** preset in the controls.ini stand-in path; uses `pc-enhanced-controls.ini` by default, quarantines unrelated held inputs across contexts and drops pending wheel input at a context change. Connects existing menu hover/click and map drag/zoom hooks to the controls.ini path; mouse inputs pass through its bindings. Cached keyboard prompts use only conflict-free keys valid in every mapping context; otherwise the controller icon remains. After live rebinding, keyboard prompts use controller icons until restart. Fixed/non-live keyboard styles retain controller pictures. Unset or `0` keeps the original input path. Unavailable with `LARP_NATIVE_INPUT=1` or an explicit `LARP_MNK_BINDINGS`. |
 
 `LARP_CONTROLS_INI` still explicitly overrides the profile's file, including where F10 writes. To preserve an existing
 custom file, leave it unset or point it to a separate experimental copy. The isolated deployment wrapper selects the

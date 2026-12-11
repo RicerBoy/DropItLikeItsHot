@@ -839,6 +839,23 @@ pub(super) fn handle_window_message(
         set_capture(hwnd, false, "a pad is in use");
         RESUME.store(true, Ordering::Relaxed);
     }
+    // PC Enhanced connects the existing menu/map pointer hooks to controls.ini too. This
+    // happens after device handback, before capture resumes. No raw look or gameplay wheel
+    // message is routed while the menu owns the pointer.
+    if binds::pc_enhanced() {
+        let ui = crate::mouselook::ui_mode();
+        if ui != super::menumouse::UiMode::None && !pad_used && !super::f10_open() {
+            set_capture(hwnd, false, "PC Enhanced menu mouse");
+            RESUME.store(true, Ordering::Relaxed);
+            if message == wm::WM_SETCURSOR && (lparam as u16) == wm::HTCLIENT as u16 {
+                // SAFETY: system cursor on this window's message thread.
+                unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
+                return true;
+            }
+            return super::menumouse::window_message(ui, hwnd, message, wparam, lparam);
+        }
+    }
+
     // Back from a focus loss or a pad: the mouse moving in the window takes it again (a click is
     // left to the window: it would shoot).
     if stays && !CAPTURED.load(Ordering::Relaxed) && matches!(message, wm::WM_INPUT | wm::WM_MOUSEMOVE) {
@@ -1027,12 +1044,33 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     static STATE_REV: AtomicU64 = AtomicU64::new(0);
     let cfg = load_config();
     let rev = config_rev();
-    let mb = if CAPTURED.load(Ordering::Relaxed) {
+    let mut mb = if CAPTURED.load(Ordering::Relaxed) {
         release_buttons_let_go();
         MOUSE_BUTTONS.load(Ordering::Relaxed)
     } else {
         0
     };
+    let mut menu_mouse = super::pcmouse::Sample::default();
+    let mut menu_mode = super::menumouse::UiMode::None;
+    if cfg.enhanced {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        static POINTER: std::sync::Mutex<super::pcmouse::State> = std::sync::Mutex::new(super::pcmouse::State::new());
+        let window = FRONT_WINDOW.load(Ordering::Relaxed);
+        // SAFETY: read-only OS queries. Mouse input is ignored outside our focused window.
+        let foreground = window != 0 && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } as usize == window;
+        let physical = if foreground && !super::f10_open() {
+            [1u8, 2, 4, 5, 6].into_iter()
+                .filter(|&vk| unsafe { GetAsyncKeyState(vk.into()) } < 0)
+                .fold(0u32, |bits, vk| bits | (1 << vk))
+        } else { 0 };
+        if foreground && !super::HOST_PAD_USED.load(Ordering::Relaxed) {
+            menu_mode = crate::mouselook::ui_mode();
+        }
+        menu_mouse = POINTER.lock().unwrap_or_else(|e| e.into_inner()).sample(menu_mode, physical);
+        let buttons = [1u8, 2, 4, 5, 6].into_iter().filter(|vk| menu_mouse.buttons & (1 << vk) != 0)
+            .filter_map(mouse_bit).fold(0, |bits, bit| bits | bit);
+        mb = if menu_mode != super::menumouse::UiMode::None { buttons } else { mb & buttons };
+    }
     let wheel = WHEEL_STEPS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1045,10 +1083,13 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         _ => [vk; 3],
     };
     let held = |vk: u8| match mouse_bit(vk) {
+        _ if menu_mode != super::menumouse::UiMode::None && vk == binds::WHEEL_UP => menu_mouse.wheel > 0,
+        _ if menu_mode != super::menumouse::UiMode::None && vk == binds::WHEEL_DOWN => menu_mouse.wheel < 0,
         Some(bit) => mb & bit != 0,
         None => keys.iter().any(|k| sides(vk).contains(&k.virtual_key)),
     };
-    let notch = |vk: u8| (vk == binds::WHEEL_UP && wheel > 0) || (vk == binds::WHEEL_DOWN && wheel < 0);
+    let notch = |vk: u8| menu_mode == super::menumouse::UiMode::None
+        && ((vk == binds::WHEEL_UP && wheel > 0) || (vk == binds::WHEEL_DOWN && wheel < 0));
     let pressed = {
         let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
         if STATE_REV.swap(rev, Ordering::Relaxed) != rev {
@@ -1069,8 +1110,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         state.step(&cfg, ctx, held, notch, std::time::Instant::now())
     };
 
-    let dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
-    let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
+    let mut dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
+    let mut dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
+    if menu_mode != super::menumouse::UiMode::None { dx = 0.0; dy = 0.0; }
     let sens = (sens(0) * look_scale()).max(0.05);
     // Raw mouse counts per poll to [-1, 1] stick deflection.
     let scale = 0.045 * sens * cfg.stick_speed;
@@ -1092,8 +1134,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
     let pad = PadState {
         buttons: pressed.buttons,
-        left_trigger: pressed.left_trigger,
-        right_trigger: pressed.right_trigger,
+        // Map zoom without the native zoom hook is the existing trigger fallback.
+        left_trigger: pressed.left_trigger.max(menu_mouse.zoom[0]),
+        right_trigger: pressed.right_trigger.max(menu_mouse.zoom[1]),
         left_x: pressed.left[0],
         left_y: pressed.left[1],
         right_x: rx,

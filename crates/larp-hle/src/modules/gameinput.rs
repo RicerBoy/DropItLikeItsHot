@@ -36,6 +36,7 @@ pub(crate) use binds::rebind;
 mod kbmwatch;
 pub(crate) use kbmwatch::raw_registered;
 pub(crate) mod menumouse;
+mod pcmouse;
 pub(crate) mod mnk;
 mod mouse;
 mod padcursor;
