@@ -87,6 +87,11 @@ outside this milestone. No rendering, shader translator or pipeline-cache source
   is retained by the deployment script for rollback; current save/settings data were backed up first.
 - The official installation was not overwritten. No shader-translator or pipeline-cache source changed.
   Launcher code was not modified; launcher tests were not required.
-- This build has not been gameplay-validated. The player's screenshots/feedback document the preceding
-  build. The wheel's subjective feel, Photo Studio gesture and header artwork, real F10 interaction,
-  and physical-controller handoff still require the manual checks above. The game was left closed.
+- At deployment the new build had not yet been gameplay-validated; the supplied screenshots documented
+  the preceding build. After testing the deployed follow-up, the owner reported that everything was
+  working well and there was no noticeable performance drop (2026-12-11). This is qualitative gameplay
+  feedback on one machine, not a controlled performance benchmark or an itemized sign-off for every
+  checklist case. A complete on/off comparison, physical Xbox/PlayStation handoff matrix and additional
+  photo-header checks are still useful for maintainer validation. No post-fix screenshots are included.
+- Test machine reported by the owner: Windows 11, Ryzen 5 5600, RTX 4060 8 GB, 32 GB RAM; larp-dilih 1.3.2
+  and the existing build-checked title input hooks. New behavior remains opt-in.
