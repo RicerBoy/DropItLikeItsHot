@@ -322,9 +322,10 @@ page then shows only that mode's options. With Keyboard & Mouse a controller sti
 ### Keyboard and mouse
 
 The experimental **PC Enhanced** preset is available with `LARP_PC_ENHANCED_INPUT=1` (off by default).
-It isolates held inputs at context changes and uses conservative prompt fallbacks. It is an initial controls milestone;
-phone/inspection detection and fully dynamic keyboard prompts are still unresolved. See the
-[audit and validation guide](docs/experiments/pc-enhanced-input.md) before using it.
+It isolates held inputs at context changes and supports menu/map mouse interaction. Live keyboard labels follow
+the active context and F10 rebinding without a restart; physical controllers keep their own symbols. Phone and
+inspection detection remain unresolved. See the [live prompt guide](docs/experiments/live-context-prompts.md) and
+[context checklist](docs/experiments/pc-enhanced-input.md).
 
 
 

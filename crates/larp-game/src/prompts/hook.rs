@@ -147,17 +147,17 @@ fn mode() -> Mode {
 /// The look `mode` picks now: the fixed style, or in [`Mode::Auto`] key caps after the
 /// keyboard and mouse, else the pad's pictures (`None`: the title's own Xbox pictures).
 fn picked(mode: Mode) -> Option<Style> {
-    let caps = super::keyboard_caps_allowed(
-        super::SAFE_KEYCAPS.load(Ordering::Relaxed),
-        super::KEYCAPS_CURRENT.load(Ordering::Relaxed),
-        LIVE.load(Ordering::Relaxed),
-    );
-    match mode {
-        Mode::Fixed(Style::KeyCaps) if !caps => None,
+    picked_for(mode, larp_core::pad::keyboard_last(), larp_core::pad::pad_last_playstation(),
+        LIVE.load(Ordering::Acquire), super::keyboard::enabled())
+}
+
+fn picked_for(mode: Mode, keyboard: bool, pad: Option<bool>, live: bool, dynamic: bool) -> Option<Style> {
+    let picked = match mode {
         Mode::Fixed(style) => Some(style),
-        Mode::Auto { .. } if larp_core::pad::keyboard_last() => caps.then_some(Style::KeyCaps),
-        Mode::Auto { pad } => auto_pad_style(larp_core::pad::pad_last_playstation(), pad),
-    }
+        Mode::Auto { .. } if keyboard => Some(Style::KeyCaps),
+        Mode::Auto { pad: start } => auto_pad_style(pad, start),
+    };
+    if dynamic && picked == Some(Style::KeyCaps) && !live { None } else { picked }
 }
 
 /// Whether the live icons are served: set once the class lookup hook is placed
@@ -271,8 +271,19 @@ pub unsafe fn install(
     offsets: HookOffsets,
     style: Style,
 ) -> Result<(), Refused> {
+    let mode = keyboard_mode(Mode::Fixed(style), super::keyboard::enabled());
     // SAFETY: forwarded.
-    unsafe { place(image, offsets, Mode::Fixed(style)) }
+    unsafe { place(image, offsets, mode) }?;
+    let live = std::env::var("LARP_PROMPTS_LIVE").map_or(true, |v| !matches!(v.trim(), "0" | "off"));
+    if class_lookup_wanted(mode, live) {
+        // SAFETY: same checked build and lookup entry as automatic device prompts.
+        unsafe { place_class_lookup(image, offsets) };
+    }
+    Ok(())
+}
+
+fn keyboard_mode(mode: Mode, dynamic: bool) -> Mode {
+    if dynamic && mode == Mode::Fixed(Style::KeyCaps) { Mode::Auto { pad: None } } else { mode }
 }
 
 /// [`install`], with the icons following the input used last: key caps
@@ -542,7 +553,10 @@ unsafe fn keep(memory: &InMemory) {
         Mode::Fixed(style) => style,
         Mode::Auto { .. } => Style::KeyCaps,
     };
-    let icons = original.filter(|o| redrawn(o.clone(), probe, set_for(probe)).is_some());
+    let icons = original.filter(|o| {
+        if super::keyboard::enabled() { super::read_icons(o).is_ok() }
+        else { redrawn(o.clone(), probe, set_for(probe)).is_some() }
+    });
     let mut kept = kept();
     kept.stored.retain(|stored| stored.tag != memory.tag);
     let Some(original) = icons else {
@@ -661,17 +675,20 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
 /// key-cap look is ours, drawn for the keyboard's situation now with the keys bound there
 /// ([`set_for`]). `None` where [`served`] without the switch would answer the title's own.
 fn live_copy(original: Box<[u8]>, picked: Option<Style>) -> Option<&'static [u8]> {
-    let (set, keys) = set_for(Style::KeyCaps);
-    let caps = redrawn(original.clone(), Style::KeyCaps, (set, keys.clone()));
+    let dynamic = super::keyboard::enabled();
+    let (set, keys) = if dynamic { (usize::MAX, None) } else { set_for(Style::KeyCaps) };
+    let caps = if dynamic { None } else { redrawn(original.clone(), Style::KeyCaps, (set, keys.clone())) };
     let symbols = redrawn(original.clone(), Style::PlayStation, set_for(Style::PlayStation));
     let mut looks: Vec<(Option<Style>, &'static [u8])> = vec![(None, own_movie(&original))];
     looks.extend(caps.map(|movie| (Some(Style::KeyCaps), movie)));
     looks.extend(symbols.map(|movie| (Some(Style::PlayStation), movie)));
-    if looks.len() < 2 {
+    if looks.len() < 2 && !dynamic {
         // Nothing drawn: no other look to switch to.
         return None;
     }
-    let &(base, base_movie) = looks.iter().find(|(style, _)| *style == picked).unwrap_or(&looks[0]);
+    let &(base, base_movie) = if dynamic { &looks[0] } else {
+        looks.iter().find(|(style, _)| *style == picked).unwrap_or(&looks[0])
+    };
     // As without the switch when the copy cannot be made: the look picked, or the title's own.
     combined(&original, base, (set, keys), base_movie, &looks).or(base.map(|_| base_movie))
 }
@@ -704,7 +721,14 @@ fn combined(
             return None;
         }
     }
-    let Ok((movie, exported)) = with_alternates(base_movie, looks) else {
+    let fonts = OnceCell::new();
+    let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
+    let made = if super::keyboard::enabled() {
+        super::with_live_keyboard(base_movie, looks, &glyph)
+    } else {
+        with_alternates(base_movie, looks).map(|(movie, exported)| (movie, exported, Vec::new()))
+    };
+    let Ok((movie, exported, available)) = made else {
         warn_once(Warning::NoAlternates);
         return None;
     };
@@ -716,6 +740,10 @@ fn combined(
     kept.combined.push(Combined { original: original.into(), base, set, keys, movie });
     drop(kept);
     note_exported(&exported);
+    super::keyboard::note_available(&available);
+    if super::keyboard::enabled() {
+        tracing::info!(bytes = movie.len(), key_caps = available.len(), "PC Enhanced: live keyboard icon bank served; labels follow active context and binding revision");
+    }
     tracing::info!(
         bytes = movie.len(),
         set,
@@ -765,6 +793,7 @@ fn live_names() -> &'static [Box<[u8]>] {
 
 /// The class to look up in place of `name`, with the look picked now ([`picked`]).
 fn redirected(name: &[u8]) -> Option<&'static [u8]> {
+    if let Some(class) = super::keyboard::probe_class(name) { return Some(class); }
     redirected_for(name, picked(mode()))
 }
 
@@ -830,6 +859,13 @@ unsafe extern "system" fn class_lookup(vm: usize, domain: usize, out: *mut u32, 
         if unsafe { holds_object(out) } {
             return;
         }
+    }
+    if let Some(fallback) = asked.and_then(super::keyboard::probe_fallback) {
+        // A bank class missing from this domain must not turn the private probe into an
+        // undefined class. The title always knows its own original icon class.
+        // SAFETY: original function and a process-lifetime class name, same arguments.
+        unsafe { original(vm, domain, out, fallback.as_ptr(), fallback.len() as u32) };
+        return;
     }
     // SAFETY: the title's own call.
     unsafe { original(vm, domain, out, name, len) }
@@ -1186,5 +1222,31 @@ mod tests {
             assert!(!holds_object(value(0, OUR_CLASS).as_ptr()));
             assert!(!holds_object(value(VALUE_OBJECT | 0x20, 0).as_ptr()));
         }
+    }
+}
+
+
+#[cfg(test)]
+mod live_keyboard_mode_tests {
+    use super::*;
+
+    #[test]
+    fn enhanced_saved_keyboard_style_installs_the_live_lookup_and_tracks_real_pads() {
+        let mode = keyboard_mode(Mode::Fixed(Style::KeyCaps), true);
+        assert!(class_lookup_wanted(mode, true));
+        assert_eq!(picked_for(mode, true, None, true, true), Some(Style::KeyCaps));
+        assert_eq!(picked_for(mode, false, Some(false), true, true), None);
+        assert_eq!(picked_for(mode, false, Some(true), true, true), Some(Style::PlayStation));
+        assert_eq!(picked_for(mode, true, None, false, true), None, "refused hook stays safe");
+    }
+
+    #[test]
+    fn original_fixed_and_auto_styles_are_unchanged_without_the_feature() {
+        let fixed = keyboard_mode(Mode::Fixed(Style::KeyCaps), false);
+        assert_eq!(fixed, Mode::Fixed(Style::KeyCaps));
+        assert!(!class_lookup_wanted(fixed, true));
+        assert_eq!(picked_for(fixed, true, None, false, false), Some(Style::KeyCaps));
+        assert_eq!(keyboard_mode(Mode::Fixed(Style::PlayStation), true), Mode::Fixed(Style::PlayStation));
+        assert_eq!(picked_for(Mode::Auto { pad: None }, false, Some(true), true, false), Some(Style::PlayStation));
     }
 }

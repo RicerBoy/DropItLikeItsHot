@@ -354,16 +354,21 @@ and short taps. Pads are read as before.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `LARP_PC_ENHANCED_INPUT` | off | `1`: selects the compiled **PC Enhanced** preset in the controls.ini stand-in path; uses `pc-enhanced-controls.ini` by default, quarantines unrelated held inputs across contexts and drops pending wheel input at a context change. Connects existing menu hover/click and map drag/zoom hooks to the controls.ini path; mouse inputs pass through its bindings. Cached keyboard prompts use only conflict-free keys valid in every mapping context; otherwise the controller icon remains. After live rebinding, keyboard prompts use controller icons until restart. Fixed/non-live keyboard styles retain controller pictures. Unset or `0` keeps the original input path. Unavailable with `LARP_NATIVE_INPUT=1` or an explicit `LARP_MNK_BINDINGS`. |
+| `LARP_PC_ENHANCED_INPUT` | off | `1`: selects **PC Enhanced** and its separate `pc-enhanced-controls.ini`; preserves held-input quarantine and menu/map mouse support. With the validated live prompt hook, keyboard caps follow the active mapping context and F10 binding revision immediately. Uses a prebuilt key/mouse/wheel/modifier bank, without asset reloads. A physical Xbox/PlayStation controller keeps its own symbols. Unknown contexts, conflicting/unbound inputs and unsupported compound icons retain artwork. Unset or `0` keeps original controls. Unavailable with `LARP_NATIVE_INPUT=1` or explicit `LARP_MNK_BINDINGS`. |
 
 `LARP_CONTROLS_INI` still explicitly overrides the profile's file, including where F10 writes. To preserve an existing
 custom file, leave it unset or point it to a separate experimental copy. The isolated deployment wrapper selects the
 separate experimental file automatically. Use the standalone launcher's Advanced > Further switches to opt in; its
 original presets, controller mode and ViceLauncher remain available. F10 resets use the selected compiled preset.
 
-This milestone does not detect phone, books/inspection, swimming or parachuting automatically and does not separate
-interact/vehicle-entry or melee/reload native actions. Modifier and timing information cannot yet reach cached icon
-labels. [Audit, context evidence and limitations](experiments/pc-enhanced-input.md).
+The experimental wrapper explicitly sets `LARP_PROMPTS=auto` and `LARP_PROMPTS_LIVE=1`, overriding an inherited
+saved `button_prompts=keys` without editing settings. Enhanced forced-keyboard startup also uses the live hook and
+tracks a physical controller. Explicit fixed Xbox/PlayStation styles and original controls keep their behavior.
+If the checked live lookup hook is refused or disabled, Enhanced keeps controller pictures and logs the refusal.
+Phone, books/inspection, swimming and parachuting still lack distinct detectors; interact/vehicle-entry and
+melee/reload still share controller actions. Chords whose modifier already activates a different action are not
+advertised as unambiguous primary caps. Mixed compound stick icons retain artwork.
+[Live prompt design, evidence and validation](experiments/live-context-prompts.md).
 
 ## Keyboard and mouse without bindings.ini
 

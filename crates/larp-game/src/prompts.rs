@@ -12,10 +12,12 @@
 //! title's animated prompts keep their own pictures. With `LARP_PROMPTS_LIVE`
 //! (on by default since 1.3.1; `=0` off) the served icon movie carries every look ([`with_alternates`])
 //! and prompts already on screen, the HUD's too, follow the device used last
-//! (after larpcity/larp #3135, callmejaf).
+//! (after larpcity/larp #3135, callmejaf). PC Enhanced adds [`keyboard`]: a dynamic
+//! keyboard child reads the current context/binding provider, including F10 changes,
+//! using a bounded key-cap bank. It does not cache a context in that child.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use larp_core::pad::{
@@ -32,6 +34,7 @@ mod font;
 #[cfg(windows)]
 pub mod hook;
 mod playstation;
+pub mod keyboard;
 
 /// What the icon movie's button pictures become.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,7 +188,7 @@ pub(crate) struct Glyph {
 /// for the mouse and keyboard bindings ([`use_bound_keys`]); the stand-in
 /// pad binds none of them.
 fn key_label(virtual_key: u8) -> Option<&'static str> {
-    key_label_for(virtual_key, SAFE_KEYCAPS.load(Ordering::Relaxed))
+    key_label_for(virtual_key, keyboard::enabled())
 }
 
 fn key_label_for(virtual_key: u8, enhanced: bool) -> Option<&'static str> {
@@ -323,12 +326,7 @@ pub fn use_bound_keys(keys: Vec<Vec<(PadControl, Vec<u8>)>>) -> bool {
 /// drawn with the old keys is not served again. `false` when the prompts were given
 /// no bound keys at the start (they show the stand-in pad's, or none).
 pub fn replace_bound_keys(keys: Vec<Vec<(PadControl, Vec<u8>)>>) -> bool {
-    let replaced = BOUND_KEYS.replace(keys);
-    if replaced && SAFE_KEYCAPS.load(Ordering::Relaxed) {
-        KEYCAPS_CURRENT.store(false, Ordering::Relaxed);
-        tracing::info!("PC Enhanced: bindings changed; cached keyboard prompts use controller icons until restart");
-    }
-    replaced
+    BOUND_KEYS.replace(keys)
 }
 
 /// The situation the keyboard is in now: key caps drawn from now on show its keys.
@@ -840,6 +838,19 @@ pub(crate) fn with_alternates(
     base: &[u8],
     looks: &[(Option<Style>, &[u8])],
 ) -> Result<(Vec<u8>, Vec<Exported>), Refusal> {
+    combine_icons(base, looks, None).map(|(movie, exported, _)| (movie, exported))
+}
+
+pub(crate) fn with_live_keyboard(
+    base: &[u8], looks: &[(Option<Style>, &[u8])], glyph: &dyn Fn(char) -> Option<Glyph>,
+) -> Result<(Vec<u8>, Vec<Exported>, Vec<keyboard::Key>), Refusal> {
+    let bank = keyboard::Bank::new(base, glyph)?;
+    combine_icons(base, looks, Some(&bank))
+}
+
+fn combine_icons(
+    base: &[u8], looks: &[(Option<Style>, &[u8])], bank: Option<&keyboard::Bank>,
+) -> Result<(Vec<u8>, Vec<Exported>, Vec<keyboard::Key>), Refusal> {
     let movie = Movie::parse(base).ok_or(Refusal::NotIconMovie)?;
     let read: Vec<(Option<Style>, Icons)> = looks
         .iter()
@@ -868,6 +879,15 @@ pub(crate) fn with_alternates(
         }
         exported.push(Exported { style: *style, numbers });
     }
+    let bank_movies = match bank {
+        Some(bank) => bank.movies().ok_or(Refusal::Unreadable)?,
+        None => Vec::new(),
+    };
+    if let Some(bank) = bank {
+        for (key, movie) in &bank_movies {
+            copies.push(gfx::SpriteCopy { from: movie, sprite: bank.sprite, class: key.class().ok_or(Refusal::Unreadable)?.to_vec() });
+        }
+    }
     if copies.is_empty() {
         return Err(Refusal::NothingDrawn);
     }
@@ -886,6 +906,7 @@ pub(crate) fn with_alternates(
                 .find(|look| look.numbers & (1 << number) != 0)
                 .and_then(|look| look.style);
             let class = |style: Option<Style>| {
+                if bank.is_some() && style == Some(Style::KeyCaps) { return keyboard::dynamic_class(number); }
                 let has = exported
                     .iter()
                     .any(|look| look.style == style && look.numbers & (1 << number) != 0);
@@ -894,10 +915,14 @@ pub(crate) fn with_alternates(
             (number, LOOKS.map(class))
         })
         .collect();
+    if bank.is_some() {
+        keyboard::classes(&mut abc, &live.iter().map(|(n, _)| *n).collect::<Vec<_>>()).ok_or(Refusal::Unreadable)?;
+        exported.push(Exported { style: Some(Style::KeyCaps), numbers: any });
+    }
     live_classes(&mut abc, &live).ok_or(Refusal::Unreadable)?;
     let abc = abc.do_abc().ok_or(Refusal::Unreadable)?;
     let combined = movie.with_sprite_copies(&copies, &abc).ok_or(Refusal::Unreadable)?;
-    Ok((combined, exported))
+    Ok((combined, exported, bank_movies.iter().map(|(key, _)| *key).collect()))
 }
 
 /// Hand-built movies for the tests of this module and of [`hook`].
@@ -1615,60 +1640,14 @@ mod tests {
 }
 
 
-/// A single cacheable key list: only keys that perform the same control in every context.
-/// Missing or conflicting bindings leave the original controller picture in place.
-pub fn context_safe_keys(lists: Vec<Vec<(PadControl, Vec<u8>)>>) -> Vec<Vec<(PadControl, Vec<u8>)>> {
-    let Some(first) = lists.first() else { return Vec::new() };
-    vec![first.iter().map(|(control, keys)| {
-        let common = keys.iter().copied().filter(|key| lists.iter().all(|list|
-            list.iter().any(|(c, ks)| c == control && ks.contains(key)))).collect();
-        (*control, common)
-    }).collect()]
-}
-
-static SAFE_KEYCAPS: AtomicBool = AtomicBool::new(false);
-static KEYCAPS_CURRENT: AtomicBool = AtomicBool::new(true);
-
-/// Opt-in policy, called before the initial bound keys are installed.
-pub fn require_context_safe_keys() {
-    if !SAFE_KEYCAPS.swap(true, Ordering::Relaxed) {
-        tracing::info!("PC Enhanced: cached keycaps show only context-invariant keys; forced/non-live keycaps keep controller icons; live rebinding uses controller icons until restart");
-    }
-}
-
-fn keyboard_caps_allowed(safe: bool, current: bool, live: bool) -> bool {
-    !safe || (current && live)
-}
-
 #[cfg(test)]
 mod pc_enhanced_prompt_tests {
-    use super::*;
-
-    #[test]
-    fn pc_enhanced_cached_labels_use_only_context_invariant_bindings() {
-        use PadControl as C;
-        let lists = vec![
-            vec![(C::Y, vec![b'E', b'F']), (C::B, vec![0x1B, 0x08])],
-            vec![(C::Y, vec![b'Q', b'F']), (C::B, vec![0x08])],
-        ];
-        let common = context_safe_keys(lists);
-        assert_eq!(common, vec![vec![(C::Y, vec![b'F']), (C::B, vec![0x08])]]);
-        assert_eq!(context_safe_keys(vec![vec![(C::Y, vec![b'E'])], vec![]]), vec![vec![(C::Y, vec![])]]);
-    }
-
+    use super::key_label_for;
     #[test]
     fn pc_enhanced_wheel_labels_name_the_actual_direction() {
         assert_eq!(key_label_for(0x0E, true), Some("Wheel+"));
         assert_eq!(key_label_for(0x0F, true), Some("Wheel-"));
         assert_eq!(key_label_for(0x0E, false), None);
         assert_eq!(key_label_for(0x0F, false), None);
-    }
-
-    #[test]
-    fn pc_enhanced_stale_or_nonlive_keyboard_prompts_fall_back() {
-        assert!(keyboard_caps_allowed(false, false, false));
-        assert!(keyboard_caps_allowed(true, true, true));
-        assert!(!keyboard_caps_allowed(true, false, true));
-        assert!(!keyboard_caps_allowed(true, true, false));
     }
 }

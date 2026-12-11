@@ -821,12 +821,19 @@ const SETTINGS: &[&str] = &[
 ];
 
 impl Binds {
+    pub(super) fn prompt_inputs_in(&self, ctx: Ctx, out: Out) -> Vec<Key> {
+        self.inputs_in(ctx, out).into_iter().filter(|key| {
+            !matches!(key.vk, 0x70 | 0x71 | 0x76 | 0x78 | 0x79)
+                && !self.list.iter().any(|b| b.out != out && {
+                    let other = self.inputs_in(ctx, b.out);
+                    other.contains(key) || (key.with != 0 && other.contains(&Key { vk: key.with, with: 0 }))
+                })
+        }).collect()
+    }
+
     /// Labels cannot advertise a key that simultaneously dispatches another pad control.
     pub(super) fn prompt_keys_in(&self, ctx: Ctx, out: Out) -> Vec<u8> {
-        self.keys_in(ctx, out).into_iter().filter(|&vk| {
-            !matches!(vk, 0x70 | 0x71 | 0x76 | 0x78 | 0x79)
-                && !self.list.iter().any(|b| b.out != out && self.keys_in(ctx, b.out).contains(&vk))
-        }).collect()
+        self.prompt_inputs_in(ctx, out).into_iter().filter(|k| k.with == 0).map(|k| k.vk).collect()
     }
 
     /// The keymap's bindings, with `controls.ini`'s text `custom` over them (`""`:
@@ -849,7 +856,7 @@ impl Binds {
         Self::parse_profile(custom, false)
     }
 
-    fn parse_profile(custom: &str, enhanced: bool) -> (Binds, Vec<String>) {
+    pub(super) fn parse_profile(custom: &str, enhanced: bool) -> (Binds, Vec<String>) {
         let mut problems = Vec::new();
         let defaults = sections(if enhanced { PC_ENHANCED } else { KEYMAP });
         let user = sections(custom);
@@ -1061,14 +1068,18 @@ impl Binds {
     /// sections first first, in the actions' order; a key an earlier section binds is not
     /// a later one's.
     pub(super) fn keys_in(&self, ctx: Ctx, out: Out) -> Vec<u8> {
+        self.inputs_in(ctx, out).into_iter().filter(|k| k.with == 0).map(|k| k.vk).collect()
+    }
+
+    fn inputs_in(&self, ctx: Ctx, out: Out) -> Vec<Key> {
         let layers = ctx.layers();
         let mut keys = Vec::new();
         for (i, &layer) in layers.iter().enumerate() {
             let earlier = |k: &Key| self.list.iter().any(|o| layers[..i].contains(&o.ctx) && o.keys.contains(k));
             for bind in self.list.iter().filter(|b| b.ctx == layer && b.out == out) {
-                for k in bind.keys.iter().filter(|k| k.with == 0 && !earlier(k)) {
-                    if !keys.contains(&k.vk) {
-                        keys.push(k.vk);
+                for k in bind.keys.iter().filter(|k| !earlier(k)) {
+                    if !keys.contains(k) {
+                        keys.push(*k);
                     }
                 }
             }
@@ -2164,4 +2175,31 @@ mod pc_enhanced_tests {
         assert_eq!(step(&mut s, &b, Ctx::Foot, b"G", now + Duration::from_millis(600)).buttons, B);
         assert_eq!(step(&mut s, &b, Ctx::Foot, &[], now + Duration::from_millis(650)).buttons, 0);
     }
+}
+
+#[cfg(test)]
+mod live_prompt_binding_tests {
+    use super::*;
+
+    #[test]
+    fn live_prompt_candidates_keep_modifiers_and_match_actual_menu_dispatch() {
+        let b = Binds::from_text("[menu]\nselect = G | held\nback = Shift+E | held\nls_click = | held\n");
+        assert_eq!(b.prompt_inputs_in(Ctx::Menu, P(B))[0], Key { vk: b'E', with: 0x10 });
+        let p = State::new().step(&b, Ctx::Menu, |k| k == b'E' || k == 0x10, |_| false, Instant::now());
+        assert_eq!(p.buttons, B);
+        assert_eq!(b.prompt_inputs_in(Ctx::Menu, P(A))[0], Key { vk: b'G', with: 0 });
+        let p = State::new().step(&b, Ctx::Menu, |k| k == b'G', |_| false, Instant::now());
+        assert_eq!(p.buttons, A);
+    }
+
+    #[test]
+    fn enhanced_existing_wheel_cancel_does_not_also_activate_alternate_use() {
+        let (b, bad) = Binds::parse_profile("[tab_menu]\nwear_other = C | held\nback = Mouse2, Esc, Backspace | held\n", true);
+        assert!(bad.is_empty(), "{bad:?}");
+        let pressed = State::new().step(&b, Ctx::TabMenu, |vk| vk == 2, |_| false, Instant::now());
+        assert_eq!(pressed.buttons, B);
+        assert_eq!(pressed.left_trigger, 0.0, "cancel cannot also use an item");
+        assert_eq!(b.prompt_inputs_in(Ctx::TabMenu, P(B))[0], Key { vk: 2, with: 0 });
+    }
+
 }

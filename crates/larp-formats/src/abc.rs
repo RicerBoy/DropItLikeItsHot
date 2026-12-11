@@ -113,6 +113,14 @@ impl Code {
     pub fn strictequals(self) -> Self {
         self.op(0xAC)
     }
+    /// Signed 24-bit byte offset from the next instruction.
+    pub fn if_strict_eq(mut self, offset: i32) -> Option<Self> {
+        if !(-0x800000..=0x7FFFFF).contains(&offset) { return None; }
+        self.0.push(0x19);
+        self.0.extend_from_slice(&offset.to_le_bytes()[..3]);
+        Some(self)
+    }
+
     #[must_use]
     pub fn returnvoid(self) -> Self {
         self.op(0x47)
@@ -484,5 +492,18 @@ mod tests {
         let code = &body[script + 5..];
         assert!(code.iter().filter(|&&op| op == 0x30).count() >= 8);
         assert!(at(&[0x1D; 7]).is_some());
+    }
+}
+
+#[cfg(test)]
+mod branch_tests {
+    use super::Code;
+
+    #[test]
+    fn live_icon_branch_encodes_signed_offsets_and_refuses_overflow() {
+        assert_eq!(Code::new().if_strict_eq(0x123456).unwrap().0, vec![0x19, 0x56, 0x34, 0x12]);
+        assert_eq!(Code::new().if_strict_eq(-2).unwrap().0, vec![0x19, 0xFE, 0xFF, 0xFF]);
+        assert!(Code::new().if_strict_eq(0x800000).is_none());
+        assert!(Code::new().if_strict_eq(-0x800001).is_none());
     }
 }

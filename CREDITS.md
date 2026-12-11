@@ -905,3 +905,8 @@ For 1.3 (branch `port/fork-cpu`), each behind a switch that is off by default (a
   lookup (`prompts/hook.rs` `class_lookup`), with their tests (`LARP_PROMPTS_LIVE`, on by default, 1.3.1). Ours: the
   key-cap look is our drawing of the bound keys of the keyboard's situation, the device used last is our own
   (`gameinput/lastused.rs`; its `LastInput` and mouse plumbing not ported).
+
+PC Enhanced live contextual keycaps build on the existing live prompt mechanism from callmejaf,
+larpcity/larp #3135 (69cb4e3f3, GPL-3.0-or-later), credited above. The generated key/modifier bank,
+class-change refresh, shared input-revision provider and contextual prompt selection are original additions
+in this experiment; no new third-party code was copied for them.

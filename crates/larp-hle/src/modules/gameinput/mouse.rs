@@ -358,7 +358,11 @@ pub(super) fn reload_controls(text: &str) -> u64 {
     if let Some(keys) = keys
         && larp_game::prompts::replace_bound_keys(keys)
     {
-        tracing::info!(rev, "controls.ini: the prompts' key caps follow the new keys from their next load");
+        if binds::pc_enhanced() {
+            tracing::info!(rev, "PC Enhanced: actual input and live keyboard prompts use the new bindings");
+        } else {
+            tracing::info!(rev, "controls.ini: the prompts' key caps follow the new keys from their next load");
+        }
     }
     rev
 }
@@ -367,7 +371,7 @@ fn first_config() -> Loaded {
     {
         let mut text = String::new();
         let controls_name = if binds::pc_enhanced() {
-            tracing::info!("PC Enhanced: experimental stand-in input, context-safe prompts; phone/inspection/swim/parachute detection unavailable");
+            tracing::info!("PC Enhanced: experimental stand-in input, live contextual keyboard prompts; phone/inspection/swim/parachute detection unavailable");
             "pc-enhanced-controls.ini"
         } else { "controls.ini" };
         if let Ok(exe) = std::env::current_exe() {
@@ -468,15 +472,17 @@ const CONTEXTS: [binds::Ctx; 13] = {
 /// prompts keep the stick's picture.
 pub(super) fn bound_keys() -> Vec<Vec<(larp_core::pad::PadControl, Vec<u8>)>> {
     let b = load_config();
-    if b.enhanced { larp_game::prompts::require_context_safe_keys(); }
+    if b.enhanced {
+        larp_game::prompts::keyboard::use_provider(live_prompt_key);
+        tracing::info!("PC Enhanced: keyboard prompts resolve active context and binding revision live");
+    }
     larp_game::prompts::set_key_context(binds::Ctx::Unknown as usize);
     all_bound_keys(&b)
 }
 
 /// [`bound_keys`] of `b`, every situation's.
 fn all_bound_keys(b: &Binds) -> Vec<Vec<(larp_core::pad::PadControl, Vec<u8>)>> {
-    let keys = CONTEXTS.iter().map(|&ctx| bound_keys_of(b, ctx)).collect();
-    if b.enhanced { larp_game::prompts::context_safe_keys(keys) } else { keys }
+    CONTEXTS.iter().map(|&ctx| bound_keys_of(b, ctx)).collect()
 }
 
 fn bound_keys_of(b: &Binds, ctx: binds::Ctx) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
@@ -509,6 +515,48 @@ fn bound_keys_of(b: &Binds, ctx: binds::Ctx) -> Vec<(larp_core::pad::PadControl,
         (C::LeftStickRight, keys(Out::LeftStick(Dir::Right))),
     ]);
     all
+}
+
+
+/// Resolve prompt metadata from the same revision of Binds that the input poll takes.
+fn live_prompt_key(context: usize, control: larp_core::pad::PadControl) -> Option<larp_game::prompts::keyboard::Key> {
+    use larp_core::pad::PadControl as C;
+    use larp_game::prompts::keyboard::Key;
+    type Cached = (u64, usize, bool, Vec<(C, Key)>);
+    thread_local! { static CACHE: std::cell::RefCell<Option<Cached>> = const { std::cell::RefCell::new(None) }; }
+    let ctx = *CONTEXTS.get(context)?;
+    let rev = config_rev();
+    let motion = crate::mouselook::installed();
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.as_ref().is_none_or(|(r, c, m, _)| *r != rev || *c != context || *m != motion) {
+            *cache = Some((rev, context, motion, live_prompt_keys_of(&load_config(), ctx, motion)));
+        }
+        cache.as_ref()?.3.iter().find(|(c, _)| *c == control).map(|(_, k)| *k)
+    })
+}
+
+fn live_prompt_keys_of(b: &Binds, ctx: binds::Ctx, motion: bool) -> Vec<(larp_core::pad::PadControl, larp_game::prompts::keyboard::Key)> {
+    use binds::{Ctx, Dir, Out};
+    use larp_core::pad::PadControl as C;
+    use larp_game::prompts::keyboard::{Key, MOUSE_MOTION};
+    if matches!(ctx, Ctx::General | Ctx::Unknown | Ctx::Phone | Ctx::Swim | Ctx::Parachute) { return Vec::new(); }
+    C::ALL.iter().filter_map(|&control| {
+        let output = match control {
+            C::Menu => Out::Buttons(MENU), C::View => Out::Buttons(VIEW),
+            C::A => Out::Buttons(A), C::B => Out::Buttons(B), C::X => Out::Buttons(X), C::Y => Out::Buttons(Y),
+            C::Up => Out::Buttons(UP), C::Down => Out::Buttons(DOWN), C::Left => Out::Buttons(LEFT), C::Right => Out::Buttons(RIGHT),
+            C::LeftShoulder => Out::Buttons(LEFT_SHOULDER), C::RightShoulder => Out::Buttons(RIGHT_SHOULDER),
+            C::LeftStick => Out::Buttons(LEFT_STICK), C::RightStick => Out::Buttons(RIGHT_STICK),
+            C::LeftTrigger => Out::LeftTrigger, C::RightTrigger => Out::RightTrigger,
+            C::LeftStickUp => Out::LeftStick(Dir::Up), C::LeftStickDown => Out::LeftStick(Dir::Down),
+            C::LeftStickLeft => Out::LeftStick(Dir::Left), C::LeftStickRight => Out::LeftStick(Dir::Right),
+            C::RightStickUp | C::RightStickDown | C::RightStickLeft | C::RightStickRight if motion && ctx != Ctx::Menu => return Some((control, MOUSE_MOTION)),
+            C::RightStickUp => Out::RightStick(Dir::Up), C::RightStickDown => Out::RightStick(Dir::Down),
+            C::RightStickLeft => Out::RightStick(Dir::Left), C::RightStickRight => Out::RightStick(Dir::Right),
+        };
+        b.prompt_inputs_in(ctx, output).first().map(|k| (control, Key { vk: k.vk, modifier: k.with }))
+    }).collect()
 }
 
 /// The mouse is the right stick in the situation of the last poll ([mouse]'s
@@ -1105,7 +1153,17 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         let notch = |vk| !changed && notch(vk);
         LOOK_KIND.store(sens_kind(ctx), Ordering::Relaxed);
         // The key caps of prompts loaded from now on are this situation's.
-        larp_game::prompts::set_key_context(ctx as usize);
+        let prompt_ctx = if cfg.enhanced && matches!(ctx, binds::Ctx::Foot | binds::Ctx::Aim)
+            && matches!(crate::camdirector::active(), crate::camdirector::Director::Other(_)) {
+            binds::Ctx::Unknown
+        } else { ctx };
+        if cfg.enhanced {
+            static LAST: AtomicUsize = AtomicUsize::new(usize::MAX);
+            if LAST.swap(prompt_ctx as usize, Ordering::Relaxed) != prompt_ctx as usize {
+                tracing::info!(context = prompt_ctx.name(), "PC Enhanced: live keyboard prompt context");
+            }
+        }
+        larp_game::prompts::set_key_context(prompt_ctx as usize);
         MOUSE_IS_STICK.store(cfg.mouse_mode(ctx) != binds::MouseMode::Camera, Ordering::Relaxed);
         state.step(&cfg, ctx, held, notch, std::time::Instant::now())
     };
@@ -1377,5 +1435,47 @@ shoot_key = Mouse5
         assert!(!direct_mode(Some("stick")));
         assert!(!direct_mode(Some(" Stick ")));
         assert!(!direct_mode(Some("emulated")));
+    }
+}
+
+
+#[cfg(test)]
+mod live_context_prompt_tests {
+    use super::*;
+    use larp_core::pad::PadControl as C;
+    use larp_game::prompts::keyboard::Key;
+
+    fn current(b: &Binds, ctx: binds::Ctx, control: C) -> Option<Key> {
+        live_prompt_keys_of(b, ctx, true).into_iter().find(|(c, _)| *c == control).map(|(_, key)| key)
+    }
+
+    #[test]
+    fn pause_map_wheel_foot_and_driving_prompts_use_their_actual_bindings() {
+        use binds::Ctx;
+        let (b, bad) = Binds::parse_profile("", true);
+        assert!(bad.is_empty(), "{bad:?}");
+        let key = |vk| Some(Key { vk, modifier: 0 });
+        for (context, control, want) in [(Ctx::Menu, C::A, 1), (Ctx::Menu, C::B, 0x1B),
+            (Ctx::Menu, C::X, b'X'), (Ctx::TabMenu, C::RightShoulder, b'E'), (Ctx::TabMenu, C::X, b'X'),
+            (Ctx::TabMenu, C::Y, b'F'), (Ctx::TabMenu, C::B, 2), (Ctx::TabMenu, C::RightTrigger, binds::WHEEL_UP),
+            (Ctx::Foot, C::RightTrigger, 1), (Ctx::Vehicle, C::RightTrigger, b'W')] {
+            assert_eq!(current(&b, context, control), key(want), "{context:?} {control:?}");
+        }
+        assert_eq!(current(&b, Ctx::Unknown, C::A), None);
+        assert_eq!(current(&b, Ctx::Phone, C::A), None);
+        assert_eq!(current(&b, Ctx::TabMenu, C::RightStickUp), Some(larp_game::prompts::keyboard::MOUSE_MOTION));
+    }
+
+    #[test]
+    fn key_rebinding_changes_the_candidate_and_actual_input_without_restart() {
+        use binds::{Ctx, State};
+        let before = Binds::parse_profile("[menu]\nselect = G | held\n", true).0;
+        let after = Binds::parse_profile("[menu]\nselect = H | held\n", true).0;
+        assert_eq!(current(&before, Ctx::Menu, C::A), Some(Key { vk: b'G', modifier: 0 }));
+        assert_eq!(current(&after, Ctx::Menu, C::A), Some(Key { vk: b'H', modifier: 0 }));
+        let press = |b: &Binds, vk| State::new().step(b, Ctx::Menu, |k| k == vk, |_| false, std::time::Instant::now());
+        assert_eq!(press(&before, b'G').buttons, A);
+        assert_eq!(press(&after, b'H').buttons, A);
+        assert_eq!(press(&after, b'G').buttons & A, 0);
     }
 }

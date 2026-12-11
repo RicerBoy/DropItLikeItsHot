@@ -1,5 +1,8 @@
 # PC Enhanced input: source audit and first milestone
 
+**Historical milestone record:** the invariant-label/restart fallback described below is superseded by
+[live contextual prompts](live-context-prompts.md). The input quarantine and menu/map improvements remain.
+
 Base: origin/main `2409bb1` (larp-dilih 1.3.2). Experimental, off by default.
 
 ## Pipeline and ownership
