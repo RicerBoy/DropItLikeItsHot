@@ -1,6 +1,7 @@
 # PC Enhanced: live contextual keyboard prompts
 
 This milestone supersedes the invariant-keycap/restart fallback from the first experiment.
+Follow-up capture, compound-prompt and mouse work is documented in [input-polish.md](input-polish.md).
 
 ## Evidence and scope
 

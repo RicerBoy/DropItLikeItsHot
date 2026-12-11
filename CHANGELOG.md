@@ -1,6 +1,9 @@
 ﻿# larp-dilih changelog
 
 ## Experimental PC controls (unreleased)
+- PC Enhanced captures fast F10 rebinds, isolates menu controls from gameplay aliases, keeps the wheel's
+  mouse selection steady, and labels compound direction prompts. Photo Studio's stick controls can be used
+  with WASD and Alt+mouse while menu navigation keeps its cursor. `LARP_PC_ENHANCED_INPUT=1`, off by default.
 - PC Enhanced holds unrelated keys and mouse buttons off until release after a situation change, and connects
   menu selection and map dragging/zooming to the normal keyboard layout. Keyboard prompts now follow the active
   situation and F10 key changes live, without restarting; a physical controller keeps its own pictures. Unknown
