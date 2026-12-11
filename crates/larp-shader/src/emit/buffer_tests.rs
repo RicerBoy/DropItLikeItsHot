@@ -890,6 +890,51 @@ mod gpu {
         result
     }
 
+    /// `LARP_F16_HOST_ROUND` end to end: a console `v_cvt_f16_f32` translated with the switch
+    /// and run on the hardware card (not WARP: the switch is proven per card) gives the
+    /// emulation's bits on NaNs, infinities, overflow, ties, half denormals, f32 denormals and a
+    /// spread of numbers. The whole f32 range is `f16host_tests`. Run alone: the switch is read
+    /// once per process.
+    /// `cargo test -p larp-shader --release f16_host_round_end_to_end -- --ignored`
+    #[test]
+    #[ignore = "sets LARP_F16_HOST_ROUND for the process; run alone"]
+    fn f16_host_round_end_to_end() {
+        // SAFETY: set before any translation reads it; this test runs alone.
+        unsafe { std::env::set_var("LARP_F16_HOST_ROUND", "1") };
+        assert!(super::super::f16_host_round(), "the switch was read before this test set it");
+        let shader = build_valu_cs(&[vop1(0x0A, 0, vgpr(1))]);
+        let c = crate::dxbc::Container::parse(&shader.dxil).expect("a container");
+        let sfi0 = c.part(crate::dxbc::FourCC(*b"SFI0")).expect("SFI0").data;
+        let features = u64::from_le_bytes(sfi0[..8].try_into().unwrap());
+        assert_ne!(features & 0x4_0000, 0, "the translation does not use native 16-bit operations");
+        let mut xs: Vec<u32> = vec![
+            0, 0x8000_0000, 1, 0x8000_0001, 0x007F_FFFF, 0x0080_0000, 0x3380_0000, 0x3380_0001, 0x3300_0000,
+            0x3300_0001, 0x387F_E000, 0x387F_F000, 0x3880_0000, 0x3F80_1000, 0x3F80_3000, 0x477F_E000,
+            0x477F_EFFF, 0x477F_F000, 0x4780_0000, 0x7F7F_FFFF, 0x7F80_0000, 0xFF80_0000, 0x7F80_0001,
+            0x7FC0_0000, 0x7FFF_FFFF, 0xFFC0_1234, 0xFF80_2000, 0x7FA0_0000,
+        ];
+        let mut r = 0x1234_5678u32;
+        for _ in 0..4000 {
+            r ^= r << 13;
+            r ^= r >> 17;
+            r ^= r << 5;
+            xs.push(r);
+        }
+        let cases: Vec<[u32; 4]> = xs.iter().map(|&x| [x, 0, 0, 0]).collect();
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a hardware SM 6.6 device");
+        let got = run(&host, &shader, &cases, None).expect("run");
+        let wrong: Vec<String> = xs
+            .iter()
+            .zip(got)
+            .filter_map(|(&x, g)| {
+                let want = super::super::f16native::model::emulated(x, false);
+                (g & 0xFFFF != want).then(|| format!("{x:#010x}: got {:#06x}, want {want:#06x}", g & 0xFFFF))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{} of {} differ:\n{}", wrong.len(), xs.len(), wrong.join("\n"));
+    }
+
     #[test]
     fn scalar_load_skip_votes_and_keeps_the_store_after_restoring_exec() {
         let mut body = scalar_load_skip_body().to_vec();

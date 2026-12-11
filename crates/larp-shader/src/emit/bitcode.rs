@@ -90,6 +90,9 @@ pub(crate) struct Ty(u32);
 enum TypeDef {
     Void,
     Int(u32),
+    /// IEEE binary16 (`half`): only as `fptrunc`'s result, bitcast to `i16` at once
+    /// (`LARP_F16_HOST_ROUND`).
+    Half,
     Float,
     Double,
     /// Pointee and address space.
@@ -169,6 +172,7 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    FpTrunc = 7,
     Bitcast = 11,
 }
 
@@ -349,6 +353,9 @@ impl Module {
             return t;
         }
         self.ty(TypeDef::Float)
+    }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
     }
     pub fn double(&mut self) -> Ty {
         self.ty(TypeDef::Double)
@@ -1026,6 +1033,7 @@ impl Module {
         for t in &self.types {
             match t {
                 TypeDef::Void => w.record(2, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),

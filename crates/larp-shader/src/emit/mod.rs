@@ -111,6 +111,9 @@ mod counted;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod f16native;
+/// `LARP_F16_HOST_ROUND`'s proof on the card (every f32, `--ignored`).
+#[cfg(all(test, windows))]
+mod f16host_tests;
 mod interphigh;
 mod lower;
 mod made;
@@ -252,6 +255,19 @@ fn amd_switch(asked: &std::sync::OnceLock<Option<bool>>, name: &str) -> bool {
 pub fn loop_exit() -> bool {
     static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     amd_switch(&ASKED, "LARP_LOOP_EXIT")
+}
+
+/// `LARP_F16_HOST_ROUND`: a 16-bit float result rounded to nearest even is narrowed by the
+/// host's own conversion (`fptrunc` to `half`, SM 6.2 native 16-bit types) instead of the
+/// emulation's integer sequence (`Lower::f16_bits`), a NaN given the emulation's NaN by a
+/// select. D3D does not fix how that conversion rounds, so this is exact only where a run on
+/// the card showed it bit-identical to the emulation for every f32 (`f16host_tests`: RTX 4090,
+/// driver 621.47, all 2^32 inputs in each f32 denormal mode). Toward-zero narrowings keep the
+/// emulation. For CS f8425d3c (packed f16, 192 narrowings per inner-loop pass, 0.45 ms a frame
+/// on that card). Off unless `1`. Part of the translation: the shader cache keys on it.
+pub fn f16_host_round() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_F16_HOST_ROUND").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// `LARP_JOIN_EDGES`: empty edge blocks are left out of the module

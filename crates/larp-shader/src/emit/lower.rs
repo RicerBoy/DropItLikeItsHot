@@ -4272,6 +4272,10 @@ impl<'a> Lower<'a> {
     /// larpcity/larp PR #272).
     fn f16_narrow_exact(&mut self, f: V, exact: bool) -> V {
         let rtz = self.mode16 == Some(3);
+        // An exact half is the same whichever way it would round.
+        if exact && super::f16_host_round() {
+            return self.f16_host(f);
+        }
         if exact && levers::dxil_exact_on() && super::f16native::f16_native_live() {
             return self.f16_short(f, rtz, true);
         }
@@ -4284,6 +4288,9 @@ impl<'a> Lower<'a> {
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        if !rtz && super::f16_host_round() {
+            return self.f16_host(f);
+        }
         if super::f16native::f16_native_live() {
             return self.f16_short(f, rtz, false);
         }
@@ -4356,6 +4363,38 @@ impl<'a> Lower<'a> {
         let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
         let r = self.s.m.select(c, is_nan, nan, r);
         self.s.m.bin(c, Bin::Or, r, sign)
+    }
+
+    /// `LARP_F16_HOST_ROUND`: [`Self::f16_bits`] rounding to nearest even by the host's own
+    /// conversion (`fptrunc` to `half`), the NaN as the emulation's (the sign, the payload's top
+    /// 10 bits, quieted) by a select: the host gives its own NaN (0x7FFF on an RTX 4090). Equal to
+    /// the emulation for every f32 where `f16host_tests` passes (RTX 4090, driver 621.47, each
+    /// f32 denormal mode). About 12 instructions for the emulation's 23.
+    fn f16_host(&mut self, f: V) -> V {
+        let c = self.cur;
+        self.s.flags |= flags::NATIVE_16;
+        let x = self.as_int(f);
+        let xf = self.as_float(x);
+        let (half, i16t, i32t) = (self.s.m.half(), self.s.m.int(16), self.s.t.i32);
+        let h = self.s.m.cast(c, Cast::FpTrunc, xf, half);
+        let h = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+        let host = self.s.m.cast(c, Cast::ZExt, h, i32t);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (k3, k13) = (k(self, 3), k(self, 13));
+        let t = self.s.m.bin(c, Bin::LShr, x, k13);
+        let sign = self.s.m.bin(c, Bin::LShr, t, k3);
+        let m = k(self, 0x8000);
+        let sign = self.s.m.bin(c, Bin::And, sign, m);
+        let m = k(self, 0x3FF);
+        let payload = self.s.m.bin(c, Bin::And, t, m);
+        let nan = self.s.m.bin(c, Bin::Or, sign, payload);
+        let quiet = k(self, 0x7E00);
+        let nan = self.s.m.bin(c, Bin::Or, nan, quiet);
+        let m = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, x, m);
+        let inf = k(self, 0x7F80_0000);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, inf);
+        self.s.m.select(c, is_nan, nan, host)
     }
 
     /// `LARP_F16_NATIVE=1`: [`Self::f16_bits`]'s result by a shorter sequence of operations
