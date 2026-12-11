@@ -254,6 +254,27 @@ pub fn loop_exit() -> bool {
     amd_switch(&ASKED, "LARP_LOOP_EXIT")
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_EXCHANGE_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_EXCHANGE_OPT=1` (off by default): reduces threadgroup barriers in split-wave64 compute
+/// shaders by (1) combining two-dword exchanges (`v_readfirstlane_b32` with a lane guard,
+/// `active_f64_sum`) into a single 4-dword-per-wave exchange, and (2) giving each exchange and
+/// `gone_slot` site its own dedicated LDS slice (within a 2048-dword / 8 KiB cap) so a
+/// post-lowering CFG pass can drop any trailing `dx.op.barrier` when every CFG cycle back to
+/// that site's store already crosses another permanent barrier. Exact. Part of the translation:
+/// the shader cache keys on it.
+pub fn exchange_opt() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_EXCHANGE_OPT.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_EXCHANGE_OPT").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// `LARP_JOIN_EDGES`: empty edge blocks are left out of the module
 /// ([`bitcode::Module::skip_empty_edges`]), so that a loop whose exits all lead to one join
 /// has one exit block, as DXC's code has, not one empty block per exit, which the AMD

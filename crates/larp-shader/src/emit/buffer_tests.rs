@@ -1612,4 +1612,179 @@ mod gpu {
             assert_eq!(ops.iter().filter(|o| *o == name).count(), 1, "{ops:?}");
         }
     }
+
+    /// `LARP_EXCHANGE_OPT=1` reduces barriers in split-wave64 compute shaders (`exchange_halves_2`
+    /// and dedicated LDS slots with CFG-proven trailing barrier elimination) and produces
+    /// bit-identical results across 2 console waves (128 threads, upper-half active, lower-half
+    /// active, neither-half active, and unguarded reads) on hardware GPU and WARP (when supported).
+    #[test]
+    fn exchange_opt_matches_default_split_wave64() {
+        let mut body = Vec::new();
+        // v2 = v0 + 7; v3 = v0 << 2 (byte offset per thread)
+        body.push(0x25 << 25 | 2 << 17 | (128 + 7)); // v_add_nc_u32 v2, 7, v0
+        body.push(0x1A << 25 | 3 << 17 | (128 + 2)); // v_lshlrev_b32 v3, 2, v0
+        // Trigger split-wave64 `exchange` (`crosses = true`) via `v_mbcnt_lo_u32_b32 v5, -1, 0`.
+        body.extend_from_slice(&[0xD400_0000 | 0x365 << 16 | 5, 193 | (128 << 9)]);
+        // Guarded upper-half read (only lane 40 in wave 0 active; none in wave 1):
+        body.push(v_cmp_eq_v0(40));
+        body.push(s_and_saveexec_vcc64(20));
+        body.push(vop1(0x02, 22, vgpr(0))); // v_readfirstlane_b32 s22, v0 (guarded, upper half)
+        body.push(vop1(0x02, 23, vgpr(2))); // v_readfirstlane_b32 s23, v2 (guarded, upper half)
+        body.push(s_or_exec64(20));
+        // Guarded lower-half read (only lane 5 in wave 0 active; none in wave 1):
+        body.push(v_cmp_eq_v0(5));
+        body.push(s_and_saveexec_vcc64(26));
+        body.push(vop1(0x02, 25, vgpr(0))); // v_readfirstlane_b32 s25, v0 (guarded, lower half)
+        body.push(s_or_exec64(26));
+        // Unguarded first-lane read (lane 0 -> 0 in wave 0, 64 in wave 1):
+        body.push(vop1(0x02, 24, vgpr(0))); // v_readfirstlane_b32 s24, v0
+        // Pack s22 | (s23 << 8) | (s24 << 16) | (s25 << 24) into v4 and store to UAV[v0]:
+        body.push(0x8000_0000 | 0x1E << 23 | 23 << 16 | (128 + 8) << 8 | 23);
+        body.push(0x8000_0000 | 0x1E << 23 | 24 << 16 | (128 + 16) << 8 | 24);
+        body.push(0x8000_0000 | 0x1E << 23 | 25 << 16 | (128 + 24) << 8 | 25);
+        body.push(0x8000_0000 | 0x10 << 23 | 22 << 16 | 23 << 8 | 22);
+        body.push(0x8000_0000 | 0x10 << 23 | 22 << 16 | 24 << 8 | 22);
+        body.push(0x8000_0000 | 0x10 << 23 | 22 << 16 | 25 << 8 | 22);
+        body.push(vop1(0x01, 4, sgpr(22)));
+        // buffer_store_dword v4, v3, s[8:11], 0 offen offset:4 (skip dword 0 written by epilogue)
+        body.extend_from_slice(&[
+            0x38 << 26 | 0x1C << 18 | 1 << 12 | 4,
+            0x80 << 24 | (8 >> 2) << 16 | 4 << 8 | 3,
+        ]);
+
+        let compile = |on: bool| -> (HostShader, Vec<String>) {
+            let was_w32 = lower::TEST_HOST_WAVE32.replace(Some(true));
+            let was_opt = super::super::TEST_EXCHANGE_OPT.replace(Some(on));
+            let res = super::super::shader::recording(|| build_cs_with(&body, false, [128, 1, 1], true, true));
+            super::super::TEST_EXCHANGE_OPT.set(was_opt);
+            lower::TEST_HOST_WAVE32.set(was_w32);
+            res
+        };
+        let (shader_off, ops_off) = compile(false);
+        let (shader_on, ops_on) = compile(true);
+        let b_off = ops_off.iter().filter(|o| o.as_str() == "barrier").count();
+        let b_on = ops_on.iter().filter(|o| o.as_str() == "barrier").count();
+        assert!(b_on < b_off, "exchange_opt should emit fewer barriers ({b_off} -> {b_on})");
+
+        let run_one = |host: &Host, shader: &HostShader| -> Result<Vec<u32>, String> {
+            let (root, pso) = host.compute_pipeline(shader)?;
+            let device = &host.device;
+            // SAFETY: D3D12 calls on live objects with valid descriptions; waited before readback.
+            unsafe {
+                let queue: ID3D12CommandQueue = device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        ..Default::default()
+                    })
+                    .map_err(|e| e.to_string())?;
+                let alloc: ID3D12CommandAllocator =
+                    device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(|e| e.to_string())?;
+                let list: ID3D12GraphicsCommandList =
+                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).map_err(|e| e.to_string())?;
+                let target = buffer(device, 1024, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                let tables = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let zeros = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+                let back = buffer(device, 1024, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+                {
+                    let mut p = std::ptr::null_mut();
+                    tables.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+                    std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
+                    p.cast::<u32>().add(0).write(0);
+                    tables.Unmap(0, None);
+                }
+                let heap: ID3D12DescriptorHeap = device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 8,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                    .map_err(|e| e.to_string())?;
+                let cpu = heap.GetCPUDescriptorHandleForHeapStart();
+                let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV {
+                            FirstElement: 0,
+                            NumElements: 256,
+                            Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                            ..Default::default()
+                        },
+                    },
+                };
+                device.CreateUnorderedAccessView(&target, None, Some(&uav), cpu);
+
+                list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                list.SetComputeRootSignature(&root);
+                list.SetPipelineState(&pso);
+                let mut views: Vec<(u8, u8)> = shader
+                    .root_cbvs
+                    .iter()
+                    .map(|&r| (r, 0))
+                    .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
+                    .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
+                    .collect();
+                views.sort_unstable();
+                views.dedup();
+                let zero_va = zeros.GetGPUVirtualAddress();
+                for (i, &(slot, kind)) in views.iter().enumerate() {
+                    let p = 1 + i as u32;
+                    if kind == 1 && slot == super::super::SLOT_TABLES {
+                        list.SetComputeRootShaderResourceView(p, tables.GetGPUVirtualAddress());
+                    } else if kind == 1 {
+                        list.SetComputeRootShaderResourceView(p, zero_va);
+                    } else if kind == 0 {
+                        list.SetComputeRootConstantBufferView(p, zero_va);
+                    } else {
+                        list.SetComputeRootUnorderedAccessView(p, target.GetGPUVirtualAddress());
+                    }
+                }
+                let dwords = shader.user_data_dwords().max(1) as usize;
+                let ud = vec![0u32; dwords];
+                list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
+                list.Dispatch(1, 1, 1);
+                list.ResourceBarrier(&[transition(
+                    &target,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                list.CopyBufferRegion(&back, 0, &target, 4, 512);
+                list.Close().map_err(|e| e.to_string())?;
+                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| e.to_string())?;
+                queue.Signal(&fence, 1).map_err(|e| e.to_string())?;
+                while fence.GetCompletedValue() < 1 {
+                    std::thread::yield_now();
+                }
+                let mut rp = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut rp)).map_err(|e| e.to_string())?;
+                let mut out = vec![0u32; 128];
+                std::ptr::copy_nonoverlapping(rp.cast::<u32>(), out.as_mut_ptr(), 128);
+                back.Unmap(0, None);
+                Ok(out)
+            }
+        };
+
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let want_w0 = 40u32 | (47u32 << 8) | (5u32 << 24);
+        let want_w1 = 64u32 | (71u32 << 8) | (64u32 << 16) | (64u32 << 24);
+        let mut ran = 0;
+        for (name, warp) in [("hardware", false), ("WARP", true)] {
+            let Ok(host) = device(warp) else { continue };
+            let got_off = match run_one(&host, &shader_off) {
+                Ok(v) => v,
+                Err(_) if warp => continue, // WARP may reject pinned WaveSize=32
+                Err(e) => panic!("{name} run OFF: {e}"),
+            };
+            let got_on = run_one(&host, &shader_on).expect("run ON");
+            for t in 0..128 {
+                let want = if t < 64 { want_w0 } else { want_w1 };
+                assert_eq!(got_on[t], got_off[t], "{name} thread {t}: ON != OFF");
+                assert_eq!(got_on[t], want, "{name} thread {t}: ON={:#010x} != want={want:#010x}", got_on[t]);
+            }
+            ran += 1;
+        }
+        assert!(ran > 0, "neither hardware nor WARP ran");
+    }
 }

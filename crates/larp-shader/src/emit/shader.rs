@@ -480,6 +480,13 @@ impl Shader {
         g
     }
 
+    /// Updates `@lds` and its GEPs if `lds_dwords` grew after `@lds` was first created.
+    pub fn sync_lds_size(&mut self) {
+        if let Some(g) = self.lds {
+            self.m.resize_global_array(g, self.lds_dwords);
+        }
+    }
+
     /// Calls `dx.op.<name>` (class and overload) with `opcode` and `args`.
     pub fn op(
         &mut self,
