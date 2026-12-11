@@ -254,6 +254,20 @@ pub fn loop_exit() -> bool {
     amd_switch(&ASKED, "LARP_LOOP_EXIT")
 }
 
+/// `LARP_LDS_ONE_HALF=1` (off by default): in a console wave64 compute program run as two host
+/// waves that meet (a group barrier) before each LDS access (`lower::Lower::split_lds`), the
+/// meeting before an LDS write is left out where every LDS access since the last meeting kept in
+/// that block, this write too, runs only in lanes of one half of the console wave (its guard or
+/// its block holds only for such lanes: [`lanes::half_atoms_in`]). The other host wave touched no
+/// LDS since the halves met, and the one host wave runs its lanes in step as the console runs the
+/// wave, so the console's order holds without the meeting. Exact. For a thread group's LDS
+/// cleared by its thread 0 alone (CS 4e9b58cc, 67353810: 400 `ds_write2_b32` behind `v0 == 0`,
+/// each with a barrier of 1,024 threads). Part of the translation: the shader cache keys on it.
+pub fn lds_one_half() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_LDS_ONE_HALF").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// `LARP_JOIN_EDGES`: empty edge blocks are left out of the module
 /// ([`bitcode::Module::skip_empty_edges`]), so that a loop whose exits all lead to one join
 /// has one exit block, as DXC's code has, not one empty block per exit, which the AMD

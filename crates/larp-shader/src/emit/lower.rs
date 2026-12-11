@@ -443,6 +443,16 @@ struct Lower<'a> {
     lds_left: LdsLeft,
     /// With `split_lds`: the LDS meetings made and those left out, for the log.
     lds_counts: [u32; 2],
+    /// With `split_lds` and [`super::lds_one_half`]: the compares of the console thread with a
+    /// constant that only lanes of the lower half of a console wave pass, and those of the
+    /// upper half ([`half_atoms_in`]).
+    lds_halves: Option<(Vec<Atom>, Vec<Atom>)>,
+    /// With `lds_halves`: since the last meeting kept, in IR block `.0`, every LDS access ran
+    /// only in lanes of the lower half (`Some(false)`), of the upper (`Some(true)`), or not
+    /// known to (`None`). Another block: not known.
+    lds_run: Option<(usize, Option<bool>)>,
+    /// [`holds_only_with`]'s answers.
+    lds_memo: HashMap<(Bool, Atom), bool>,
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
@@ -1792,6 +1802,8 @@ impl<'a> Lower<'a> {
         let mut lds_meet: Option<(Vec<bool>, Vec<Meetings>)> = None;
         // with `split_lds`, the meetings left out (`lds_left_out`)
         let mut lds_left = LdsLeft::default();
+        // with `split_lds` and `lds_one_half`, the console thread's tests that keep to one half
+        let mut lds_halves: Option<(Vec<Atom>, Vec<Atom>)> = None;
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
@@ -1929,6 +1941,10 @@ impl<'a> Lower<'a> {
                                     None => (&all[..], None),
                                 };
                                 lds_left = lds_left_out(p, x.st, blocks, meet);
+                                if super::lds_one_half() {
+                                    let tid = half_lane(p, x.native).map(|v| (v, 64)).or_else(|| group_thread(p, x.native));
+                                    lds_halves = tid.map(|(v, group)| half_atoms_in(p, v, group));
+                                }
                             }
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
@@ -2110,6 +2126,9 @@ impl<'a> Lower<'a> {
             lds_meet,
             lds_left,
             lds_counts: [0; 2],
+            lds_halves,
+            lds_run: None,
+            lds_memo: HashMap::new(),
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
             local_any: LOCAL_ANY.get(),
@@ -2924,6 +2943,8 @@ impl<'a> Lower<'a> {
                     self.lds_meeting();
                 }
             }
+            // (what ran since the last meeting is known only within a block)
+            self.lds_run = None;
             let mut i = 0;
             self.mode16 = self.round16[b];
             while i < p.blocks[b].insts.len() {
@@ -6694,8 +6715,20 @@ impl<'a> Lower<'a> {
         if lds_barrier {
             // (not before a read where no write lies since they met, `lds_left_out`)
             let left = self.lds_left.reads.contains(&(b, i));
-            self.lds_counts[usize::from(left)] += 1;
-            lds_barrier = !left;
+            // (not before a write where every access since the meeting kept, this one too,
+            // runs in one half of the console wave: `super::lds_one_half`. Only writes:
+            // `lds_left_out` takes every write to keep its meeting, which reads it leaves out
+            // stand on.)
+            let half = self.lds_half(b, i);
+            let write = !name.starts_with("ds_read");
+            let alone = !left && write && half.is_some() && self.lds_run == Some((b, half));
+            self.lds_counts[usize::from(left || alone)] += 1;
+            lds_barrier = !(left || alone);
+            if lds_barrier {
+                self.lds_run = Some((b, half));
+            } else if self.lds_run != Some((b, half)) {
+                self.lds_run = Some((b, None));
+            }
         }
         if live.is_none() || lds_barrier {
             self.close_span();
@@ -6872,6 +6905,25 @@ impl<'a> Lower<'a> {
             }
         }
         Ok(())
+    }
+
+    /// The half of the console wave whose lanes alone run instruction `i` of IR block `b`
+    /// (`Some(true)`: the upper), by its guard or by what holds on entering the block; `None`
+    /// if not known ([`Self::lds_halves`]).
+    fn lds_half(&mut self, b: usize, i: usize) -> Option<bool> {
+        let (lower, upper) = self.lds_halves.as_ref()?;
+        let st = self.x.st;
+        let guard = st.guards.get(b).and_then(|g| g.get(i)).copied().flatten();
+        let reach = st.reach.get(b).copied();
+        for c in [guard, reach].into_iter().flatten() {
+            if lower.iter().any(|&a| holds_only_with(st, c, a, &mut self.lds_memo)) {
+                return Some(false);
+            }
+            if upper.iter().any(|&a| holds_only_with(st, c, a, &mut self.lds_memo)) {
+                return Some(true);
+            }
+        }
+        None
     }
 
     /// The two host waves of a console wave meet (a group barrier with a shared-memory
