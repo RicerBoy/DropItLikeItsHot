@@ -226,6 +226,10 @@ generator), **Picture** (ray tracing, the game's screen effects, exposure, textu
 switches, Prepare shaders, Set NVIDIA shader heap (admin), Developer mode and the rest). Right-click a row to put it
 back to its default.
 
+The Resolution list includes 5120x2880 (16:9 5K), 3440x1440 (21:9) and 5120x1440 (32:9).
+Set `LARP_EXTRA_RESOLUTIONS=1` before starting the launcher to list more widescreen, handheld and
+triple-monitor sizes in the launcher and F10. [Full list and output limits](docs/SWITCHES.md#resolutions)
+
 The upscaler, its quality, sharpening, exposure, upscaler auto exposure, the HDR tone mapper, frame generation,
 frame rate cap, texture detail and first person are the same settings as the F10 menu's: a change in one shows in
 the other. Launcher settings live in `%LOCALAPPDATA%\larp-launcher\launcher.ini`, its logs in

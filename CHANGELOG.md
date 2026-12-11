@@ -1,5 +1,9 @@
 ﻿# larp-dilih changelog
 
+## Unreleased
+- The launcher and F10 can list seven additional widescreen presets, from 1280x800 to triple-monitor
+  7680x1440. Set `LARP_EXTRA_RESOLUTIONS=1` to show them. The 5120x2880 5K preset is available by default.
+
 ## 1.3.1 (unreleased)
 - The views' table bookkeeping from 1.3 costs less CPU: a view the game writes again is looked up once (a view
   without a resource was looked up twice), a free entry is found by bits instead of an ordered set, and the pages of

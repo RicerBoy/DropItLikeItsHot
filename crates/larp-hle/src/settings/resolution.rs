@@ -36,6 +36,15 @@ pub const MOST_SIDE: u32 = 16384;
 /// half- and quarter-size targets stay whole pixels.
 pub const STEP: u32 = 8;
 
+// Also offered by the Windows launcher's Resolution row when LARP_EXTRA_RESOLUTIONS=1.
+const EXTRA_PRESETS: &[Size] = &[
+    (1280, 800), (2880, 1800), (3200, 1800), (3200, 2000), (3840, 1200), (5760, 1080), (7680, 1440),
+];
+
+fn extra_resolutions() -> bool {
+    std::env::var("LARP_EXTRA_RESOLUTIONS").as_deref() == Ok("1")
+}
+
 /// `text` as a size before any check: `auto` (as `auto`), `WxH` or a shorthand.
 pub fn parse_with(text: &str, auto: Size) -> Result<Size, String> {
     let t = text.trim().to_ascii_lowercase();
@@ -92,6 +101,9 @@ pub fn resolve(text: &str) -> Result<(Size, Option<String>), String> {
 
 /// The size's shape, for the log and the lists.
 pub fn aspect((w, h): Size) -> &'static str {
+    if u64::from(w) * 10 == u64::from(h) * 32 && h > 0 && extra_resolutions() {
+        return "32:10";
+    }
     let r = f64::from(w) / f64::from(h.max(1));
     [(5.0 / 4.0, "5:4"), (4.0 / 3.0, "4:3"), (16.0 / 10.0, "16:10"), (16.0 / 9.0, "16:9"), (21.5 / 9.0, "21:9"), (32.0 / 9.0, "32:9"), (48.0 / 9.0, "48:9")]
         .iter()
@@ -145,6 +157,11 @@ pub fn listed(sizes: impl IntoIterator<Item = Size>) -> Vec<Size> {
     out
 }
 
+fn with_presets(sizes: impl Iterator<Item = Size>, extended: bool) -> Vec<Size> {
+    let extra = if extended { EXTRA_PRESETS } else { &[] };
+    listed(sizes.chain(extra.iter().copied()))
+}
+
 /// The option `def` with its choices for this run, if it is the output size: `auto`
 /// (this display's size), then the table's sizes, the display's modes and `extra` (the
 /// file's own value), largest first. Made once a run (the strings are kept for it).
@@ -154,7 +171,7 @@ pub fn setting(def: &'static Setting, extra: Option<&str>) -> &'static Setting {
     }
     let table = def.choices.iter().filter_map(|c| parse_with(c.text, auto()).ok().filter(|_| c.text != "auto"));
     let extra = extra.and_then(|t| resolve(t).ok()).map(|(s, _)| s);
-    let sizes = listed(table.chain(display_modes().iter().copied()).chain(extra));
+    let sizes = with_presets(table.chain(display_modes().iter().copied()).chain(extra), extra_resolutions());
     let mut choices = vec![Choice { text: "auto", value: size(auto().0, auto().1) }];
     choices.extend(sizes.into_iter().map(|(w, h)| Choice { text: Box::leak(format!("{w}x{h}").into_boxed_str()), value: size(w, h) }));
     Box::leak(Box::new(Setting { choices: Box::leak(choices.into_boxed_slice()), ..*def }))
@@ -258,6 +275,23 @@ mod tests {
     fn the_mode_list_is_fitted_deduplicated_and_sorted() {
         let modes = [(1920, 1080), (1920, 1080), (800, 600), (2560, 1440), (1366, 768), (1360, 768), (3840, 2160), (1280, 1024), (1280, 720)];
         assert_eq!(listed(modes), vec![(3840, 2160), (2560, 1440), (1920, 1080), (1360, 768), (1280, 720)]);
+    }
+
+    #[test]
+    fn optional_presets_keep_5k_and_deduplicate_display_modes() {
+        let def = larp_game::settings::SETTINGS.iter().find(|s| matches!(s.target, Target::OutputSize { .. })).unwrap();
+        let stock = || def.choices.iter().filter(|c| c.text != "auto").map(|c| parse_with(c.text, AUTO).unwrap());
+        let off = with_presets(stock(), false);
+        assert_eq!(off, listed(stock()));
+        assert!(off.contains(&(5120, 2880)));
+        let on = with_presets(stock().chain([(3840, 1200), (5120, 2880)]), true);
+        assert_eq!(on.len(), off.len() + EXTRA_PRESETS.len());
+        for &s in EXTRA_PRESETS {
+            assert_eq!(fit(s), Ok((s, None)));
+            assert!(on.contains(&s));
+        }
+        assert!(on.contains(&(5120, 2880)));
+        assert!(with_presets(stock().chain([(3840, 1200)]), false).contains(&(3840, 1200)));
     }
 
     #[test]

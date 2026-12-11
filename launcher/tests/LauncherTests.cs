@@ -601,8 +601,32 @@ namespace Larp
             Same("small card: keep changes nothing", k.Get("textures", "") + "," + k.Get("framegen", "") + "," + k.Get(SmallCard.Key, ""), "full,2x,kept");
         }
 
+        static void ExtraResolutionPresets(Opt[] opts)
+        {
+            const string key = "LARP_EXTRA_RESOLUTIONS";
+            Store defaults = new Store();
+            string[] noDisplayModes = new string[0];
+            List<string> standard = Settings.ResolutionSizes(noDisplayModes, false);
+            Same("5K and both 3840-wide choices are standard", (standard.Contains("5120x2880") && standard.Contains("3840x2160") && standard.Contains("3840x2400")).ToString(), "True");
+            Same("a display can supply an extra size while presets are off", Settings.ResolutionSizes(new string[] { "3200x1800" }, false).Contains("3200x1800").ToString(), "True");
+            List<string> extended = Settings.ResolutionSizes(new string[] { "3200x1800", "5120x2880", "7680x1440" }, true);
+            Same("extra sizes in pixel order", string.Join(",", extended.FindAll(v => !standard.Contains(v)).ToArray()),
+                "7680x1440,3200x2000,5760x1080,3200x1800,2880x1800,3840x1200,1280x800");
+            Same("extra and display sizes kept once", extended.Count.ToString(), (standard.Count + 7).ToString());
+            Same("equal-area displays are distinct, wider first", (extended.IndexOf("7680x1440") + 1 == extended.IndexOf("5120x2160")).ToString(), "True");
+            Same("only 1 opts in", Settings.LaunchSwitches(defaults, "true").ContainsKey(key).ToString(), "False");
+            Same("pass the inherited opt-in to Play", Settings.LaunchSwitches(defaults, "1")[key], "1");
+            Store disabled = Stored("extra", "EXTRA_RESOLUTIONS=0");
+            Same("explicit disable wins over inherited opt-in", Settings.LaunchSwitches(disabled, "1")[key], "0");
+            Store enabled = Stored("extra", "extra_resolutions=0\nLARP_EXTRA_RESOLUTIONS=1");
+            Same("saved Further switches enable the GUI presets", Settings.ExtraResolutions(enabled).ToString(), "True");
+            Same("saved opt-in reaches Play", Env(enabled, opts).Contains(key + "=1").ToString(), "True");
+            Same("aspect labels with the presets off and on", Settings.Shape("3840x1200") + "," + Settings.Shape("3840x1200", true) + "," + Settings.Shape("5760x1080", true) + "," + Settings.Shape("7680x1440", true), "32:9,32:10,48:9,48:9");
+        }
+
         static int Main(string[] args)
         {
+            Environment.SetEnvironmentVariable("LARP_EXTRA_RESOLUTIONS", null);
             // The launcher's own settings file (a panel saves it at every pick): in a folder of this run.
             Environment.SetEnvironmentVariable("LARP_LAUNCHER_DIR", Path.Combine(Path.GetTempPath(), "larp-launcher-test-store-" + Guid.NewGuid().ToString("N")));
             // The render-value warning (RenderMarks) is answered OK here, never a pop-up waiting on a click; the
@@ -845,6 +869,7 @@ namespace Larp
             Same("sizes listed", string.Join(",", Settings.Listed(new string[] { "1920x1080", "800x600", "2560x1440", "1920x1080", "1366x768", "1360x768", "3840x2160", "3440x1440" }).ToArray()),
                 "3840x2160,3440x1440,2560x1440,1920x1080,1360x768");
             Same("resolution's list: auto first, custom last, each once", res.Values[0] + " " + res.Values[res.Values.Length - 1] + " " + (new HashSet<string>(res.Values).Count == res.Values.Length), "auto custom True");
+            ExtraResolutionPresets(opts);
             Same("custom's name", res.NamesFor(Stored("resolution", "3200x1800"))[res.Values.Length - 1] + " / " + res.NamesFor(new Store())[res.Values.Length - 1], "Custom: 3200x1800 / Custom size...");
             Same("quality names, auto", Settings.QualityNames("auto")[0].StartsWith("DLAA 100% · ").ToString(), "True");
             Same("shapes", Settings.Shape("2560x1440") + "," + Settings.Shape("3440x1440") + "," + Settings.Shape("2560x1080") + "," + Settings.Shape("5120x1440"), ",21:9,21:9,32:9");

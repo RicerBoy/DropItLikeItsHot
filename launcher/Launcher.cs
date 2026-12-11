@@ -466,11 +466,12 @@ namespace Larp
             return names;
         }
 
-        // "16:10", "21:9", "32:9" or "48:9" for a size not 16:9, null for 16:9.
-        public static string Shape(string size)
+        // "16:10", "21:9", "32:10", "32:9" or "48:9" for a size not 16:9, null for 16:9.
+        public static string Shape(string size, bool extraResolutions = false)
         {
             string[] side = size.Split('x');
             double wide = double.Parse(side[0]) / double.Parse(side[1]);
+            if (extraResolutions && wide == 32.0 / 10) return "32:10";
             return Math.Abs(wide - 1.6) < 0.05 ? "16:10" : wide <= 16.0 / 9 + 0.01 ? null : wide > 4 ? "48:9" : wide > 3 ? "32:9" : "21:9";
         }
 
@@ -507,6 +508,16 @@ namespace Larp
             Func<string, long> pixels = v => long.Parse(v.Split('x')[0]) * long.Parse(v.Split('x')[1]);
             out_.Sort((a, b) => pixels(a) != pixels(b) ? pixels(b).CompareTo(pixels(a)) : int.Parse(b.Split('x')[0]).CompareTo(int.Parse(a.Split('x')[0])));
             return out_;
+        }
+
+        public static List<string> ResolutionSizes(IEnumerable<string> displayModes, bool extraResolutions)
+        {
+            List<string> sizes = new List<string>(displayModes);
+            sizes.AddRange(new string[] { "7680x4320", "7680x2160", "5120x2880", "5120x2160", "3840x2400", "3840x2160", "5120x1440", "3840x1600", "3440x1440",
+                "2560x1600", "3840x1080", "2560x1440", "2560x1080", "1920x1200", "1920x1080", "1664x936", "1280x720" });
+            if (extraResolutions)
+                sizes.AddRange(new string[] { "7680x1440", "5760x1080", "3840x1200", "3200x2000", "3200x1800", "2880x1800", "1280x800" });
+            return Listed(sizes);
         }
 
         // A size typed in, for the Resolution row's Custom (null: cancelled).
@@ -547,7 +558,7 @@ namespace Larp
         // Every row. A new one is one entry here: its group says where it is shown, Ini or Env where larp
         // reads it (launcher\tests check both against larp's source). Two values make segments, more a list,
         // unless Kind says otherwise; Notes are a line about each value in the open list, Tags a word beside it.
-        public static Opt[] Options()
+        public static Opt[] Options(bool extraResolutions = false)
         {
             List<string> screens = new List<string>(), screenNames = new List<string>();
             Screen[] all = Screen.AllScreens;
@@ -560,11 +571,9 @@ namespace Larp
             // Auto (the main display's size), larp's sizes (16:9, 16:10, 21:9, 32:9, 5K and 8K), the main display's
             // own modes and every monitor's size, largest first, then Custom (a size typed in).
             string own = Own();
-            List<string> known = new List<string>(new string[] { "7680x4320", "7680x2160", "5120x2880", "5120x2160", "3840x2400", "3840x2160", "5120x1440", "3840x1600", "3440x1440",
-                "2560x1600", "3840x1080", "2560x1440", "2560x1080", "1920x1200", "1920x1080", "1664x936", "1280x720" });
-            known.AddRange(Display.Modes());
-            foreach (Screen screen in all) known.Add(screen.Bounds.Width + "x" + screen.Bounds.Height);
-            List<string> sizes = Listed(known);
+            List<string> modes = Display.Modes();
+            foreach (Screen screen in all) modes.Add(screen.Bounds.Width + "x" + screen.Bounds.Height);
+            List<string> sizes = ResolutionSizes(modes, extraResolutions);
             sizes.Insert(0, "auto");
             sizes.Add("custom");
             List<string> sizeNames = sizes.ConvertAll(v => v == "auto" ? "Auto (this display, " + own + ")" : v == "custom" ? "Custom size..." : v);
@@ -577,7 +586,11 @@ namespace Larp
             Opt resolution = new Opt(Group.Display, "resolution", "Resolution", "2560x1440", sizes.ToArray(), sizeNames.ToArray(),
                 "The game's output size: its window and everything sized from it. Auto is the main display's size. Any size from 1280x720 to 8K works (Custom: type one); odd sides are rounded down to a multiple of 8, and a 4:3 or 5:4 size is shown as 16:9 with bars. The game takes it at its start: a change (here or in F10) is used at the next Play. A 21:9 or 32:9 size is for an ultrawide monitor with Borderless fullscreen; the HUD stays a centered 16:9 (the HUD rows below move the radar). Above 4K the game renders at most 4K's pixels and the upscaler fills the rest." + f10)
                 { Ini = "resolution", Takes = v => v != null && FitSize(v) == v, Custom = AskSize,
-                  Tags = sizes.ConvertAll(v => v == "auto" || v == "custom" ? null : v != own ? Shape(v) : Shape(v) == null ? "this display" : Shape(v) + ", this display").ToArray() };
+                  Tags = sizes.ConvertAll(v => {
+                      if (v == "auto" || v == "custom") return null;
+                      string shape = Shape(v, extraResolutions);
+                      return v != own ? shape : shape == null ? "this display" : shape + ", this display";
+                  }).ToArray() };
             resolution.NamesFor = s => { string[] n = (string[])sizeNames.ToArray(); if (Array.IndexOf(sizes.ToArray(), resolution.Of(s)) < 0) n[n.Length - 1] = "Custom: " + resolution.Of(s); return n; };
             list.Add(resolution);
             list.Add(new Opt(Group.Display, "window", "Display mode", "borderless",
@@ -1164,6 +1177,28 @@ namespace Larp
             return "run \"" + s.Get("game_exe", "") + "\" --console " + Value(s, opts, "console") + " --execute" + (Value(s, opts, "intro") == "play" ? "" : " -- -skipToIIS");
         }
 
+        // Play clears inherited LARP_* variables. Carry the preset switch to the game so F10 offers the
+        // same extra sizes; Further switches take precedence, as for the other launch options.
+        public static Dictionary<string, string> LaunchSwitches(Store s, string inheritedPresets = null)
+        {
+            Dictionary<string, string> env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if ((inheritedPresets ?? Environment.GetEnvironmentVariable("LARP_EXTRA_RESOLUTIONS")) == "1") env["LARP_EXTRA_RESOLUTIONS"] = "1";
+            foreach (string item in ExtraItems(s.Get("extra", "")))
+            {
+                int eq = item.IndexOf('=');
+                string name = item.Substring(0, eq).Trim().ToUpperInvariant();
+                if (!name.StartsWith("LARP_")) name = "LARP_" + name;
+                env[name] = item.Substring(eq + 1).Trim();
+            }
+            return env;
+        }
+
+        public static bool ExtraResolutions(Store s)
+        {
+            string value;
+            return LaunchSwitches(s).TryGetValue("LARP_EXTRA_RESOLUTIONS", out value) && value == "1";
+        }
+
         // The variables of a run: the folders, the rows that have a variable, then Further switches (which win).
         public static Dictionary<string, string> Environment_(Store s, Opt[] opts, string larp)
         {
@@ -1194,13 +1229,7 @@ namespace Larp
             // Owned add-ons: the store ids the game is told the player owns (larp's xstore.rs).
             string unused, owned = OwnedIds(s.Get("owned_addons", ""), out unused);
             if (owned.Length > 0) env["LARP_OWNED"] = owned;
-            foreach (string item in ExtraItems(s.Get("extra", "")))
-            {
-                int eq = item.IndexOf('=');
-                string name = item.Substring(0, eq).Trim().ToUpperInvariant();
-                if (!name.StartsWith("LARP_")) name = "LARP_" + name;
-                env[name] = item.Substring(eq + 1).Trim();
-            }
+            foreach (KeyValuePair<string, string> entry in LaunchSwitches(s)) env[entry.Key] = entry.Value;
             // VISE off (the default; LARP_VISE unset or off): its own xinput1_4.dll proxy, if one was put beside larp.exe
             // by hand, starts it before larp.exe can say no.
             if (!SwitchOn(env, "LARP_VISE")) env["VISE_DISABLE_BOOTSTRAP"] = "1";
@@ -1395,7 +1424,8 @@ namespace Larp
     class MainForm : ScaledForm
     {
         readonly Store store = Store.Load();
-        readonly Opt[] opts = Settings.Options();
+        readonly Opt[] opts;
+        readonly bool extraResolutions;
         readonly TextBox gameBox, cacheBox, dataBox, streamlineBox, bindingsBox, extraBox;
         readonly Label cacheSize;
         readonly Label status;
@@ -1438,6 +1468,8 @@ namespace Larp
 
         public MainForm()
         {
+            extraResolutions = Settings.ExtraResolutions(store);
+            opts = Settings.Options(extraResolutions);
             Text = "larp-dilih 1.3.2";
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
@@ -1973,7 +2005,7 @@ namespace Larp
                 case "Display":
                 {
                     string chosen = Settings.Value(store, opts, "resolution"), size = Settings.Resolved(chosen);
-                    string shown = Settings.Shape(size) ?? size.Split('x')[1] + "p";
+                    string shown = Settings.Shape(size, extraResolutions) ?? size.Split('x')[1] + "p";
                     return chosen == "auto" ? "Auto " + shown : shown;
                 }
                 case "Upscaling":
@@ -2729,7 +2761,8 @@ namespace Larp
                     Console.WriteLine("# larp.exe is not beside this launcher: as if it were in bin\\ beside it");
                     larp = Path.Combine(Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "bin"), "larp.exe");
                 }
-                Console.Write(Settings.Describe(Store.Load(), Settings.Options(), larp));
+                Store store = Store.Load();
+                Console.Write(Settings.Describe(store, Settings.Options(Settings.ExtraResolutions(store)), larp));
                 return;
             }
             Native.SetProcessDPIAware();

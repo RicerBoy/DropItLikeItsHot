@@ -525,7 +525,25 @@ Resolution; `LARP_RESOLUTION` wins over the file) takes:
   shorthand: `720p`, `936p`, `1080p`, `1200p`, `1440p`, `1600p`, `4k`/`2160p`,
   `5k`, `8k`. Listed: 16:9 (1280x720 to 7680x4320), 16:10 (1920x1200,
   2560x1600, 3840x2400), 21:9 (2560x1080, 3440x1440, 3840x1600, 5120x2160) and
-  32:9 (3840x1080, 5120x1440, 7680x2160), plus the display's modes.
+  32:9 (3840x1080, 5120x1440, 7680x2160), plus the display's modes. The 16:9 5K preset is 5120x2880.
+- `LARP_EXTRA_RESOLUTIONS=1` adds seven presets to the launcher and F10. Set it in the environment
+  before starting the launcher (or before starting the game directly for F10). Alternatively, save
+  `EXTRA_RESOLUTIONS=1` under Advanced > Further switches and reopen the launcher to refresh its
+  list. Further switches take precedence over the environment. Choose a size in Display >
+  Resolution. The switch alone does not select one.
+
+  | Aspect | Additional output sizes |
+  | --- | --- |
+  | 16:9 | 3200x1800 |
+  | 16:10 | 1280x800, 2880x1800, 3200x2000 |
+  | 32:10 | 3840x1200 |
+  | 48:9 (three 16:9 displays) | 5760x1080, 7680x1440 |
+
+  With the switch unset or set to `0`, the standard list, detected display modes and
+  the current custom size remain available. 5120x2880 is available in both lists.
+  At 7680x1440, the launcher shows a nominal DLSS Quality input of 5120x960. The
+  3840-wide render limit below gives an actual input of 3840x720. The game log
+  reports the input and output sizes used.
 - Each side is rounded down to a multiple of 8 (as all the game's own modes are):
   1366x768 runs as 1360x768, 1600x900 as 1600x896. The log says so.
 - Narrower than 16:10 (4:3, 5:4): the 16:9 size of that width with black bars
