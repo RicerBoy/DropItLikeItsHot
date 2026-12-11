@@ -652,6 +652,8 @@ pub(super) struct Binds {
     mouse: HashMap<Ctx, MouseMode>,
     /// [mouse]'s `stick_speed`: the mouse as the right stick, times this.
     pub(super) stick_speed: f32,
+    /// Raw counts from the wheel centre to full pointing deflection, before sensitivity.
+    pub(super) point_radius: f32,
     /// The weapon wheel's keys [tab_menu]'s keep_open took (#280: the file's keep_open lacked them).
     kept_open: Vec<Key>,
     pub(super) enhanced: bool,
@@ -836,6 +838,12 @@ impl Binds {
         self.prompt_inputs_in(ctx, out).into_iter().filter(|k| k.with == 0).map(|k| k.vk).collect()
     }
 
+    fn layers(&self, ctx: Ctx) -> &'static [Ctx] {
+        // The enhanced menu table is complete. Gameplay aliases (radio on R, etc.)
+        // must not become slider actions or survive replacing a menu binding.
+        if self.enhanced && ctx == Ctx::Menu { &[Ctx::Menu] } else { ctx.layers() }
+    }
+
     /// The keymap's bindings, with `controls.ini`'s text `custom` over them (`""`:
     /// the keymap alone). Lines that do not read are said in the log.
     pub(super) fn from_text(custom: &str) -> Binds {
@@ -970,6 +978,8 @@ impl Binds {
         let long = setting("long_press_ms").and_then(|v| v.parse::<u64>().ok()).filter(|ms| (100..=5000).contains(ms)).unwrap_or(600);
         let stick_speed =
             setting("stick_speed").and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite() && (0.1..=10.0).contains(v)).unwrap_or(1.0);
+        let point_radius = setting("step_distance").and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && (8.0..=2000.0).contains(v)).unwrap_or(60.0);
         let mut mouse = HashMap::new();
         for (ctx, name) in SECTIONS {
             let mode = match setting(name).as_deref() {
@@ -983,7 +993,7 @@ impl Binds {
             };
             mouse.insert(ctx, mode);
         }
-        (Binds { list, long: Duration::from_millis(long), mouse, stick_speed, kept_open, enhanced }, problems)
+        (Binds { list, long: Duration::from_millis(long), mouse, stick_speed, point_radius, kept_open, enhanced }, problems)
     }
 
     /// The pad buttons of the game's `scheme`: the tables' (the default scheme's) or [`CLASSIC`]'s.
@@ -1072,7 +1082,7 @@ impl Binds {
     }
 
     fn inputs_in(&self, ctx: Ctx, out: Out) -> Vec<Key> {
-        let layers = ctx.layers();
+        let layers = self.layers(ctx);
         let mut keys = Vec::new();
         for (i, &layer) in layers.iter().enumerate() {
             let earlier = |k: &Key| self.list.iter().any(|o| layers[..i].contains(&o.ctx) && o.keys.contains(k));
@@ -1168,7 +1178,7 @@ impl State {
     /// PC Enhanced instead quarantines unrelated held inputs until release, preserving only
     /// the wheel opener and unchanged bindings across Foot/Aim transitions.
     pub(super) fn step(&mut self, binds: &Binds, ctx: Ctx, held: impl Fn(u8) -> bool, notch: impl Fn(u8) -> bool, now: Instant) -> Pressed {
-        let layers = ctx.layers();
+        let layers = binds.layers(ctx);
         if binds.enhanced {
             self.blocked.retain(|k| held(k.vk));
             if self.previous.is_some_and(|last| last != ctx) {
@@ -2056,6 +2066,23 @@ mod pc_enhanced_tests {
 
     fn step(s: &mut State, b: &Binds, c: Ctx, keys: &[u8], now: Instant) -> Pressed {
         s.step(b, c, |k| keys.contains(&k), |_| false, now)
+    }
+
+    #[test]
+    fn pc_enhanced_wheel_radius_uses_the_existing_mouse_setting_with_safe_bounds() {
+        assert_eq!(enhanced("[mouse]\nstep_distance = 90\n").point_radius, 90.0);
+        for value in ["0", "NaN", "-10", "999999"] {
+            assert_eq!(enhanced(&format!("[mouse]\nstep_distance = {value}\n")).point_radius, 60.0);
+        }
+    }
+
+    #[test]
+    fn pc_enhanced_menus_do_not_inherit_gameplay_radio_or_old_confirm_aliases() {
+        let b = enhanced("[menu]\nselect = G | held\n");
+        let mut state = State::new();
+        let now = Instant::now();
+        assert_eq!(step(&mut state, &b, Ctx::Menu, b"R", now), Pressed::default(), "R must not decrease the photo-menu slider through gameplay radio");
+        assert_eq!(b.keys_in(Ctx::Menu, P(A)), vec![b'G']);
     }
 
     #[test]

@@ -43,8 +43,9 @@ impl Key {
     pub fn label(self) -> Option<String> {
         self.index()?;
         let plain = match self.vk {
-            0xFF if self.modifier == 0 => "Mouse".to_owned(),
-            0xFF => return None,
+            0xFF => "Mouse".to_owned(),
+            0xFD if self.modifier == 0 => "WASD".to_owned(),
+            0xFC if self.modifier == 0 => "Arrows".to_owned(),
             0x08 => "Bksp".into(),
             0x0D => "Enter".into(),
             0x25 => "Left".into(),
@@ -111,13 +112,78 @@ pub(super) fn resolve(
 ) -> Option<Key> {
     let controls = controls(number)?;
     let first = provider(context, *controls.first()?)?;
-    // Compound icons can share one cap for mouse motion. A mixed WASD group keeps its
-    // original picture until a compound keyboard layout is implemented.
+    if controls.len() == 4 {
+        let keys: Option<Vec<_>> = controls.iter().map(|&c| provider(context, c)).collect();
+        let keys = keys?;
+        let directions = |set: &[u8]| {
+            keys.iter().all(|k| k.modifier == 0 && set.contains(&k.vk))
+                && set.iter().all(|vk| keys.iter().any(|k| k.vk == *vk))
+        };
+        if directions(b"WASD") {
+            return Some(Key {
+                vk: 0xFD,
+                modifier: 0,
+            });
+        }
+        if directions(&[0x25, 0x26, 0x27, 0x28]) {
+            return Some(Key {
+                vk: 0xFC,
+                modifier: 0,
+            });
+        }
+    }
+    // Identical controls (mouse motion) share one cap. Other fully bound groups
+    // use independent live children, so arbitrary rebinding remains accurate.
     controls
         .iter()
         .skip(1)
         .all(|&c| provider(context, c) == Some(first))
         .then_some(first)
+}
+
+fn group_class(number: u32) -> &'static [u8] {
+    static NAMES: OnceLock<Vec<Box<[u8]>>> = OnceLock::new();
+    &NAMES.get_or_init(|| {
+        (0..64)
+            .map(|n| {
+                format!("larp_keys.Group_{n}")
+                    .into_bytes()
+                    .into_boxed_slice()
+            })
+            .collect()
+    })[number as usize]
+}
+
+fn group_members(number: u32) -> Option<Vec<u32>> {
+    let group = controls(number)?;
+    if group.len() < 2 {
+        return None;
+    }
+    group
+        .iter()
+        .map(|control| {
+            super::ICONS
+                .iter()
+                .find(|(_, members)| *members == [*control])
+                .map(|(n, _)| *n)
+        })
+        .collect()
+}
+
+fn compound_controls(
+    number: u32,
+    context: usize,
+    provider: impl Fn(usize, PadControl) -> Option<Key>,
+) -> Option<Vec<u32>> {
+    let group = controls(number)?;
+    if group
+        .iter()
+        .all(|&control| provider(context, control).is_some_and(available))
+    {
+        group_members(number)
+    } else {
+        None
+    }
 }
 
 fn original_names(alternate: bool) -> &'static [Box<[u8]>] {
@@ -173,6 +239,7 @@ pub(super) fn probe_class(name: &[u8]) -> Option<&'static [u8]> {
     resolve(number, context, provider)
         .filter(|&key| available(key))
         .and_then(Key::class)
+        .or_else(|| compound_controls(number, context, provider).map(|_| group_class(number)))
         .or_else(|| {
             original_names(true)
                 .get(number as usize)
@@ -385,6 +452,62 @@ pub(super) fn classes(abc: &mut Abc, numbers: &[u32]) -> Option<()> {
             Vec::new(),
         )?;
     }
+    // A group owns two/four live single-control sprites. Each independently follows
+    // its binding revision; no bank of every possible key combination is needed.
+    let sprite = abc.ancestry(&SPRITE_ASSET_ANCESTRY[..6]);
+    let x = abc.qname(b"", b"x");
+    let y = abc.qname(b"", b"y");
+    let scale_x = abc.qname(b"", b"scaleX");
+    let scale_y = abc.qname(b"", b"scaleY");
+    let half = abc.string(b"0.5"); // DisplayObject's Number setters coerce this constant.
+    for &number in numbers {
+        let Some(members) = group_members(number) else {
+            continue;
+        };
+        if !members.iter().all(|n| numbers.contains(n)) {
+            continue;
+        }
+        let name = abc.class_name(group_class(number))?;
+        let mut code = Code::new()
+            .getlocal(0)
+            .pushscope()
+            .getlocal(0)
+            .constructsuper(0);
+        for (i, member) in members.iter().enumerate() {
+            let class = abc.class_name(&dynamic_class(*member))?;
+            code = code
+                .getlex(class)
+                .construct(0)
+                .setlocal(1)
+                .getlocal(1)
+                .pushstring(half)
+                .setproperty(scale_x)
+                .getlocal(1)
+                .pushstring(half)
+                .setproperty(scale_y)
+                .getlocal(1)
+                .pushbyte((i % 2 * 32) as u8)
+                .setproperty(x)
+                .getlocal(1)
+                .pushbyte((i / 2 * 32 + if members.len() == 2 { 16 } else { 0 }) as u8)
+                .setproperty(y)
+                .getlocal(0)
+                .getlocal(1)
+                .callpropvoid(add_child, 1);
+        }
+        abc.class(
+            name,
+            &sprite,
+            Body {
+                parameters: 0,
+                max_stack: 3,
+                locals: 2,
+                code: code.returnvoid(),
+            },
+            &[],
+            Vec::new(),
+        )?;
+    }
     Some(())
 }
 
@@ -394,6 +517,39 @@ mod tests {
 
     fn key(vk: u8) -> Key {
         Key { vk, modifier: 0 }
+    }
+
+    #[test]
+    fn compound_groups_support_default_and_rebound_direction_keys() {
+        let provider = |_, c| match c {
+            PadControl::Up => Some(key(b'W')),
+            PadControl::Down => Some(key(b'S')),
+            PadControl::Left => Some(key(b'A')),
+            PadControl::Right => Some(key(b'D')),
+            _ => None,
+        };
+        assert_eq!(resolve(8, 0, provider), Some(key(0xFD)));
+        assert_eq!(key(0xFD).label().as_deref(), Some("WASD"));
+        assert_eq!(group_members(8), Some(vec![4, 5, 6, 7]));
+        let rebound = |ctx, c| {
+            if c == PadControl::Up {
+                Some(key(b'G'))
+            } else {
+                provider(ctx, c)
+            }
+        };
+        note_available(&[key(b'G'), key(b'S'), key(b'A'), key(b'D')]);
+        assert_eq!(
+            resolve(8, 0, rebound),
+            None,
+            "custom groups need individual live caps"
+        );
+        assert_eq!(compound_controls(8, 0, rebound), Some(vec![4, 5, 6, 7]));
+        assert_eq!(
+            compound_controls(17, 0, rebound),
+            None,
+            "unresolved stick keeps artwork"
+        );
     }
 
     #[test]
@@ -485,6 +641,19 @@ mod tests {
         assert!(available.len() > 400 && available.len() <= 1024);
         let movie = Movie::parse(&bytes).unwrap();
         let classes = movie.classes().unwrap();
+        assert!(
+            bytes
+                .windows(b"Group_8".len())
+                .any(|name| name == b"Group_8"),
+            "D-pad groups need live per-direction keyboard caps"
+        );
+        assert!(
+            available.contains(&Key {
+                vk: 0xFF,
+                modifier: 0x12
+            }),
+            "menu camera motion must have a chord cap"
+        );
         for k in [
             key(b'G'),
             key(1),

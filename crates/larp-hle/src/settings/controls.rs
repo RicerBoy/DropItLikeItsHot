@@ -98,6 +98,13 @@ enum Row {
     ResetSection,
 }
 
+fn capture_modifier(event: Option<Captured>, down: &[u8]) -> Option<u8> {
+    match event {
+        Some(key) => (key.with != 0).then_some(key.with),
+        None => [0x10u8, 0x11, 0x12].into_iter().find(|m| down.contains(m)),
+    }
+}
+
 fn section_name(i: usize) -> &'static str {
     SECTION_LABELS[i].0
 }
@@ -136,16 +143,29 @@ impl Page {
     /// A poll while listening: `held` the menu's actions held (a pad's B cancels, its Y clears),
     /// `pressed` those new at this poll, `keys` the keyboard's keys down. True when the page changed.
     pub(super) fn capture(&mut self, held: u32, pressed: u32, keys: &[u8]) -> bool {
+        self.capture_profile(held, pressed, keys, rebind::enhanced_capture())
+    }
+
+    fn capture_profile(&mut self, held: u32, pressed: u32, keys: &[u8], enhanced: bool) -> bool {
         let Some(l) = self.listen.as_mut() else { return false };
         let mut down: Vec<u8> = keys.iter().map(|&k| rebind::generic(k)).collect();
         down.dedup();
-        if l.wait {
+        let event = if enhanced { rebind::take_key() } else { None };
+        if l.wait && !enhanced {
             let _ = rebind::take_mouse();
-            if down.is_empty() && held & (CONFIRM | RIGHT) == 0 && !rebind::mouse_held() {
-                l.wait = false;
-            }
+            if down.is_empty() && held & (CONFIRM | RIGHT) == 0 && !rebind::mouse_held() { l.wait = false; }
             return false;
         }
+        if l.wait {
+            // Wait for the initiating action, not an empty keyboard snapshot. A new key may
+            // already be down at the first poll after Enter/Right was released.
+            if held & (CONFIRM | RIGHT) != 0 || rebind::mouse_held() {
+                let _ = rebind::take_mouse();
+                return false;
+            }
+            l.wait = false;
+        }
+        if let Some(key) = event && !down.contains(&key.vk) { down.push(key.vk); }
         if down.contains(&ESC) || down.contains(&F10) || (pressed & BACK != 0 && down.is_empty()) {
             self.stop_listening();
             self.note = Some(("Cancelled: the keys are as they were.".into(), false));
@@ -157,8 +177,8 @@ impl Page {
             self.apply(section, action, Edit::Clear, false, &[]);
             return true;
         }
-        let modifier = [0x10u8, 0x11, 0x12].into_iter().find(|m| down.contains(m));
-        let key = rebind::take_mouse().or_else(|| down.iter().copied().find(|&k| !rebind::is_modifier(k)));
+        let modifier = capture_modifier(event, &down);
+        let key = event.map(|e| e.vk).or_else(rebind::take_mouse).or_else(|| down.iter().copied().find(|&k| !rebind::is_modifier(k)));
         let key = match (key, modifier, l.modifier) {
             (Some(vk), m, _) => Captured { vk, with: m.unwrap_or(0) },
             (None, Some(m), _) => {
@@ -207,6 +227,7 @@ impl Page {
 
     fn start_listening(&mut self, section: usize, action: &'static str, add: bool) {
         rebind::listen(true);
+        tracing::info!(section = section_name(section), action, add, "F10 controls: listening for a new binding");
         self.listen = Some(Listen { section, action, add, wait: true, modifier: None });
         self.note = Some((
             format!(
@@ -483,6 +504,65 @@ mod tests {
         assert!(p.listen.as_ref().unwrap().wait);
         assert!(!p.capture(0, 0, &[]));
         assert!(!p.listen.as_ref().unwrap().wait);
+    }
+
+    #[test]
+    fn f10_capture_g_saves_reloads_and_restores_without_restart() {
+        let root = std::env::temp_dir().join(format!("larp-rebind-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("controls.ini");
+        std::fs::write(&path, "[menu]\nselect = Mouse1, Space, Enter | held\n").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "settings::controls::tests::f10_capture_child", "--test-threads=1", "--nocapture"])
+            .env("LARP_REBIND_TEST_CHILD", "1").env("LARP_PC_ENHANCED_INPUT", "1")
+            .env("LARP_CONTROLS_INI", &path).env_remove("LARP_NATIVE_INPUT").env_remove("LARP_MNK_BINDINGS")
+            .output().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    }
+
+    #[test]
+    fn f10_capture_child() {
+        if std::env::var("LARP_REBIND_TEST_CHILD").as_deref() != Ok("1") { return; }
+        let section = SECTION_LABELS.iter().position(|(name, _)| *name == "menu").unwrap();
+        let mut page = Page { open: Some(section), ..Page::default() };
+        page.start_listening(section, "select", false);
+        assert!(!page.capture(CONFIRM, 0, &[0x0D]));
+        assert!(page.capture(0, 0, b"G"));
+        assert!(!page.listening());
+        assert_eq!(rebind::rows("menu").into_iter().find(|r| r.name == "select").unwrap().keys, "G");
+        assert!(std::fs::read_to_string(rebind::path()).unwrap().contains("select = G"));
+        let keys = crate::modules::gameinput::prompt_keys().unwrap();
+        assert_eq!(keys[section].iter().find(|(c, _)| *c == larp_core::pad::PadControl::A).unwrap().1, vec![b'G']);
+        rebind::apply("menu", "select", Edit::Default, false).unwrap();
+        let keys = crate::modules::gameinput::prompt_keys().unwrap();
+        assert_eq!(keys[section].iter().find(|(c, _)| *c == larp_core::pad::PadControl::A).unwrap().1.first(), Some(&1));
+    }
+
+    #[test]
+    fn buffered_plain_keys_do_not_take_a_modifier_pressed_later() {
+        assert_eq!(capture_modifier(Some(Captured { vk: b'G', with: 0 }), &[0x10]), None);
+        assert_eq!(capture_modifier(Some(Captured { vk: b'G', with: 0x10 }), &[]), Some(0x10));
+        assert_eq!(capture_modifier(None, &[0x10]), Some(0x10));
+    }
+
+    #[test]
+    fn original_capture_keeps_its_empty_poll_release_barrier() {
+        let mut p = Page { open: Some(1), listen: Some(Listen { section: 1, action: "jump", add: false, wait: true, modifier: None }), ..Page::default() };
+        assert!(!p.capture_profile(0, 0, b"G", false));
+        assert!(p.listen.as_ref().unwrap().wait);
+        assert!(!p.capture_profile(0, 0, &[], false));
+        assert!(!p.listen.as_ref().unwrap().wait);
+        p.cancel();
+    }
+
+    #[test]
+    fn capture_accepts_cancel_after_enter_release_without_an_empty_poll() {
+        let mut p = Page { open: Some(1), listen: Some(Listen { section: 1, action: "jump", add: false, wait: true, modifier: None }), ..Page::default() };
+        assert!(!p.capture(CONFIRM, 0, &[0x0D]));
+        assert!(p.capture_profile(BACK, BACK, &[ESC], true), "the new key must not be discarded waiting for an empty poll");
+        assert!(!p.listening());
     }
 
     #[test]

@@ -37,6 +37,7 @@ mod kbmwatch;
 pub(crate) use kbmwatch::raw_registered;
 pub(crate) mod menumouse;
 mod pcmouse;
+mod radial;
 pub(crate) mod mnk;
 mod mouse;
 mod padcursor;
@@ -1183,7 +1184,10 @@ impl State {
         // in the user's hands the keyboard is a keyboard).
         let typed = match mnk::sample(&keys) {
             Some(pad) => pad,
-            None if HOST_PAD_USED.load(Ordering::Relaxed) => PadState::default(),
+            None if HOST_PAD_USED.load(Ordering::Relaxed) => {
+                if binds::pc_enhanced() { mouse::reset_pointing(); }
+                PadState::default()
+            },
             None => fallback(&keys),
         };
         // A tap shorter than a title frame stays pressed until the title reads it (`taps`).

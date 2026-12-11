@@ -526,7 +526,7 @@ fn live_prompt_key(context: usize, control: larp_core::pad::PadControl) -> Optio
     thread_local! { static CACHE: std::cell::RefCell<Option<Cached>> = const { std::cell::RefCell::new(None) }; }
     let ctx = *CONTEXTS.get(context)?;
     let rev = config_rev();
-    let motion = crate::mouselook::installed();
+    let motion = crate::mouselook::installed() && (ctx != binds::Ctx::Menu || crate::mouselook::ui_mode() == super::menumouse::UiMode::Menu);
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache.as_ref().is_none_or(|(r, c, m, _)| *r != rev || *c != context || *m != motion) {
@@ -551,7 +551,7 @@ fn live_prompt_keys_of(b: &Binds, ctx: binds::Ctx, motion: bool) -> Vec<(larp_co
             C::LeftTrigger => Out::LeftTrigger, C::RightTrigger => Out::RightTrigger,
             C::LeftStickUp => Out::LeftStick(Dir::Up), C::LeftStickDown => Out::LeftStick(Dir::Down),
             C::LeftStickLeft => Out::LeftStick(Dir::Left), C::LeftStickRight => Out::LeftStick(Dir::Right),
-            C::RightStickUp | C::RightStickDown | C::RightStickLeft | C::RightStickRight if motion && ctx != Ctx::Menu => return Some((control, MOUSE_MOTION)),
+            C::RightStickUp | C::RightStickDown | C::RightStickLeft | C::RightStickRight if motion => return Some((control, if ctx == Ctx::Menu { Key { modifier: 0x12, ..MOUSE_MOTION } } else { MOUSE_MOTION })),
             C::RightStickUp => Out::RightStick(Dir::Up), C::RightStickDown => Out::RightStick(Dir::Down),
             C::RightStickLeft => Out::RightStick(Dir::Left), C::RightStickRight => Out::RightStick(Dir::Right),
         };
@@ -562,6 +562,13 @@ fn live_prompt_keys_of(b: &Binds, ctx: binds::Ctx, motion: bool) -> Vec<(larp_co
 /// The mouse is the right stick in the situation of the last poll ([mouse]'s
 /// `point` or `hold`, the weapon wheel's and minigames' by default).
 static MOUSE_IS_STICK: AtomicBool = AtomicBool::new(false);
+static RADIAL_POINT: std::sync::Mutex<super::radial::Point> = std::sync::Mutex::new(super::radial::Point::new());
+
+/// Capture/ownership may bypass mnk_pad entirely, so those paths reset pointing directly.
+pub(super) fn reset_pointing() {
+    *RADIAL_POINT.lock().unwrap_or_else(|e| e.into_inner()) = super::radial::Point::default();
+}
+
 
 /// The situation the title is in, as far as it can be read (`binds::Ctx`): its menus,
 /// pause and map; the weapon wheel; driving, flying or cycling (`crate::vehicle::seat_kind`);
@@ -800,6 +807,7 @@ fn set_capture(hwnd: *mut c_void, capture: bool, why: &str) {
     if capture {
         RESUME.store(false, Ordering::Relaxed);
     }
+    if !capture && binds::pc_enhanced() { reset_pointing(); }
     if CAPTURED.swap(capture, Ordering::Relaxed) == capture {
         return;
     }
@@ -855,7 +863,7 @@ pub(super) fn handle_window_message(
     }
     register_raw_mouse(hwnd);
     // F10's Controls page listening for a key: a mouse button or wheel notch is its, not the game's.
-    if binds::rebind::window_message(message, wparam) {
+    if (binds::pc_enhanced() && binds::rebind::keyboard_message(message, wparam, lparam)) || binds::rebind::window_message(message, wparam) {
         return true;
     }
     let stays = super::kbmwatch::stays();
@@ -892,7 +900,11 @@ pub(super) fn handle_window_message(
     // message is routed while the menu owns the pointer.
     if binds::pc_enhanced() {
         let ui = crate::mouselook::ui_mode();
-        if ui != super::menumouse::UiMode::None && !pad_used && !super::f10_open() {
+        // SAFETY: read-only focus query; a background window must never capture the pointer.
+        let foreground = unsafe { wm::GetForegroundWindow() } == hwnd && cursor_in_client(hwnd);
+        let menu_stick = menu_stick_allowed(ui, alt_held(), pad_used, super::f10_open(), foreground);
+        if menu_stick { set_capture(hwnd, true, "Alt+mouse menu camera"); }
+        if ui != super::menumouse::UiMode::None && !menu_stick && !pad_used && !super::f10_open() {
             set_capture(hwnd, false, "PC Enhanced menu mouse");
             RESUME.store(true, Ordering::Relaxed);
             if message == wm::WM_SETCURSOR && (lparam as u16) == wm::HTCLIENT as u16 {
@@ -970,6 +982,11 @@ pub(super) fn handle_window_message(
         _ => {}
     }
     false
+}
+
+// Generic menu analogue control (Photo Studio included); map and F10 retain their own pointer.
+fn menu_stick_allowed(ui: super::menumouse::UiMode, alt: bool, pad: bool, f10: bool, foreground: bool) -> bool {
+    ui == super::menumouse::UiMode::Menu && alt && !pad && !f10 && foreground
 }
 
 /// Captured relative motion (the game window's `WM_INPUT`, or the raw input thread's): native
@@ -1100,12 +1117,14 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     };
     let mut menu_mouse = super::pcmouse::Sample::default();
     let mut menu_mode = super::menumouse::UiMode::None;
+    let mut pointer_front = false;
     if cfg.enhanced {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
         static POINTER: std::sync::Mutex<super::pcmouse::State> = std::sync::Mutex::new(super::pcmouse::State::new());
         let window = FRONT_WINDOW.load(Ordering::Relaxed);
         // SAFETY: read-only OS queries. Mouse input is ignored outside our focused window.
         let foreground = window != 0 && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } as usize == window;
+        pointer_front = foreground;
         let physical = if foreground && !super::f10_open() {
             [1u8, 2, 4, 5, 6].into_iter()
                 .filter(|&vk| unsafe { GetAsyncKeyState(vk.into()) } < 0)
@@ -1138,11 +1157,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     };
     let notch = |vk: u8| menu_mode == super::menumouse::UiMode::None
         && ((vk == binds::WHEEL_UP && wheel > 0) || (vk == binds::WHEEL_DOWN && wheel < 0));
-    let pressed = {
+    let (pressed, ctx, rebound) = {
         let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        if STATE_REV.swap(rev, Ordering::Relaxed) != rev {
-            *state = binds::State::new();
-        }
+        let rebound = STATE_REV.swap(rev, Ordering::Relaxed) != rev;
+        if rebound { *state = binds::State::new(); }
         let ctx = state.ctx(cfg.context(world_context(), held));
         // Pending wheel notches belong to the context where they were collected.
         let changed = cfg.enhanced && state.previous.is_some_and(|last| last != ctx);
@@ -1152,7 +1170,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         }
         let notch = |vk| !changed && notch(vk);
         LOOK_KIND.store(sens_kind(ctx), Ordering::Relaxed);
-        // The key caps of prompts loaded from now on are this situation's.
+        // The live keyboard-cap provider reads this situation.
         let prompt_ctx = if cfg.enhanced && matches!(ctx, binds::Ctx::Foot | binds::Ctx::Aim)
             && matches!(crate::camdirector::active(), crate::camdirector::Director::Other(_)) {
             binds::Ctx::Unknown
@@ -1165,12 +1183,14 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         }
         larp_game::prompts::set_key_context(prompt_ctx as usize);
         MOUSE_IS_STICK.store(cfg.mouse_mode(ctx) != binds::MouseMode::Camera, Ordering::Relaxed);
-        state.step(&cfg, ctx, held, notch, std::time::Instant::now())
+        (state.step(&cfg, ctx, held, notch, std::time::Instant::now()), ctx, rebound)
     };
 
     let mut dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
     let mut dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
-    if menu_mode != super::menumouse::UiMode::None { dx = 0.0; dy = 0.0; }
+    let menu_stick = cfg.enhanced && menu_stick_allowed(menu_mode, alt_held(),
+        super::HOST_PAD_USED.load(Ordering::Relaxed), super::f10_open(), pointer_front);
+    if menu_mode != super::menumouse::UiMode::None && !menu_stick { dx = 0.0; dy = 0.0; }
     let sens = (sens(0) * look_scale()).max(0.05);
     // Raw mouse counts per poll to [-1, 1] stick deflection.
     let scale = 0.045 * sens * cfg.stick_speed;
@@ -1181,6 +1201,19 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         -1.0
     };
     let mut ry = (dy * scale * y_sign).clamp(-1.0, 1.0);
+
+    if cfg.enhanced {
+        let mut point = RADIAL_POINT.lock().unwrap_or_else(|e| e.into_inner());
+        if rebound { *point = super::radial::Point::default(); }
+        let active = ctx == binds::Ctx::TabMenu && cfg.mouse_mode(ctx) == binds::MouseMode::Point
+            && CAPTURED.load(Ordering::Relaxed) && !super::f10_open()
+            && !super::HOST_PAD_USED.load(Ordering::Relaxed);
+        if let Some([x, y]) = point.sample(active, [dx * sens * cfg.stick_speed, dy * sens * cfg.stick_speed], cfg.point_radius) {
+            rx = x;
+            // Pointing follows screen direction; invert-Y remains the camera's setting.
+            ry = -y;
+        }
+    }
 
     // Keys bound to the right stick while the mouse is still.
     if rx == 0.0 {
@@ -1300,6 +1333,30 @@ shoot_key = Mouse5
         assert_eq!((out.buttons, out.left_trigger, out.right_trigger), (A, 1.0, 0.0));
         assert_eq!((out.left_x, out.left_y, out.right_x), (0.0, 0.0, 0.5));
         assert_eq!(without_native(pad, 0), pad);
+    }
+
+    #[test]
+    fn ownership_reset_discards_the_retained_wheel_direction() {
+        {
+            let mut point = RADIAL_POINT.lock().unwrap_or_else(|e| e.into_inner());
+            point.sample(true, [0.0; 2], 60.0);
+            assert_eq!(point.sample(true, [60.0, 0.0], 60.0), Some([1.0, 0.0]));
+        }
+        reset_pointing(); // Called directly by pad ownership and capture-release paths.
+        assert_eq!(RADIAL_POINT.lock().unwrap_or_else(|e| e.into_inner()).sample(true, [0.0; 2], 60.0), Some([0.0; 2]));
+        reset_pointing();
+    }
+
+    #[test]
+    fn menu_camera_gesture_never_takes_map_or_f10_input() {
+        use super::super::menumouse::UiMode;
+        assert!(menu_stick_allowed(UiMode::Menu, true, false, false, true));
+        assert!(!menu_stick_allowed(UiMode::Menu, true, false, false, false));
+        assert!(!menu_stick_allowed(UiMode::Menu, false, false, false, true));
+        assert!(!menu_stick_allowed(UiMode::Map, true, false, false, true));
+        assert!(!menu_stick_allowed(UiMode::None, true, false, false, true));
+        assert!(!menu_stick_allowed(UiMode::Menu, true, true, false, true));
+        assert!(!menu_stick_allowed(UiMode::Menu, true, false, true, true));
     }
 
     #[test]

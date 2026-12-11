@@ -545,7 +545,7 @@ pub(crate) struct Meets {
 
 fn meets_in(binds: &Binds, section: &str, name: &str, key: Captured) -> Meets {
     let Some(ctx) = ctx_of(section) else { return Meets { here: Vec::new(), general: Vec::new() } };
-    let general = if ctx == Ctx::General { Vec::new() } else { conflicts_in(binds, Ctx::General, name, key.into()) };
+    let general = if ctx == Ctx::General || (binds.enhanced && ctx == Ctx::Menu) { Vec::new() } else { conflicts_in(binds, Ctx::General, name, key.into()) };
     Meets { here: conflicts_in(binds, ctx, name, key.into()), general }
 }
 
@@ -701,10 +701,52 @@ pub(crate) fn not_in_use() -> Option<&'static str> {
 static LISTENING: AtomicBool = AtomicBool::new(false);
 static MOUSE_VK: AtomicU8 = AtomicU8::new(0);
 
+#[derive(Default)]
+struct KeyEvents { pending: Option<Captured> }
+
+impl KeyEvents {
+    fn note(&mut self, message: u32, vk: u8, repeat: bool, modifier: u8) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        match message {
+            wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN => {
+                if !repeat && !is_modifier(vk) && self.pending.is_none() {
+                    self.pending = Some(Captured { vk, with: modifier });
+                }
+                true
+            }
+            wm::WM_KEYUP | wm::WM_SYSKEYUP => true,
+            _ => false,
+        }
+    }
+}
+
+static KEY_EVENTS: std::sync::Mutex<KeyEvents> = std::sync::Mutex::new(KeyEvents { pending: None });
+
+/// Preserve a complete key tap between input polls, but only while F10 explicitly listens.
+/// Nothing is recorded during ordinary gameplay or text entry.
+pub(in crate::modules::gameinput) fn keyboard_message(message: u32, wparam: usize, lparam: isize) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    if !LISTENING.load(Ordering::Relaxed) || wparam > 0xFF
+        || !matches!(message, wm::WM_KEYDOWN | wm::WM_KEYUP | wm::WM_SYSKEYDOWN | wm::WM_SYSKEYUP) { return false; }
+    // SAFETY: read-only modifier snapshot at the key event (before a short chord is released).
+    let modifier = [0x10u8, 0x11, 0x12].into_iter().find(|&vk| unsafe { GetAsyncKeyState(vk.into()) } < 0).unwrap_or(0);
+    KEY_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).note(message, generic(wparam as u8), lparam & (1 << 30) != 0, modifier)
+}
+
+pub(crate) fn take_key() -> Option<Captured> {
+    KEY_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).pending.take()
+}
+
+
+pub(crate) fn enhanced_capture() -> bool { super::pc_enhanced() }
+
 /// The page listens for a key (or stops): mouse buttons and wheel notches go to it, not the game.
 pub(crate) fn listen(on: bool) {
-    LISTENING.store(on, Ordering::Relaxed);
+    LISTENING.store(false, Ordering::Relaxed);
     MOUSE_VK.store(0, Ordering::Relaxed);
+    let _ = take_key();
+    LISTENING.store(on, Ordering::Relaxed);
 }
 
 /// A window message while listening (`mouse.rs`'s window handler): a mouse button or a wheel notch
@@ -773,6 +815,30 @@ fn held_mouse() -> Option<u8> {
 }
 
 /// Whether `name` parses back to `vk` (the names this writes are ones the reader knows).
+#[cfg(test)]
+mod key_event_tests {
+    use super::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    #[test]
+    fn a_short_keyboard_chord_survives_key_up_before_the_next_poll() {
+        let mut events = KeyEvents::default();
+        assert!(events.note(wm::WM_KEYDOWN, b'G', false, 0x10));
+        assert!(events.note(wm::WM_KEYUP, b'G', true, 0));
+        assert_eq!(events.pending.take(), Some(Captured { vk: b'G', with: 0x10 }));
+        assert_eq!(events.pending.take(), None);
+    }
+    #[test]
+    fn repeats_and_modifiers_do_not_replace_the_first_new_key() {
+        let mut events = KeyEvents::default();
+        events.note(wm::WM_KEYDOWN, 0x10, false, 0x10);
+        events.note(wm::WM_KEYDOWN, 0x0D, true, 0);
+        assert_eq!(events.pending, None);
+        events.note(wm::WM_KEYDOWN, b'G', false, 0);
+        events.note(wm::WM_KEYDOWN, b'H', false, 0);
+        assert_eq!(events.pending, Some(Captured { vk: b'G', with: 0 }));
+    }
+}
+
 #[cfg(test)]
 fn round_trips(vk: u8) -> bool {
     vk_name(vk).is_some_and(|n| super::parse_vk(&n) == Some(vk))
