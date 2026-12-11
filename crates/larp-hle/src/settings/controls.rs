@@ -4,7 +4,7 @@
 //! mouse button makes a combination, one let go alone is the key). A key another action of the
 //! section already has is said, to keep on both or swap. The change is written into controls.ini
 //! (that line of that section, the rest of the file as it was) and pressed by the stand-in pad
-//! from the next poll; the prompts that load from then on show it. Y sets an action back to the
+//! from the next poll; PC Enhanced live prompts also refresh already-loaded caps. Y sets an action back to the
 //! shipped keys; each section's last row sets the section back, and the situations' last row
 //! every section.
 //!
