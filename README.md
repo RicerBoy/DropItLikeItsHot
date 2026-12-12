@@ -14,7 +14,6 @@ in.
 - [What you need](#what-you-need)
 - [Quick start](#quick-start)
 - [What's new in 1.3](#whats-new-in-13)
-- [Bench results](#bench-results)
 - [Settings](#settings)
 - [Controls](#controls)
 - [Troubleshooting](#troubleshooting)
@@ -32,7 +31,7 @@ in.
 - 16 GB of RAM at least, 32 GB recommended. The game on an SSD.
 - A current graphics driver. DLSS needs an NVIDIA RTX card; other cards use FSR.
 - Resizable BAR on in the BIOS is recommended. On Windows 11 24H2 or later with Resizable BAR on, larp writes some
-  of the game's data straight into card memory (faster); other PCs use a copy queue instead.
+  of the game's data straight into card memory; other PCs use a copy queue instead.
 
 ## Quick start
 
@@ -52,7 +51,7 @@ in.
    longer on CPUs with fewer cores). Later it only does what changed: after an update, a driver update, some setting
    changes, or new pipelines from the last session. Cancel starts the game at once; the next Play goes on where it
    stopped. The first session in the world still makes some pipelines while you play, so expect some stutter at
-   first; later starts are much faster.
+   first; later starts reuse what was made.
 7. **Play.** In the game, F10 opens larp's settings menu and F1 (or F9) the performance panel.
 
 **Updating:** unzip the new version into a new folder beside the old one and start its launcher. It offers to bring
@@ -63,22 +62,19 @@ over from an older version…**. Nothing in the old folder is deleted.
 
 The full list, with every switch, is in [CHANGELOG.md](CHANGELOG.md).
 
-### Smoothness and performance
+### Frame delivery and loading
 
-- **Far fewer long frames.** These changes are now on by default: the game's graphics heap and buffer objects
-  written straight into card memory (PCs with GPU upload heaps), a new texture budget that lets streamed textures
-  go by where they are on the map, kept textures sized to the card's spare memory, the driver's shader cache
-  trimmed only at quiet times, narrower barriers between compute passes and ray-tracing builds, and the D3D12
-  runtime's background shader work off. Together: 1% lows from 24.3 to 33.3 fps and long frames from 4.6 a minute to none, at the same average fps
-  (see [Bench results](#bench-results)).
-- **Smooth frame pacing is the default.** Frames come at one even rate instead of quick-slow-quick. It no longer
-  locks slower PCs at 20 fps: a frame is held at most a fifth over the typical frame.
-- **GPU submissions prepared on a thread of larp's own**, so the game's submit thread no longer spends about 8 to
-  9 ms a frame inside them. Fewer clock reads, mesh pipelines compiled before first use and the buffer-view pass made
-  ahead of the frame add about 7% fps on our pan test.
+- **Fewer long frames.** These are now on by default: the game's graphics heap and buffer objects written straight
+  into card memory (PCs with GPU upload heaps), a texture budget that lets streamed textures go by where they are on
+  the map, kept textures sized to the card's spare memory, the driver's shader cache trimmed only at quiet times,
+  narrower barriers between compute passes and ray-tracing builds, and the D3D12 runtime's background shader work off.
+- **Smooth frame pacing is the default.** Frames come at one even rate instead of quick-slow-quick. A frame is held
+  at most a fifth over the typical frame, so slower PCs are not locked to a low rate.
+- **GPU submissions are prepared on a thread of larp's own** instead of the game's submit thread. Fewer clock reads,
+  mesh pipelines compiled before first use and the buffer-view pass made ahead of the frame come with it.
 - **Shorter first-start wait.** Pipelines compile largest first and, while the game waits at its menu, on every
   logical processor. Pipeline chunks make the pipelines of the places around you before the game asks for them.
-- **A steadier, closer time estimate while shaders are prepared.** "About N min left" now covers the whole job,
+- **A steadier time estimate while shaders are prepared.** "About N min left" now covers the whole job,
   learns this PC's own speed (kept in the cache, so the next Play starts from it), counts down smoothly between
   updates and never says 0 while work remains.
 - **The shader cache cleans itself.** Old shader sets, pipelines of old drivers and leftovers of a crash are
@@ -181,39 +177,6 @@ The full list, with every switch, is in [CHANGELOG.md](CHANGELOG.md).
 - Bring over finds older versions in nested folders; Reset controls resets the whole keyboard and mouse section;
   Enter makes a new line in Further switches.
 
-## Bench results
-
-Measured on 2026-12-09 for 1.3. Each row is one run with one change on top of the baseline; the last row is
-everything together, as 1.3 ships it.
-
-| Setting | Fit fps | 1% low | Long frames/min |
-|---|---:|---:|---:|
-| baseline (before) | 38.7 | 24.3 | 4.6 |
-| heap writes in place | 39.0 | 28.4 | 1.6 |
-| + buffer objects in place | 39.9 | 29.9 | 0.6 |
-| texture budget v2 | 41.1 | 26.5 | 1.4 |
-| + kept-texture cap + quiet driver trims | 39.6 | 31.6 | 0.6 |
-| compute barrier narrowing | 41.1 | 26.5 | 1.8 |
-| RT build barriers | 39.6 | 28.1 | 2.2 |
-| D3D12 background shader work off | 38.4 | 27.7 | 2.0 |
-| **all of the above (1.3 default)** | **38.9** | **33.3** | **0.0** |
-
-**In short:** average fps is unchanged within noise (single runs differ by about ±2 fps), 1% lows are up 37%, and
-long frames went from 4.6 a minute to none.
-
-**How it was measured:**
-
-- RTX 5080, 1440p output, DLSS Quality (Super Resolution, no Ray Reconstruction), no frame generation, 60 fps cap.
-  Frame pacing was set to cap for measuring (players get smooth pacing by default).
-- A fixed save at a fixed spot (a house on the coast), and 5 minutes of continuous side-to-side camera pans in each
-  run. One run per setting.
-- **Fit fps:** the frame rate fitted at a fixed draw count (a line fit of fps against the scene's draws), so runs
-  that saw busier or quieter views compare fairly.
-- **1% low** and **long frames** (over 50 ms) per minute come from PresentMon-style frame times.
-
-The earlier record, 1.2.3 at its defaults, was 33.9 fps with Ray Reconstruction on. That is a different mode (Ray
-Reconstruction costs about 2 ms a frame), so it is not directly comparable with the table.
-
 ## Settings
 
 ### The launcher
@@ -238,10 +201,10 @@ the other. Launcher settings live in `%LOCALAPPDATA%\larp-launcher\launcher.ini`
 | Frame rate cap | **60** (the default) | 30 and 40 hold the game's real frames at that rate however fast your card is; frame generation adds pictures, not responsiveness. |
 | Frame pacing | **Smooth** (the default; F10 > Display) | Even frame times. `Cap` is the cap alone. |
 | Upscaler | **DLSS** on RTX cards, **FSR** elsewhere | DLSS Quality on 16 GB cards; Balanced on 10 to 12 GB; Performance on 8 GB cards and laptops. |
-| Ray Reconstruction | On (the default on RTX) or Off | On: cleaner ray tracing. Off: about 2 ms a frame faster (our benches run with it off). |
+| Ray Reconstruction | On (the default on RTX) or Off | On: cleaner ray tracing. Off: DLSS without Ray Reconstruction. |
 | Frame generation | **2x** with the Automatic generator | Automatic is Skodar on RTX 40/50 cards, DLSS on RTX 20/30 cards with the MFG Unlocker, and FSR on other cards. |
 | Texture detail | **Full**; **1 level down** on 8 to 12 GB cards if memory fills | Each level down takes about three quarters off the nearest textures' memory. |
-| Ray tracing | **Auto** (the default) | The console's own, with larp's Low structures, as the benches ran. |
+| Ray tracing | **Auto** (the default) | The console's own, with larp's Low structures. |
 | HDR | HDR10 when Windows' HDR is on | Then pick a tone mapper (Launcher > Display, or F10 > Display): RenoDRT, ACES, DICE, Reinhard or the game's curve (off by default). |
 
 More frame generation. The frame generators are **Skodar** (DLSS frame generation through NVIDIA Streamline, which
@@ -291,11 +254,10 @@ except two that larp runs at Low:
 | Ray-traced moving shadows | On | On | the console's | |
 | Soft shadows | High | High | **Low** | above Low: 16 x 16 shadow blocks (#180) |
 
-Larp runs the structures at Low because Series X's High costs card time (every bench and the 1.3 numbers ran at
-Low), and soft shadows at Low because the consoles' High shows the #180 blocks.
+Larp runs the structures at Low, and soft shadows at Low because the consoles' High shows the #180 blocks.
 
 **Since 1.3.1** the ray-tracing structures and the ray-traced sun and lamp shadows are held at Low (their default)
-again, as in 1.3 RC4: settings files of older builds often held Medium for them, which cost about 12% fps. In a
+again, as in 1.3 RC4: settings files of older builds often held Medium for them. In a
 player's run `settings.ini` takes only `default` or `low` for these three (another value is refused with a line in
 the log and runs the default), F10 does not show their rows, and the launcher's Ray tracing row offers Auto, Low and
 Custom (an Ultra, High or Medium chosen before runs as Auto). Developer mode allows every value. What follows holds for the other settings, and for these three
@@ -460,6 +422,9 @@ The replacement shaders are not in the repository and are not distributed by it 
 game's own shader programs; see [docs/asset-policy.md](docs/asset-policy.md)). A build without them still runs, with
 the translator's own output in their place. The details, and the tester package (`scripts\package-testers.ps1`),
 are in [docs/SWITCHES.md](docs/SWITCHES.md#building).
+
+Text in the repository (code comments, this README, the changelog, `docs/SWITCHES.md`, the guides) says what a
+change does, not how much faster it is: no fps figures, percentages or bench results.
 
 ## Credits
 
