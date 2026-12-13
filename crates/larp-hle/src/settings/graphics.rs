@@ -29,6 +29,7 @@ pub(super) struct Preset {
 struct Catalog {
     rows: Vec<Row>,
     presets: Vec<Preset>,
+    notes: Vec<(&'static str, &'static str)>,
 }
 
 const SOURCE: &str = include_str!("graphics.txt");
@@ -40,6 +41,7 @@ fn catalog() -> &'static Catalog {
         for line in SOURCE.lines().filter(|s| !s.starts_with('#') && !s.is_empty()) {
             let fields: Vec<_> = line.split('|').collect();
             match fields.as_slice() {
+                ["note", key, note] => data.notes.push((key, note)),
                 ["preset", name, values] => {
                     let values = values.split_whitespace().collect::<Vec<_>>().try_into().expect("five RT values");
                     data.presets.push(Preset { name, values });
@@ -54,6 +56,10 @@ fn catalog() -> &'static Catalog {
 
 pub(super) fn row(key: &str) -> Option<&'static Row> {
     catalog().rows.iter().find(|r| r.key == key)
+}
+
+pub(super) fn note(key: &str) -> Option<&'static str> {
+    catalog().notes.iter().find_map(|&(k, text)| (k == key).then_some(text))
 }
 
 pub(super) fn presets() -> &'static [Preset] {
@@ -97,9 +103,24 @@ mod tests {
     use larp_game::settings::{SETTINGS, When};
 
     #[test]
+    fn guidance_does_not_unlock_developer_settings() {
+        let mut seen = std::collections::HashSet::new();
+        for line in SOURCE.lines().filter(|s| s.starts_with("note|")) {
+            let fields: Vec<_> = line.split('|').collect();
+            assert_eq!(fields.len(), 3);
+            let key = fields[1];
+            assert!(seen.insert(key), "{key}");
+            assert!(SETTINGS.iter().any(|s| s.key == key && s.experimental()), "{key}");
+            assert!(row(key).is_none() && !fields[2].is_empty(), "{key}");
+            assert_eq!(note(key), Some(fields[2]));
+        }
+        assert_eq!(seen.len(), 16);
+    }
+
+    #[test]
     fn shared_rows_match_the_title_settings_and_holdbacks() {
         let mut seen = std::collections::HashSet::new();
-        for spec in SOURCE.lines().filter(|s| !s.starts_with('#') && !s.is_empty() && !s.starts_with("preset|")) {
+        for spec in SOURCE.lines().filter(|s| !s.starts_with('#') && !s.is_empty() && !s.starts_with("preset|") && !s.starts_with("note|")) {
             let fields: Vec<_> = spec.split('|').collect();
             let key = fields[1];
             let def = SETTINGS.iter().find(|d| d.key == key).unwrap();

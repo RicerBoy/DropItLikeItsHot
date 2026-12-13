@@ -1,12 +1,43 @@
 # View | ini key | label | application | choices | explanation
 simple|global_illumination_quality|Global illumination|reset|low medium high ultra|Controls indirect light. Ultra also changes reflection resolution. Both Xbox profiles use Medium. Check cars and glass for grid artifacts on Ultra.
-simple|shadow_soft_shadows|Soft shadows|reset|low medium high ultra|Controls shadow softness. DILH defaults to Low. Both Xbox profiles use High.
+simple|shadow_soft_shadows|Soft shadows|reset|low medium high ultra|Changes the shadow filter. Each tier requests a different filter setting. DILH defaults to Low. Both Xbox profiles use High.
 simple|rt_clarity|RT denoiser clarity|now|off crisp gi max raw auto|Off keeps the game's filters. Crisp changes GI and reflection filtering. GI changes only indirect light. Max also changes trace range and cache updates. Raw and Auto need active Ray Reconstruction or fall back to Crisp.
 advanced|bvh_quality|RT geometry detail|now|low medium high ultra ultra+|Changes the detail of the structures used to trace rays. Ultra+ is untested. The RT preset also changes this value.
 advanced|rt_dynamic_shadows|RT moving shadows|now|off on|Ray-traced shadows from moving objects. Both Xbox profiles use On.
 advanced|rt_lod_light_shadows|RT distant lights|now|off on|Ray-traced shadows from distant lights. Both Xbox profiles use Off.
 experimental|gi_high_plus|GI High+|restart|off on|Only for High global illumination. Extends the screen-space march and enlarges the probe atlas. Reflection resolution stays at High's setting.
-experimental|reflection_quality|Reflection quality|reset|low medium high ultra|Controls the game's reflection quality setting. GI can limit the tracing resolution. Differences between the individual tiers need verification.
+experimental|reflection_quality|Reflection quality|reset|low medium high ultra|Low selects a smaller reflection target in one pass. Medium to Ultra share the larger size there. GI also controls the ray-tracing grid.
+experimental|directional_shadow_quality|Sun shadow maps|reset|low medium high ultra|The base map widths are 1536, 1280, 2048 and 4096 from Low to Ultra. Medium is smaller than Low. RT sun shadows have a separate limit.
+experimental|local_shadow_quality|Lamp shadow maps|reset|low medium high ultra|The requested sizes are 384, 512, 512 and 1024 from Low to Ultra. Medium and High share a size. Ultra also changes other lamp settings.
+experimental|shadow_alpha_shadow_quality|See-through shadows|now|low medium high ultra|When active, these maps use a quarter, half, full or half of the sun map width from Low to Ultra. High is largest. Restart to compare allocations.
+experimental|shadow_grass_shadows|Grass shadows|now|low medium high ultra|Low disables the grass shadow flag. Medium and above enable it. Compare grass in direct sunlight.
+experimental|directional_screen_space_shadow_quality|Sun contact shadows|now|0 1 2 3|Sets a screen-space shadow parameter. Its blend reaches the upper limit at 1. Higher values are kept for comparison.
+experimental|world_height_shadow_quality|Height-map shadows|now|0 1 2 3|Controls a terrain shadow parameter. Its blend reaches the upper limit at 1. Compare distant terrain.
+experimental|lighting_quality|Lighting detail|now|low medium high ultra|One lighting pass distinguishes Low from Medium and above. Global illumination and water lighting have their own controls.
+experimental|alpha_transmission|Light through leaves|now|low medium high ultra|Changes light transmission through thin materials such as foliage and cloth. Low selects one mode and higher values select another.
+experimental|water_lighting_quality|Water lighting|reset|low medium high ultra|One water lighting path switches on above Low. Water simulation and reflection dimensions are separate.
+experimental|subsurface_scatter_quality|Skin light scattering|reset|low medium high ultra|Controls light passing through skin and similar surfaces. One rendering path switches at High. Compare faces under side lighting.
+experimental|texture_streaming_quality|Texture streaming|now|low medium high ultra|The game changes several streaming rules above Low and some again at High or Ultra. Texture detail separately limits which mip levels DILH requests.
+experimental|imposter_quality|Distant stand-ins|now|low medium high ultra|Controls flat substitutes for distant objects. Two detail parameters agree at Low and Medium, then change at High and Ultra.
+experimental|decal_quality|Decals|now|low medium high ultra|A decal path changes at High. Compare surface markings at the same distance.
+experimental|fur_display_quality|Fur detail|now|low medium high ultra|A fur rendering path changes at High. Compare the same animal at a fixed distance.
+# Developer guidance only. No launcher row or player access.
+note|desired_fps|Use Frame rate and frame pacing to change the cap. This older request is stored separately.
+note|graphics_quality_preset|This saved number is separate from the launcher's presets, which write several settings.
+note|texture_quality|Texture streaming and DILH's texture detail limit have separate controls. This general quality field has no confirmed effect.
+note|volumetrics_quality|Volumetric lighting and the raymarch resolution limit have their own settings.
+note|water_quality|Lighting, waves and simulation have separate controls. A single water tier has no confirmed effect.
+note|async_compute_enabled|This title request does not establish how the PC renderer schedules compute work.
+note|transfer_queues_enabled|This title request does not establish how the PC renderer schedules transfers.
+note|grass_lod|Grass draw distance has no confirmed response here. Grass shadows have a separate control.
+note|hair_gpu_memory_budget|This budget alone cannot establish how much memory hair rendering allocates.
+note|ped_max_texture_quality|A texture limit for people is separate from the streaming setting. Its effect needs a controlled comparison.
+note|pom_quality|Parallax detail needs a matched surface and camera angle to verify this field.
+note|shadow_long_shadows|The sun shadow map setting is separate. A change to shadow length has yet to be demonstrated.
+note|sharpen_intensity|The game's extra sharpening strength is separate from the upscaler sharpening control.
+note|ssro_sample_count|This sample count has no confirmed connection to the reflection tracing grid.
+note|water_reflection_ssr|This water reflection request is separate from lighting on water. Its effect needs a matched water scene.
+note|map_msaa|This menu-map flag has no confirmed effect on the world image or on the map.
 # Preset | name | sun and lamp shadows, geometry, moving shadows, distant lights
 preset|auto|default default default default default
 preset|ultra|low low ultra on on
