@@ -580,6 +580,18 @@ namespace Larp
             }
         }
 
+        // Select the catalogue once, before the launcher builds its pages.
+        public static Opt[] ForStore(Store store)
+        {
+            Opt[] original = Options(ExtraResolutions(store));
+            store.Graphics = null;
+            if (!GraphicsControls.Enabled(store)) return original;
+            var list = new List<Opt>(original);
+            store.Graphics = new GraphicsControls(list);
+            store.Graphics.Overrides(store);
+            return list.ToArray();
+        }
+
         // Every row. A new one is one entry here: its group says where it is shown, Ini or Env where larp
         // reads it (launcher\tests check both against larp's source). Two values make segments, more a list,
         // unless Kind says otherwise; Notes are a line about each value in the open list, Tags a word beside it.
@@ -710,7 +722,9 @@ namespace Larp
                 new string[] { "crisp", "off" },
                 new string[] { "Crisp", "Off (the game's own)" },
                 "Tunes the game's reflection and global illumination denoisers. Crisp: a light two-pass reflection filter, shorter reflection and GI history, 1.5x reflection range and GI probes updated a little more often, for DLSS and DLSS Ray Reconstruction alike. Off: the game's own denoisers." + f10)
-                { Ini = "rt_clarity", Notes = new string[] { "Sharper reflections and bounce light.", "The game's own denoisers." } });
+                { Ini = "rt_clarity", Notes = new string[] { "Sharper reflections and bounce light.", "The game's own denoisers." },
+                  NamesFor = s => new string[] { "Crisp", s.Get("rt_clarity", "off") == "crisp" || s.Get("rt_clarity", "off") == "off"
+                      ? "Off (the game's own)" : "Custom (kept)" } });
             list.Add(new Opt(Group.Game, "console", "Console", "series-x",
                 new string[] { "series-x", "series-s" },
                 new string[] { "Xbox Series X", "Xbox Series S (lighter)" },
@@ -972,6 +986,7 @@ namespace Larp
         // with Controller, the others (Play with, Button prompts) in either.
         public static bool ShownIn(Opt o, Store s)
         {
+            if (s.Graphics != null && !s.Graphics.Shown(s, o)) return false;
             bool pad = PadOnly(s);
             if (o.Group == Group.Keyboard) return !pad;
             return o.Mode == null || o.Mode == (pad ? PadMode : "kbm");
@@ -1253,7 +1268,12 @@ namespace Larp
             foreach (Opt o in opts)
             {
                 string v;
-                if (o.Ini == null || !file.TryGetValue(o.Ini, out v) || !o.Has(v)) continue;
+                if (o.Ini == null || !file.TryGetValue(o.Ini, out v)) continue;
+                if (!o.Has(v))
+                {
+                    if (s.Graphics == null && o.Key == "rt_clarity") s.Set(o.Key, v);
+                    continue;
+                }
                 if (first && o.Has(s.Get(o.Key, ""))) continue;
                 s.Set(o.Key, v);
             }
@@ -1272,6 +1292,7 @@ namespace Larp
                 int at = Array.FindIndex(o.Presets, p => p != null && Array.TrueForAll(o.Inis, k => (file.ContainsKey(k) ? file[k] : "default") == p[Array.IndexOf(o.Inis, k)]));
                 s.Set(o.Key, at < 0 ? "custom" : o.Values[at]);
             }
+            if (s.Graphics != null) s.Graphics.Read(s, file);
         }
 
         // Once (1.3): Haptics are on by default since 1.3, and earlier launchers wrote their default, off, into
@@ -1340,7 +1361,7 @@ namespace Larp
         public static string Push(Store s, Opt[] opts, string ini)
         {
             Dictionary<string, string> set = new Dictionary<string, string>();
-            foreach (Opt o in opts) if (o.Ini != null) set[o.Ini] = o.Of(s);
+            foreach (Opt o in opts) if (o.Ini != null && (s.Graphics == null || !s.Graphics.Owns(o))) set[o.Ini] = o.Of(s);
             if (set.ContainsKey("upscaler") && set["upscaler"] == "dlss" && Value(s, opts, "rr") == "on") set["upscaler"] = "dlss-rr";
             // The themes and the game's language (1.4) only when picked: at their defaults nothing is written, and a
             // picked one is taken out.
@@ -1350,11 +1371,24 @@ namespace Larp
             Dictionary<string, string> file = GameIni.Read(ini);
             foreach (Opt o in opts)
             {
+                if (s.Graphics != null && s.Graphics.Owns(o)) continue;
+                // F10 accepts more denoisers than the legacy row. Do not replace those or
+                // a future value with the fallback on Play, even if the file changed since Pull.
+                string saved;
+                if (o.Key == "rt_clarity" && !s.ClarityPicked && file.TryGetValue(o.Ini, out saved) && !o.Has(saved))
+                    set.Remove(o.Ini);
                 string[] texts = o.Inis == null ? null : o.Presets[Array.IndexOf(o.Values, o.Of(s))];
                 for (int k = 0; texts != null && k < texts.Length; k++)
                     if (texts[k] != "default" || file.ContainsKey(o.Inis[k])) set[o.Inis[k]] = texts[k];
             }
-            return GameIni.Write(ini, set);
+            if (s.Graphics != null) s.Graphics.Write(file, set);
+            string failed = GameIni.Write(ini, set);
+            if (failed == null)
+            {
+                s.ClarityPicked = false;
+                if (s.Graphics != null) s.Graphics.Written();
+            }
+            return failed;
         }
 
         // The folder to show for a log path: the path's own folder if it is a file, else the path, made if missing.
@@ -1414,6 +1448,7 @@ namespace Larp
             // Play gives larp.exe none of the LARP_ variables the launcher was started with (Shell.cs Start): the extra
             // resolutions' switch is the one carried over, so F10 offers the sizes the launcher's rows do.
             if (WordOn(Environment.GetEnvironmentVariable(ExtraResolutionsSwitch))) env[ExtraResolutionsSwitch] = "1";
+            if (GraphicsControls.Enabled(s)) env[GraphicsControls.Switch] = "1";
             foreach (string item in ExtraItems(s.Get("extra", "")))
             {
                 int eq = item.IndexOf('=');
@@ -1637,7 +1672,7 @@ namespace Larp
                     larp = Path.Combine(Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "bin"), "larp.exe");
                 }
                 Store store = Store.Load();
-                Console.Write(Settings.Describe(store, Settings.Options(Settings.ExtraResolutions(store)), larp));
+                Console.Write(Settings.Describe(store, Settings.ForStore(store), larp));
                 Console.WriteLine("# CPU build: " + CpuLevel.Choose(store, larp).Line);
                 return 0;
             }

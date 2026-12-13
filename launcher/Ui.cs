@@ -17,6 +17,8 @@ namespace Larp
     // it elsewhere, for tests): key=value lines; in a value a line break is written as \n, a backslash as two.
     class Store
     {
+        public GraphicsControls Graphics;
+        public bool ClarityPicked;  // A deliberate change in the original two-choice row.
         public static readonly string Dir = Environment.GetEnvironmentVariable("LARP_LAUNCHER_DIR") ?? Home();
         public static readonly string LogDir = Path.Combine(Dir, "logs");
         readonly Dictionary<string, string> values = new Dictionary<string, string>();
@@ -171,7 +173,7 @@ namespace Larp
     }
 
     // Where a row is shown: the page of the window's sidebar it is on.
-    enum Group { Game, Display, Upscaling, FrameGen, Picture, Controls, Keyboard, Advanced, Addons }
+    enum Group { Game, Display, Upscaling, FrameGen, Picture, Controls, Keyboard, Advanced, Addons, Rendering }
 
     // A row's control: a drop-down list, the values side by side, or a slider over them.
     enum Kind { List, Segments, Slider }
@@ -1986,7 +1988,7 @@ namespace Larp
             // A render value the consoles don't use asks first, Cancel the default (RenderMarks); Cancel keeps the old.
             string warn = RenderMarks.Warning(o, v);
             if (warn != null && !AskRender(FindForm(), warn, o.Label)) { Fill(); return; }
-            store.Set(o.Key, v);
+            GraphicsControls.Pick(store, o, v);
             store.Save();
             Explain(o);
             changed();

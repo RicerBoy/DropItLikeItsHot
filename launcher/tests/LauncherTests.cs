@@ -1184,6 +1184,7 @@ namespace Larp
             Same("vignette: off still turns it off", Env(Stored("vignette", "off"), opts).Contains("LARP_NO_VIGNETTE=1") + " " + Env(Stored("vignette", "on"), opts).Contains("LARP_NO_VIGNETTE"), "True False");
 
             BugReportFiles();
+            GraphicsTests();
             Tests14(opts, args.Length > 0 ? args[0] : ".");
 
             Console.WriteLine(fails == 0 ? "launcher tests: all pass" : "launcher tests: " + fails + " failed");

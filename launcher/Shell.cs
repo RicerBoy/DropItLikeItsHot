@@ -71,7 +71,7 @@ namespace Larp
 
         public MainForm()
         {
-            opts = Settings.Options(Settings.ExtraResolutions(store));
+            opts = Settings.ForStore(store);
             Text = "dilih-stable " + Version;
             FormBorderStyle = FormBorderStyle.Sizable;
             StartPosition = FormStartPosition.Manual;
@@ -493,6 +493,7 @@ namespace Larp
         // After a row's new value (an options panel's `changed`): settings.ini, the mode, every page again.
         void Changed()
         {
+            if (store.Graphics != null) foreach (OptionsPanel p in panels) p.Grey();
             if (store.Error != null) Say("Your launcher settings could not be saved: " + store.Error, true);
             Push();
             ModeShown();

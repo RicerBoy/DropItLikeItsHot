@@ -1,5 +1,9 @@
 ﻿# larp-dilih changelog
 
+## Unreleased
+
+- Try Simple and Advanced graphics controls in the launcher and F10 with `GRAPHICS_CONTROLS=1` in Further switches. Reopen the launcher after changing the switch. Both menus show when the five ray tracing settings form a custom mix.
+
 ## dilih-stable 1.4.1 (2026-12-12)
 
 ### Changed

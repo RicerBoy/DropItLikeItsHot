@@ -14,10 +14,10 @@
 
 use std::time::{Duration, Instant};
 
-use larp_game::settings::{Page, TOPICS, Target, When, World};
+use larp_game::settings::{Page, TOPICS, Target, Topic, When, World};
 use larp_gpu::overlay::{self, Menu as View, MenuRow, Pad, Tag, VISIBLE_ROWS};
 
-use super::{Pick, QUEUED, State, file, save, state};
+use super::{Pick, QUEUED, State, file, graphics, save, state};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -48,6 +48,10 @@ const CONTROLS: usize = TOPICS.len();
 
 #[derive(Default)]
 pub(super) struct Menu {
+    // None keeps the legacy menu. Simple and Advanced are local to this session.
+    graphics: Option<bool>,
+    /// The displayed graphics rows include a pending request. Redraw after the title drains the queue.
+    waiting: bool,
     open: bool,
     page: usize,
     /// Per page: the row the cursor is on and the first one shown.
@@ -78,9 +82,17 @@ pub(super) struct Menu {
     confirm: Option<(Item, Instant)>,
 }
 
+impl Menu {
+    pub(super) fn new() -> Self {
+        Self { graphics: graphics::starting_view(), ..Self::default() }
+    }
+}
+
 /// A row of a page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Item {
+    GraphicsView,
+    RtPreset,
     /// An option, by index into the state's.
     Opt(usize),
     OpenLog,
@@ -111,7 +123,18 @@ const HIDDEN_HINT: &str = "Some settings are hidden: DEV=1 in the launcher's Fur
 /// A row greyed out by another ([`idle`]) stays: it can change once that one does.
 fn hidden(s: &State, o: usize) -> bool {
     let opt = &s.opts[o];
-    !larp_core::sense::dev() && (offered(opt.def) < 2 || opt.env.is_some() || opt.def.experimental())
+    if larp_core::sense::dev() {
+        return false;
+    }
+    if offered(opt.def) < 2 {
+        return true;
+    }
+    if let Some(advanced) = s.menu.graphics
+        && let Some(row) = graphics::row(opt.def.key)
+    {
+        return !advanced && !row.simple;
+    }
+    opt.env.is_some() || opt.def.experimental()
 }
 
 /// The values of `def` the menu offers on this card (`super::coherent::offered`), default aside.
@@ -136,6 +159,12 @@ fn card() -> super::coherent::Card {
 fn items(s: &State, page: usize) -> Vec<Item> {
     let mut list = every_item(s, page);
     list.retain(|&i| !matches!(i, Item::Opt(o) if hidden(s, o)));
+    if s.menu.graphics.is_some() && matches!(TOPICS.get(page), Some(Topic::RayTracing | Topic::Detail)) {
+        list.insert(0, Item::GraphicsView);
+        if TOPICS[page] == Topic::RayTracing {
+            list.insert(1, Item::RtPreset);
+        }
+    }
     if list.iter().any(|i| matches!(i, Item::Opt(_))) {
         list.extend([Item::ResetPage, Item::ResetAll]);
     }
@@ -305,9 +334,9 @@ pub fn input(held: u32, _anything: bool, keys: &[u8]) -> bool {
     }
     if act != 0 {
         act_on(s, act);
-        if s.menu.open {
-            show(s);
-        }
+    }
+    if redraw(s, act) {
+        show(s);
     }
     true
 }
@@ -362,6 +391,63 @@ fn fixed(s: &State, o: usize) -> Option<&'static str> {
     s.opts[o].def.env.filter(|_| s.opts[o].env.is_some())
 }
 
+fn rt_preset(s: &mut State, act: u32, asked: Option<usize>) {
+    if s.menu.edit.is_some() && act & BACK != 0 {
+        s.menu.edit = None;
+        return;
+    }
+    let presets = graphics::presets();
+    let n = presets.len();
+    let current = s.menu.edit.or_else(|| graphics::current(s));
+    if act & (LEFT | RIGHT | DEFAULT) != 0 || s.menu.edit.is_none() {
+        s.menu.edit = Some(if act & DEFAULT != 0 {
+            0
+        } else if act & LEFT != 0 {
+            (current.unwrap_or(0) + n - 1) % n
+        } else if act & RIGHT != 0 {
+            (current.unwrap_or(n - 1) + 1) % n
+        } else {
+            current.unwrap_or(0)
+        });
+        return;
+    }
+    let Some(i) = current.filter(|&i| i < n) else {
+        s.menu.edit = None;
+        return;
+    };
+    let p = &presets[i];
+    let Some(changes) = p.changes(s) else {
+        s.menu.note = Some(("A preset setting is unavailable or fixed by a launch option.".into(), true));
+        return;
+    };
+    if asked != Some(i) {
+        let marked = changes.iter().any(|&(o, to)| s.opts[o].mark(to).is_some());
+        let warning = if marked { "Includes non-console values. " } else { "" };
+        s.menu.asking = Some(i);
+        s.menu.note = Some((format!("{warning}Confirm again to apply the {} RT preset.", p.name), true));
+        return;
+    }
+    // Save once before queuing. A failed save must leave the old choices intact.
+    let mut next = file::File::parse(&s.file.text());
+    for &(o, to) in &changes {
+        let def = s.opts[o].def;
+        if to != s.opts[o].wanted {
+            next.set(def.key, to.map_or("default", |i| def.choices[i].text), def.page);
+        }
+    }
+    if let Err(e) = save(&s.path, &next.text()) {
+        tracing::warn!("graphics controls: RT preset could not be saved: {e}");
+        s.menu.note = Some((format!("Could not save RT preset ({e})."), true));
+        return;
+    }
+    for (o, to) in changes {
+        change_as(s, o, to, Saved::Preset);
+    }
+    s.menu.edit = None;
+    s.menu.note = Some((format!("Saved the {} RT preset.", p.name), false));
+    tracing::info!("graphics controls: saved RT preset {}", p.name);
+}
+
 fn act_on(s: &mut State, act: u32) {
     settle(s);
     let page = s.menu.page;
@@ -381,6 +467,13 @@ fn act_on(s: &mut State, act: u32) {
     // A warning waits for this press: A applies, anything else lets it go; so does a reset's question.
     let asked = s.menu.asking.take();
     let confirm = s.menu.confirm.take();
+    if item == Item::RtPreset {
+        if act & (LEFT | RIGHT | DEFAULT | CONFIRM) != 0 || (s.menu.edit.is_some() && act & BACK != 0) {
+            rt_preset(s, act, asked);
+            return;
+        }
+        s.menu.edit = None;
+    }
     if let (Some(e), Item::Opt(o)) = (s.menu.edit, item) {
         let n = s.opts[o].def.choices.len() + 1;
         if act & LEFT != 0 {
@@ -422,6 +515,17 @@ fn act_on(s: &mut State, act: u32) {
         s.menu.page = turn(s, page, true);
     } else if act & (LEFT | RIGHT | CONFIRM | DEFAULT) != 0 {
         match item {
+            Item::GraphicsView => {
+                let advanced = act & DEFAULT == 0 && s.menu.graphics == Some(false);
+                s.menu.graphics = Some(advanced);
+                for (p, topic) in TOPICS.iter().enumerate() {
+                    if matches!(topic, Topic::RayTracing | Topic::Detail) {
+                        s.menu.cursor[p] = 0;
+                        s.menu.top[p] = 0;
+                    }
+                }
+                tracing::info!("graphics controls: {}", if advanced { "Advanced" } else { "Simple" });
+            }
             Item::Opt(o) => match fixed(s, o) {
                 // A greyed-out row: nothing changes, and no frame reset is asked for.
                 _ if let Some(i) = idle(s, o) => {
@@ -448,7 +552,8 @@ fn act_on(s: &mut State, act: u32) {
             }
             Item::ClearWeather if act & CONFIRM != 0 => clear_weather(s),
             Item::ResetPage | Item::ResetAll if act & CONFIRM != 0 => reset(s, item, page, confirm, Instant::now()),
-            Item::OpenLog | Item::OwnedAddons | Item::Version | Item::ClearWeather | Item::Controls | Item::ResetPage | Item::ResetAll => {}
+            Item::RtPreset | Item::OpenLog | Item::OwnedAddons | Item::Version | Item::ClearWeather | Item::Controls | Item::ResetPage | Item::ResetAll => {
+            }
         }
     } else if act & BACK != 0 {
         close(s);
@@ -583,6 +688,8 @@ enum Saved {
     Script,
     /// Once, after a reset's last change ([`reset`]).
     Later,
+    /// The whole preset was written successfully before changing any row.
+    Preset,
 }
 
 /// [`change`], written to the file as `saved` says.
@@ -598,6 +705,7 @@ fn change_as(s: &mut State, o: usize, to: Pick, saved: Saved) {
     let saved = match saved {
         Saved::Script => "not written (LARP_SETTINGS_SCRIPT)".to_owned(),
         Saved::Later => "written with the reset".to_owned(),
+        Saved::Preset => "written with the RT preset".to_owned(),
         Saved::Now => match save(&s.path, &s.file.text()) {
             Ok(()) => format!("written to {}", s.path.display()),
             Err(e) => format!("not written to {} ({e})", s.path.display()),
@@ -646,7 +754,39 @@ fn marked_about(opt: &super::Opt, shown: Pick) -> Option<String> {
 }
 
 /// The menu as it stands, shown from the next present.
-fn show(s: &State) {
+fn graphics_row(s: &State, o: usize) -> Option<&'static graphics::Row> {
+    s.menu.graphics.and_then(|_| graphics::row(s.opts[o].def.key))
+}
+
+fn option_status(s: &State, o: usize, current: impl FnOnce(Target) -> String) -> (String, bool) {
+    let opt = &s.opts[o];
+    let row = graphics_row(s, o);
+    match (&opt.env, opt.def.env) {
+        _ if let Some(i) = idle(s, o) => (i.why.to_owned(), false),
+        (Some((text, _)), Some(var)) => (format!("Fixed by {var}={text} in the environment; the file's value is not used."), false),
+        _ if s.manager.is_none() && opt.def.target.in_block() => {
+            ("No hooks for this build: the title's settings are not changed.".to_owned(), true)
+        }
+        _ => {
+            let when = opt.when(s.live, s.hdr);
+            let running = if row.is_some() && opt.queued.is_some() {
+                format!("Queued. Last setting: {}.", opt.text(opt.running))
+            } else if opt.wanted != opt.running && !matches!(when, When::Now | When::Reset) {
+                format!("This run: {}.", opt.text(opt.running))
+            } else {
+                current(opt.def.target)
+            };
+            (format!("{} {running}", file::when(when)).trim_end().to_owned(), false)
+        }
+    }
+}
+
+fn redraw(s: &State, act: u32) -> bool {
+    s.menu.open && (act != 0 || (s.menu.waiting && s.opts.iter().all(|o| o.queued.is_none())))
+}
+
+fn show(s: &mut State) {
+    s.menu.waiting = s.menu.graphics.is_some() && s.opts.iter().any(|o| o.queued.is_some());
     let page = s.menu.page;
     let ps = s.menu.playstation;
     if page == CONTROLS {
@@ -677,13 +817,27 @@ fn show(s: &State) {
         .iter()
         .enumerate()
         .map(|(i, &item)| match item {
+            Item::RtPreset => MenuRow {
+                label: "RT preset".into(),
+                tags: Vec::new(),
+                value: s.menu.edit.filter(|_| i == at).or_else(|| graphics::current(s)).map_or("Custom", |j| graphics::presets()[j].name).to_owned(),
+                arrows: true,
+                idle: None,
+            },
+            Item::GraphicsView => MenuRow {
+                label: "Graphics view".into(),
+                tags: Vec::new(),
+                value: if s.menu.graphics == Some(true) { "Advanced" } else { "Simple" }.into(),
+                arrows: true,
+                idle: None,
+            },
             Item::Opt(o) => {
                 let opt = &s.opts[o];
                 let mut tags = Vec::new();
                 if matches!(opt.when(s.live, s.hdr), When::Start(_) | When::Restart(_)) {
                     tags.push(Tag::Restart);
                 }
-                if opt.def.page == Page::Untested {
+                if opt.def.page == Page::Untested || (s.menu.graphics.is_some() && opt.def.experimental()) {
                     tags.push(Tag::Untested);
                 }
                 if opt.env.is_some() {
@@ -696,7 +850,8 @@ fn show(s: &State) {
                     (None, None) => opt.shown(opt.wanted),
                 };
                 let idle = idle(s, o).map(|i| i.short.to_owned());
-                MenuRow { label: opt.def.label.to_owned(), tags, arrows: opt.env.is_none() && idle.is_none(), value, idle }
+                let label = graphics_row(s, o).map_or(opt.def.label, |r| r.label);
+                MenuRow { label: label.to_owned(), tags, arrows: opt.env.is_none() && idle.is_none(), value, idle }
             }
             Item::OpenLog => MenuRow {
                 label: "Open the log folder".into(),
@@ -735,34 +890,38 @@ fn show(s: &State) {
         })
         .collect();
     let (about_title, about, mut status, mut warn) = match list.get(at) {
+        Some(Item::RtPreset) => (
+            "RT preset".to_owned(),
+            s.menu.edit.or_else(|| graphics::current(s)).map_or_else(
+                || "Custom mix. Choose a preset to preview the five changes. Advanced shows individual choices.".to_owned(),
+                |i| graphics::presets()[i].preview(),
+            ),
+            "Sun and lamp shadows stay Low for hair shadows and to avoid blocky lights.".into(),
+            false,
+        ),
+        Some(Item::GraphicsView) => (
+            "Graphics view".to_owned(),
+            "Switch between Simple and Advanced on Ray tracing and Detail. Your settings stay the same. Untested rows can have no visible effect."
+                .to_owned(),
+            if larp_core::sense::dev() { "Developer mode still shows all rows." } else { "For this session. The launcher sets the starting view." }
+                .to_owned(),
+            false,
+        ),
         Some(&Item::Opt(o)) => {
             let opt = &s.opts[o];
-            let (status, warn) = match (&opt.env, opt.def.env) {
-                _ if let Some(i) = idle(s, o) => (i.why.to_owned(), false),
-                (Some((text, _)), Some(var)) => (format!("Fixed by {var}={text} in the environment; the file's value is not used."), false),
-                _ if s.manager.is_none() && opt.def.target.in_block() => {
-                    ("No hooks for this build: the title's settings are not changed.".to_owned(), true)
-                }
-                _ => {
-                    let when = opt.when(s.live, s.hdr);
-                    let running = if opt.wanted != opt.running && !matches!(when, When::Now | When::Reset) {
-                        format!("This run: {}.", opt.text(opt.running))
-                    } else {
-                        super::ours_status(opt.def.target)
-                    };
-                    (format!("{} {running}", file::when(when)).trim_end().to_owned(), false)
-                }
-            };
+            let row = graphics_row(s, o);
+            let (status, warn) = option_status(s, o, super::ours_status);
+            let description = row.map_or(opt.def.about, |r| r.about);
             let about = match s.menu.edit {
-                Some(_) => format!("{} Now: {}.", opt.def.about, opt.text(opt.wanted)),
-                None => opt.def.about.to_owned(),
+                Some(_) => format!("{} Now: {}.", description, opt.text(opt.wanted)),
+                None => description.to_owned(),
             };
             // The value shown, if no console runs it by default: its mark in words.
             let about = match marked_about(opt, s.menu.edit.map_or(opt.wanted, pick)) {
                 Some(mark) => format!("{about} {mark}"),
                 None => about,
             };
-            (opt.def.label.to_owned(), about, status, warn)
+            (row.map_or(opt.def.label, |r| r.label).to_owned(), about, status, warn)
         }
         Some(Item::OpenLog) => (
             "Open the log folder".to_owned(),
@@ -820,7 +979,16 @@ fn show(s: &State) {
             Some(t) => t.hint().to_owned(),
         },
         rows,
-        footnote: if hides(s, page) { HIDDEN_HINT.to_owned() } else { String::new() },
+        footnote: if list.contains(&Item::GraphicsView) && !larp_core::sense::dev() {
+            match s.menu.graphics {
+                Some(false) => "Choose Advanced for individual controls and experimental settings.".to_owned(),
+                _ => "Sun and lamp RT shadows stay Low. Environment overrides take priority.".to_owned(),
+            }
+        } else if hides(s, page) {
+            HIDDEN_HINT.to_owned()
+        } else {
+            String::new()
+        },
         selected: at,
         top: s.menu.top[page].min(at),
         editing: s.menu.edit.is_some(),
@@ -836,6 +1004,24 @@ fn show(s: &State) {
 mod tests {
     use super::*;
     use larp_game::settings::Topic;
+
+    #[test]
+    fn a_completed_submission_refreshes_the_view_without_input_once() {
+        let mut s = state_with(&[]);
+        s.menu.open = true;
+        s.menu.graphics = Some(true);
+        let o = s.opts.iter().position(|o| o.def.key == "global_illumination_quality").unwrap();
+        s.opts[o].queued = Some(Some(1));
+        s.menu.waiting = true;
+        assert!(!redraw(&s, 0));
+        s.opts[o].queued = None;
+        assert!(redraw(&s, 0), "remove the stale Queued label");
+        s.menu.waiting = false;
+        assert!(!redraw(&s, 0));
+        assert!(redraw(&s, DOWN));
+        s.menu.open = false;
+        assert!(!redraw(&s, DOWN));
+    }
 
     /// After F10 closes the menu, a key Windows reports held for good and a drifting stick (not
     /// the menu's actions) do not keep the title's input; the B that closed it does, until let
@@ -1277,6 +1463,104 @@ mod tests {
         assert_eq!(s.opts[up].def.env, Some("LARP_UPSCALER"));
         s.opts[up].env = Some(("off".into(), 0.0));
         s
+    }
+
+    #[test]
+    fn the_graphics_view_only_reveals_selected_experimental_rows() {
+        larp_core::sense::dev_for_this_thread(Some(false));
+        let mut s = state_with_the_upscaler_fixed();
+        s.menu.graphics = Some(false);
+        let simple = shown_keys(&s);
+        assert!(simple.contains(&"global_illumination_quality"));
+        assert!(!simple.contains(&"bvh_quality"));
+        assert!(!simple.contains(&"reflection_quality"));
+        s.menu.graphics = Some(true);
+        let advanced = shown_keys(&s);
+        for key in ["reflection_quality", "bvh_quality", "gi_high_plus"] {
+            assert!(advanced.contains(&key), "{key} should be accessible to a player");
+        }
+        for key in ["rt_directional_shadows", "rt_local_shadows", "upscaler", "desired_fps", "water_quality"] {
+            assert!(!advanced.contains(&key), "{key} should be left alone");
+        }
+        larp_core::sense::dev_for_this_thread(None);
+    }
+
+    #[test]
+    fn graphics_view_explains_locked_rows_without_allowing_edits() {
+        larp_core::sense::dev_for_this_thread(Some(false));
+        let mut s = state_with(&[("rt_clarity", "crisp")]);
+        let o = s.opts.iter().position(|o| o.def.key == "rt_clarity").unwrap();
+        s.opts[o].env = Some(("off".into(), 0.0));
+        assert!(hidden(&s, o), "unchanged in the original view");
+        s.menu.graphics = Some(false);
+        let page = TOPICS.iter().position(|&t| t == Topic::RayTracing).unwrap();
+        s.menu.page = page;
+        let list = items(&s, page);
+        s.menu.cursor[page] = list.iter().position(|&i| i == Item::Opt(o)).expect("show the reason");
+        act_on(&mut s, RIGHT);
+        assert!(s.menu.edit.is_none());
+        assert!(s.menu.note.as_ref().is_some_and(|(s, _)| s.contains("LARP_RT_CLARITY")));
+        assert!(!reset_targets(&s, Item::ResetPage, page).contains(&o));
+        assert!(!reset_targets(&s, Item::ResetAll, page).contains(&o));
+        larp_core::sense::dev_for_this_thread(None);
+    }
+
+    #[test]
+    fn the_rt_preset_previews_then_changes_only_its_five_settings() {
+        let mut s = state_writing(&[("global_illumination_quality", "high"), ("reflection_quality", "low")], "rt-preset");
+        s.menu.graphics = Some(false);
+        s.menu.page = TOPICS.iter().position(|&t| t == Topic::RayTracing).unwrap();
+        act_on(&mut s, DOWN);
+        for key in [RIGHT, CONFIRM] {
+            act_on(&mut s, key);
+        }
+        assert!(!s.path.exists(), "preview must wait for confirmation");
+        act_on(&mut s, BACK);
+        assert!(!s.path.exists());
+        for key in [RIGHT, CONFIRM, CONFIRM] {
+            act_on(&mut s, key);
+        }
+        let text = gone(&s);
+        assert_eq!(file::File::parse(&text).entries().count(), 5);
+        assert!(text.contains("bvh_quality = ultra"));
+        assert!(text.contains("rt_local_shadows = low"));
+        assert_eq!(asked(&s, "global_illumination_quality"), Some(2.0));
+        assert_eq!(asked(&s, "reflection_quality"), Some(0.0));
+        assert_eq!(s.opts.iter().filter(|o| o.queued.is_some()).count(), 5);
+    }
+
+    #[test]
+    fn the_rt_preset_cannot_partially_apply_or_lose_a_failed_save() {
+        let mut s = state_with(&[]);
+        s.menu.graphics = Some(false);
+        s.menu.page = TOPICS.iter().position(|&t| t == Topic::RayTracing).unwrap();
+        let bvh = s.opts.iter().position(|o| o.def.key == "bvh_quality").unwrap();
+        s.opts[bvh].env = Some(("high".into(), 2.0));
+        assert!(graphics::presets()[1].changes(&s).is_none());
+        s.opts[bvh].env = None;
+        s.path = s.path.join("missing").join("settings.ini");
+        for key in [DOWN, RIGHT, CONFIRM, CONFIRM] {
+            act_on(&mut s, key);
+        }
+        assert!(s.menu.note.as_ref().is_some_and(|(note, w)| *w && note.contains("Could not save")));
+        assert!(s.opts.iter().all(|o| o.queued.is_none() && o.wanted.is_none()));
+        assert!(s.file.text().trim().is_empty());
+    }
+
+    #[test]
+    fn changing_view_and_resetting_the_simple_page_keeps_advanced_settings() {
+        let mut s = state_with(&[("bvh_quality", "high"), ("shadow_soft_shadows", "high")]);
+        s.menu.graphics = Some(false);
+        let page = TOPICS.iter().position(|&t| t == larp_game::settings::Topic::RayTracing).unwrap();
+        s.menu.page = page;
+        assert_eq!(items(&s, page).iter().filter(|i| matches!(i, Item::Opt(_))).count(), 2);
+        assert_eq!(reset_targets(&s, Item::ResetPage, page).len(), 1);
+        act_on(&mut s, RIGHT);
+        assert_eq!(s.menu.graphics, Some(true));
+        assert_eq!(reset_targets(&s, Item::ResetPage, page).len(), 2);
+        act_on(&mut s, LEFT);
+        assert_eq!(s.menu.graphics, Some(false));
+        assert!(!s.path.exists());
     }
 
     #[test]

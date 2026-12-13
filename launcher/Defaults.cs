@@ -109,6 +109,8 @@ namespace Larp
         public static string Apply(Store s, ConsolePreset p, double vram, string ini)
         {
             foreach (KeyValuePair<string, string> r in Rows(p, vram)) s.Set(r.Key, r.Value);
+            if (s.Graphics != null) s.Graphics.ConsoleChoice(s, p);
+            else if (Array.Exists(p.Rows, r => r[0] == "rt_clarity")) s.ClarityPicked = true;
             s.Set(Key, p.Id);
             string failed = ini == null ? null : GameIni.Write(ini, Ini(p));
             return failed != null ? "The game's settings.ini could not be written (" + ini + "): " + failed
@@ -121,8 +123,10 @@ namespace Larp
             Dictionary<string, string> file = ini == null ? new Dictionary<string, string>() : GameIni.Read(ini);
             foreach (ConsolePreset p in All)
             {
-                bool rows = Rows(p, vram).TrueForAll(r => Settings.Value(s, opts, r.Key) == r.Value);
-                bool keys = Array.TrueForAll(p.Ini, k => (file.ContainsKey(k[0]) ? file[k[0]] : "default") == k[1]);
+                bool rows = Rows(p, vram).TrueForAll(r => s.Graphics != null && r.Key == "raytracing"
+                    ? s.Graphics.MatchesConsole(p, r.Value, file) : Settings.Value(s, opts, r.Key) == r.Value);
+                bool keys = Array.TrueForAll(p.Ini, k => (s.Graphics != null ? s.Graphics.Choice(file, k[0])
+                    : file.ContainsKey(k[0]) ? file[k[0]] : "default") == k[1]);
                 if (rows && keys) return p;
             }
             return null;
@@ -226,6 +230,7 @@ namespace Larp
         // Whether row `o` is not at its default (its dot). A row the player cannot change (held, or of one value) has none.
         public static bool Moved(Opt o, Store s)
         {
+            if (s.Graphics != null && (o.Key == "graphics_view" || (o.Key == "raytracing" && o.Of(s) == "custom"))) return false;
             if (o.Locked && !Settings.Dev(s)) return false;
             return o.Of(s) != Of(o, s);
         }
@@ -240,7 +245,7 @@ namespace Larp
             {
                 if (o.Disabled != null || !Settings.ShownIn(o, s) || o.Shown(dev) == null) continue;
                 if (!Moved(o, s)) continue;
-                s.Set(o.Key, Of(o, s));
+                GraphicsControls.Pick(s, o, Of(o, s));
                 changed.Add(o.Label);
             }
             return changed;

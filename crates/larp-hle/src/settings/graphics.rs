@@ -1,0 +1,133 @@
+//! One allowlist for the launcher and F10. Never extends the title's accepted choices.
+use std::sync::OnceLock;
+
+use super::{Pick, State};
+
+pub(super) fn starting_view() -> Option<bool> {
+    larp_core::switch::on("LARP_GRAPHICS_CONTROLS").then(|| {
+        let advanced = std::env::var("LARP_GRAPHICS_VIEW").is_ok_and(|v| v.trim().eq_ignore_ascii_case("advanced"));
+        tracing::info!("graphics controls: starting in {}", if advanced { "Advanced" } else { "Simple" });
+        advanced
+    })
+}
+
+pub(super) struct Row {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub about: &'static str,
+    pub simple: bool,
+}
+
+pub(super) const MEMBERS: [&str; 5] = ["rt_directional_shadows", "rt_local_shadows", "bvh_quality", "rt_dynamic_shadows", "rt_lod_light_shadows"];
+
+pub(super) struct Preset {
+    pub name: &'static str,
+    pub values: [&'static str; 5],
+}
+
+#[derive(Default)]
+struct Catalog {
+    rows: Vec<Row>,
+    presets: Vec<Preset>,
+}
+
+const SOURCE: &str = include_str!("graphics.txt");
+
+fn catalog() -> &'static Catalog {
+    static CATALOG: OnceLock<Catalog> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        let mut data = Catalog::default();
+        for line in SOURCE.lines().filter(|s| !s.starts_with('#') && !s.is_empty()) {
+            let fields: Vec<_> = line.split('|').collect();
+            match fields.as_slice() {
+                ["preset", name, values] => {
+                    let values = values.split_whitespace().collect::<Vec<_>>().try_into().expect("five RT values");
+                    data.presets.push(Preset { name, values });
+                }
+                [mode, key, label, _, _, about] => data.rows.push(Row { key, label, about, simple: *mode == "simple" }),
+                _ => unreachable!("invalid graphics row"),
+            }
+        }
+        data
+    })
+}
+
+pub(super) fn row(key: &str) -> Option<&'static Row> {
+    catalog().rows.iter().find(|r| r.key == key)
+}
+
+pub(super) fn presets() -> &'static [Preset] {
+    &catalog().presets
+}
+
+pub(super) fn current(s: &State) -> Option<usize> {
+    let current = MEMBERS.map(|k| {
+        let opt = s.opts.iter().find(|o| o.def.key == k)?;
+        Some(opt.wanted.map_or("default", |i| opt.def.choices[i].text))
+    });
+    presets().iter().position(|p| p.values.map(Some) == current)
+}
+
+impl Preset {
+    pub fn preview(&self) -> String {
+        let [sun, lamps, geometry, moving, distant] = self.values;
+        format!("Sun {sun}, lamps {lamps}, geometry {geometry}, moving shadows {moving}, distant lights {distant}. GI and reflections stay as set.")
+    }
+
+    // Resolve the entire group before changing any setting. No partial presets.
+    pub fn changes(&self, s: &State) -> Option<Vec<(usize, Pick)>> {
+        MEMBERS
+            .into_iter()
+            .zip(self.values)
+            .map(|(key, value)| {
+                let (o, opt) = s.opts.iter().enumerate().find(|(_, opt)| opt.def.key == key)?;
+                if opt.env.is_some() {
+                    return None;
+                }
+                let to = if value == "default" { None } else { Some(opt.def.choices.iter().position(|c| c.text == value)?) };
+                Some((o, to))
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use larp_game::settings::{SETTINGS, When};
+
+    #[test]
+    fn shared_rows_match_the_title_settings_and_holdbacks() {
+        let mut seen = std::collections::HashSet::new();
+        for spec in SOURCE.lines().filter(|s| !s.starts_with('#') && !s.is_empty() && !s.starts_with("preset|")) {
+            let fields: Vec<_> = spec.split('|').collect();
+            let key = fields[1];
+            let def = SETTINGS.iter().find(|d| d.key == key).unwrap();
+            assert!(seen.insert(key), "{key}");
+            assert!(matches!(fields[0], "simple" | "advanced" | "experimental"));
+            assert_eq!(def.experimental(), fields[0] == "experimental", "{key}");
+            assert_eq!(def.choices, def.all_choices(), "{key} is restricted");
+            let timing = match def.when {
+                When::Now => "now",
+                When::Reset => "reset",
+                When::Restart(_) => "restart",
+                When::Start(_) => panic!("launch-only row {key}"),
+            };
+            assert_eq!(fields[3], timing, "{key}");
+            assert_eq!(fields[4].split_whitespace().collect::<Vec<_>>(), def.choices.iter().map(|c| c.text).collect::<Vec<_>>(), "{key}");
+            // The launcher also accepts numeric ini choices. Only the denoiser is out of order.
+            for (i, c) in def.choices.iter().enumerate() {
+                let n = if key == "rt_clarity" { [0, 1, 3, 4, 2, 5][i] } else { i };
+                assert_eq!(c.value, n as f64, "{key} {}", c.text);
+            }
+            assert!(!row(key).unwrap().about.is_empty());
+        }
+        assert_eq!(presets().iter().map(|p| p.name).collect::<Vec<_>>(), ["auto", "ultra", "high", "medium", "low"]);
+        for p in presets() {
+            for (key, value) in MEMBERS.into_iter().zip(p.values) {
+                let def = SETTINGS.iter().find(|d| d.key == key).unwrap();
+                assert!(value == "default" || def.choices.iter().any(|c| c.text == value), "{} {key}", p.name);
+            }
+        }
+    }
+}

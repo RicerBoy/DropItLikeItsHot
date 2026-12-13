@@ -175,8 +175,11 @@ namespace Larp
             settingsStrip.Large = true;
             settingsStrip.Picked += delegate(string name) { ShowSettings(name); };
 
-            CardStack graphics = Page("Graphics", "The window, monitor, HDR and HUD, then ray tracing, the screen effects, colour and textures.");
-            graphics.Add(Rows("Graphics", Group.Display), Section("Picture and ray tracing"), Rows("Graphics", Group.Picture),
+            CardStack graphics = Page("Graphics", store.Graphics == null
+                ? "The window, monitor, HDR and HUD, then ray tracing, the screen effects, colour and textures."
+                : "Choose a graphics view, then adjust lighting, display and picture settings. Advanced keeps your current choices.");
+            if (store.Graphics != null) graphics.Add(Rows("Graphics", Group.Rendering), Section("Display and HDR"));
+            graphics.Add(Rows("Graphics", Group.Display), Section(store.Graphics == null ? "Picture and ray tracing" : "Picture"), Rows("Graphics", Group.Picture),
                 Buttons(Do("Console defaults…", delegate { PickDefaults(false); },
                     "Sets the console, texture detail and ray tracing as one console has them: Series S, Series X, dilih (the settings dilih-stable is tested and tuned with on our PCs), PlayStation 5 or PS5 Pro (from a datamine of the console versions' settings). The one that matches this card is picked first. Everything else stays as it is.")));
 
@@ -611,10 +614,11 @@ namespace Larp
             {
                 if (extraBox.Box.Text.Replace("\r", "") == store.Get("extra", "")) return;
                 store.Set("extra", extraBox.Box.Text.Replace("\r", ""));
+                bool changed = store.Graphics != null && store.Graphics.Overrides(store);
                 // DEV=1 typed or taken out: the held rows (Ray tracing) offered or held at their value again.
                 bool was = Array.Exists(opts, o => o.Held != null && o.Disabled == null);
                 Settings.Hold(opts, store);
-                if (was != Settings.Dev(store)) { foreach (OptionsPanel p in panels) p.Grey(); Fill(); }
+                if (changed || was != Settings.Dev(store)) { foreach (OptionsPanel p in panels) p.Grey(); Fill(); }
                 DevShown();
                 later.Stop(); later.Start();
             };
