@@ -2,11 +2,8 @@
 use std::sync::OnceLock;
 
 use super::{Pick, State};
-use larp_game::settings::{GRAPHICS_FIELDS, SETTINGS, Setting};
-
-pub(super) fn definitions(extended: bool) -> impl Iterator<Item = &'static Setting> {
-    SETTINGS.iter().chain(if extended { GRAPHICS_FIELDS } else { &[] })
-}
+pub(super) use larp_game::settings::definitions;
+use larp_game::settings::GRAPHICS_FIELDS;
 
 pub(super) fn extra(key: &str) -> bool {
     GRAPHICS_FIELDS.iter().any(|s| s.key == key)
@@ -109,7 +106,7 @@ impl Preset {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use larp_game::settings::When;
+    use larp_game::settings::{SETTINGS, When};
 
     #[test]
     fn four_native_controls_are_advanced_experiments() {
@@ -131,8 +128,9 @@ mod tests {
         use super::super::{Opt, get, put};
         let all = definitions(true).collect::<Vec<_>>();
         assert_eq!(definitions(false).count(), SETTINGS.len());
-        assert_eq!(all.len(), SETTINGS.len() + 4);
-        for d in &all[SETTINGS.len()..] {
+        assert_eq!(all.len(), SETTINGS.len() + GRAPHICS_FIELDS.len() + 1);
+        assert_eq!(GRAPHICS_FIELDS.len(), 4);
+        for d in GRAPHICS_FIELDS {
             let Target::Field { at, kind } = d.target else { panic!("{}", d.key) };
             let width = |k| if k == Kind::Bool { 1 } else { 4 };
             let end = at + width(kind);

@@ -125,6 +125,8 @@ pub enum RtKnob {
     Clarity,
     /// Ultra's clean upgrades written into the GI High row: 0 off, 1 on.
     HighPlus,
+    /// Optional full-size reflection tracing on Medium and High GI.
+    Resolution,
 }
 
 /// A knob of the DualSense page (StrangerIX's, with Darner's PS5 handling), live. Each default is the
@@ -313,6 +315,7 @@ impl Target {
             Target::World(World::CrowdDensity | World::TrafficDensity) => Some("100%, the game's"),
             Target::RtTuning(RtKnob::Clarity) => Some("off"),
             Target::RtTuning(RtKnob::HighPlus) => Some("off"),
+            Target::RtTuning(RtKnob::Resolution) => Some("auto"),
             Target::DualSense(knob) => Some(match knob {
                 DsKnob::MenuQuiet => "on",
                 DsKnob::Strength => "10",
@@ -651,7 +654,7 @@ impl Setting {
                 Topic::Upscaling
             }
             "rt_directional_shadows" | "rt_local_shadows" | "rt_lod_light_shadows" | "rt_dynamic_shadows" | "shadow_soft_shadows"
-            | "bvh_quality" | "rt_clarity" | "gi_high_plus" => Topic::RayTracing,
+            | "bvh_quality" | "rt_clarity" | "gi_high_plus" | "reflection_resolution" => Topic::RayTracing,
             "frame_generation" | "frame_generator" | "reflex" | "dlss_mfg_unlock" => Topic::FrameGeneration,
             _ => Topic::Detail,
         }
@@ -684,7 +687,7 @@ impl Setting {
 
 /// The layer's own options not verified yet (their labels say "(untested)"): experimental like the
 /// untested group ([`Setting::experimental`]). One that is verified leaves this list and its label's mark.
-const UNVERIFIED: &[&str] = &["gi_high_plus"];
+const UNVERIFIED: &[&str] = &["gi_high_plus", "reflection_resolution"];
 
 /// An option given at the launch alone has a variable to be given by.
 const _: () = {
@@ -948,6 +951,24 @@ const fn untested(
 ) -> Setting {
     Setting { key, page: Page::Untested, label, about, target: field(at, kind), choices, when, env: None }
 }
+
+/// Shared by the menu, the settings file and catalog checks. The default
+/// iterator has exactly the original options in the original order.
+pub fn definitions(extended: bool) -> impl Iterator<Item = &'static Setting> {
+    SETTINGS.iter().chain(if extended { GRAPHICS_FIELDS } else { &[] }).chain(extended.then_some(&REFLECTION_RESOLUTION))
+}
+
+/// A layer setting alongside the opt-in native fields. No settings block offset.
+pub static REFLECTION_RESOLUTION: Setting = Setting {
+    key: "reflection_resolution",
+    page: Page::Picture,
+    label: "Reflection resolution (untested)",
+    about: "Full requests the native direct reflection path on Medium and High GI. Auto follows the game's tiers.",
+    target: Target::RtTuning(RtKnob::Resolution),
+    choices: &[c("auto", 0.0), c("full", 1.0)],
+    when: When::Restart("the reflection targets and their dispatch mode must agree at startup"),
+    env: Some("LARP_REFLECTION_RESOLUTION"),
+};
 
 /// The additional 1.0.2.1 graphics fields, loaded only with LARP_GRAPHICS_CONTROLS.
 /// Confirmed against the native Graphics menu and the values it submitted to the
@@ -2123,16 +2144,16 @@ mod tests {
 
     #[test]
     fn the_experimental_options_are_the_untested_group_and_the_rows_labelled_untested() {
-        for s in SETTINGS {
+        for s in definitions(true) {
             let marked = s.label.contains("(untested)");
             assert_eq!(s.experimental(), s.page == Page::Untested || marked, "{}", s.key);
             assert_eq!(UNVERIFIED.contains(&s.key), marked, "{}: UNVERIFIED and the label's mark agree", s.key);
         }
         for key in UNVERIFIED {
-            assert!(SETTINGS.iter().any(|s| s.key == *key), "{key} is an option");
+            assert!(definitions(true).any(|s| s.key == *key), "{key} is an option");
         }
-        let of = |key: &str| SETTINGS.iter().find(|s| s.key == key).unwrap().experimental();
-        assert!(of("water_quality") && of("gi_high_plus"));
+        let of = |key: &str| definitions(true).find(|s| s.key == key).unwrap().experimental();
+        assert!(of("water_quality") && of("gi_high_plus") && of("reflection_resolution"));
         assert!(!of("upscaler") && !of("frame_rate") && !of("ds_bt_haptics"));
         // RT denoiser clarity is a player's row since 1.4 (off by default since 1.4.1, crisp a choice; owner).
         assert!(!of("rt_clarity"));

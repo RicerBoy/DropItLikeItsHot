@@ -4,20 +4,20 @@
 //!
 //! - **Ultra (Q3) full-res safety & clean reflections** (`LARP_RT_Q3_NAN_GUARD`, on by default
 //!   since 1.4 as in cuddlyblanket/larp-frontier; `=0` turns it off unless `LARP_GI_ULTRA_PROBES`
-//!   is set, which needs it). Each part acts only at GI Ultra: the Ultra row is read only there,
-//!   its live copies are `[1, 1, 1, 1]` only there, the switch is already `1` below it and the
-//!   tile pointers alias only there:
+//!   is set, which needs it). Auto uses the direct path only at GI Ultra. With the optional
+//!   Full grid the mode switch, dispatch splitting and tile cleanup cover Medium and High
+//!   too. The vector fixes still target Ultra alone.
 //!   - Guards all five degenerate `[1, 1, 1, 1]` vectors in entry 3 of the title's 4-tier RT
 //!     quality table (`+0x60/+0x70` -> `[1, 2, 1, 1]`; `+0x80..+0xA0` -> High's `[0, 0.25, 0, 0]`)
 //!     and their live copies so `1 / (e1 - e0)` never divides by zero.
-//!   - Syncs `sr_upscale_mode` (`byte_146B4DF58`: `0` when active GI == 3, `1` when <= 2) so Q3
-//!     runs the engine's native full-res direct SR path instead of feeding full-res buffers into
-//!     the half-res 2x upscaler (root cause of Q3's 8x8 neon blue/purple dot grid).
-//!   - Arms Q3-gated indirect dispatch splitting (`larp_gpu::set_q3_indirect_split`) only while
-//!     active GI == 3 so Q0-Q2 pays zero extra indirect clamps or GPU barriers.
+//!   - Syncs `sr_upscale_mode` to the tracing grid. Full-size targets use direct resolve (0)
+//!     and lower-resolution targets use the 2x upscaler (1).
+//!   - Arms `larp_gpu::set_q3_indirect_split` only on direct tiers.
 //!   - Clears aliased Q3 tile buffer/view pointers (`E640 == E680`, `E660 == E6A0`) before
 //!     `sr_destroy` frees them, preventing double-free crashes on reset/exit without breaking
 //!     `CS_Tiling_Generate_Opaque`.
+//! - **Reflection resolution** (`LARP_REFLECTION_RESOLUTION=full`, Auto by default):
+//!   Medium and High use the full internal size. The other tier fields stay unchanged.
 //! - **Decoupled Q3 ScreenProbes density** (`LARP_GI_ULTRA_PROBES=32|16|8`, off by default):
 //!   decouples Q3's 8 px ScreenProbes (`16x` probe tiles vs High's 32 px; ~21 base fps on RTX 5090
 //!   at 4K DLSS Balanced) from Q3's Full-Res reflections, resetting the sticky `rtgi_probe_clamp`
@@ -358,10 +358,56 @@ impl Checked {
     }
 }
 
+/// Full uses the native direct path on Medium and High as well as Ultra. The
+/// allocation choice is fixed for the life of the renderer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Resolution {
+    #[default]
+    Auto,
+    Pending,
+    Full,
+    Refused,
+}
+
+static FULL_RESOLUTION: AtomicBool = AtomicBool::new(false);
+
+/// Startup choice. Settings fixed by the environment have already been resolved.
+pub fn set_full_resolution(full: bool) {
+    FULL_RESOLUTION.store(full, Ordering::Release);
+}
+
+pub fn resolution_status() -> String {
+    if !FULL_RESOLUTION.load(Ordering::Acquire) {
+        return "Auto. The tracing grid follows global illumination.".into();
+    }
+    match installed().as_ref().map(|i| i.resolution) {
+        Some(Resolution::Full) => "Full enabled for Medium and High GI. Low and Ultra keep their usual grid.",
+        Some(Resolution::Pending) => "Waiting for the first reflection reset.",
+        _ => "Full unavailable. Using Auto. See the RT tuning log.",
+    }
+    .into()
+}
+
+/// Called before the first reset, after the update and destruction hooks have been tried.
+/// A missing destruction hook disables the Q3 guard.
+pub fn configure_resolution(update: bool) {
+    if !FULL_RESOLUTION.load(Ordering::Acquire) {
+        return;
+    }
+    // Same opt-out as the full-resolution shader fixes in larp-shader.
+    let shader = std::env::var_os("LARP_GI_ULTRA_REFLECT_FIX").is_none_or(|v| v != "0");
+    if let Some(inst) = installed().as_mut() {
+        inst.request_full_resolution(update, shader);
+    } else {
+        tracing::warn!("rt tuning: full reflections require the reflection hooks, using auto");
+    }
+}
+
 struct Installed {
     base: usize,
     table: &'static RtClarity,
     checked: Option<Checked>,
+    resolution: Resolution,
     /// After the last SR reset, if its values were ones it writes.
     reset: Option<ResetStock>,
     /// What is applied now (so Off and High+ off restore only what was changed): the effective
@@ -557,6 +603,7 @@ pub unsafe fn hooked(base: usize, table: &'static RtClarity) {
         base,
         table,
         checked: None,
+        resolution: Resolution::Auto,
         reset: None,
         clarity_applied: Mode::Off,
         gi_applied: STOCK_GI,
@@ -583,6 +630,7 @@ pub fn before_sr_reset() {
         unsafe {
             if inst.checked.is_none() {
                 inst.check();
+                inst.apply_resolution();
             }
             inst.guard_q3();
             inst.apply_q3_probes();
@@ -665,9 +713,9 @@ pub fn on_sr_frame_update() {
     }
 }
 
-/// At the entry of `sr_destroy` (title+0x358D170, PR #282): clears aliased Q3 tile buffer and view
+/// At the entry of `sr_destroy` (title+0x358D170, PR #282): clears aliased full-size tile buffer and view
 /// pointers (`E640[i] == E680[i]`, `E660[i] == E6A0[i]`) before the title frees both arrays, so
-/// GI Ultra does not free one twice on a frame reset or at exit. Only with the Q3 guard asked and
+/// a full-size reset does not free one twice on a frame reset or at exit. Only with the Q3 guard asked and
 /// its group verified; a pointer is cleared only where it is the same non-null pointer as its
 /// pair's (a free of it twice). No lock: nothing else of larp's writes these arrays.
 pub fn before_sr_destroy() {
@@ -822,6 +870,45 @@ fn refl_values(mode: Mode) -> Option<Refl> {
 }
 
 impl Installed {
+    fn request_full_resolution(&mut self, update: bool, shader: bool) {
+        if self.checked.is_some() {
+            return;
+        }
+        let guard = q3_guard_asked();
+        self.resolution = if update && guard && shader {
+            Resolution::Pending
+        } else {
+            tracing::warn!(update, guard, shader, "rt tuning: full reflections require the update, Q3 safety and shader fixes, using auto");
+            Resolution::Refused
+        };
+    }
+
+    /// During the first reset, before the title allocates any specular targets.
+    /// The three shifts are read together to ceil-divide width and height by 2^shift.
+    /// Check whole words in every tier before writing any. Keep the Low and Ultra
+    /// rows, GI probes, history limits and tracing budgets intact.
+    unsafe fn apply_resolution(&mut self) {
+        if self.resolution != Resolution::Pending {
+            return;
+        }
+        let c = self.ok();
+        let at = |tier: usize| self.table.tier_table + tier * ROW + 0x20;
+        // SAFETY: all samples are in the four verified table rows.
+        let shifts: [[u32; 3]; 4] = std::array::from_fn(|i| unsafe { self.get(at(i)) });
+        if !c.q3 || !c.q2 || !c.q3_probes || !q3_guard_asked() || shifts != [[1; 3], [1; 3], [1; 3], [0; 3]] {
+            self.resolution = Resolution::Refused;
+            tracing::warn!("rt tuning: unexpected reflection table or missing guard, using auto");
+            return;
+        }
+        // SAFETY: checked above, once, on the title's reset thread.
+        unsafe {
+            self.put(at(1), [0u32; 3]);
+            self.put(at(2), [0u32; 3]);
+        }
+        self.resolution = Resolution::Full;
+        tracing::info!("rt tuning: full reflection grid enabled for GI Medium and High, Low and Ultra keep their original grid");
+    }
+
     /// # Safety
     /// `rva` names a value of `T` in the image's data.
     unsafe fn get<T: Copy>(&self, rva: usize) -> T {
@@ -1069,8 +1156,8 @@ impl Installed {
         }
     }
 
-    /// Syncs `sr_upscale_mode` (`byte_146B4DF58`) and Q3-gated indirect dispatch splitting to the
-    /// active GI tier: `0` (full-res direct SR) at GI Ultra (3), `1` (half-res 2x upscaler) below.
+    /// Keep the direct path and indirect dispatch splitting in sync with the grid
+    /// allocated for the active tier. Auto uses the direct path only for Ultra.
     /// After each SR reset and at each frame; only with the Q3 guard asked and its group verified,
     /// only while the tier is one of the title's four and the switch holds `0` or `1` (else left
     /// alone, said once). One-byte and aligned four-byte atomic accesses.
@@ -1093,22 +1180,22 @@ impl Installed {
             }
             return;
         }
-        let is_q3 = active_gi == 3;
-        let want = u8::from(!is_q3);
+        let direct = active_gi == 3 || (self.resolution == Resolution::Full && matches!(active_gi, 1 | 2));
+        let want = u8::from(!direct);
         let now = upscale.load(Ordering::Relaxed);
         if now != want {
             if now <= 1 {
                 upscale.store(want, Ordering::Relaxed);
                 if self.upscale_logged != Some(active_gi) {
                     self.upscale_logged = Some(active_gi);
-                    tracing::info!(active_gi, upscale_mode = want, "rt tuning: SR upscale mode synced (0 = Q3 full-res direct, 1 = half-res upscaler)");
+                    tracing::info!(active_gi, upscale_mode = want, "rt tuning: SR upscale mode synced (0 = full-res direct, 1 = half-res upscaler)");
                 }
             } else if !self.said_tier_odd {
                 self.said_tier_odd = true;
                 tracing::warn!(now, "rt tuning: the SR upscale switch at title+{:#x} is not 0 or 1; left alone", t.sr_upscale_mode);
             }
         }
-        larp_gpu::set_q3_indirect_split(is_q3);
+        larp_gpu::set_q3_indirect_split(direct);
     }
 
     /// At each frame, as cuddlyblanket/larp-frontier's `frame`: every value of the applied mode's
@@ -1489,6 +1576,7 @@ mod tests {
         NAN_GUARD.store(false, Ordering::Release);
         Q3_PROBES.store(Q3Probes::Stock as u8, Ordering::Release);
         GI_BATCH.store(0, Ordering::Release);
+        FULL_RESOLUTION.store(false, Ordering::Release);
         TEST_RR.store(false, Ordering::Release);
         *installed() = None;
         FRAME_BASE.store(0, Ordering::Release);
@@ -1591,6 +1679,92 @@ mod tests {
             assert!(rva + size_of::<T>() <= self.0.len() * 8);
             // SAFETY: inside the buffer.
             unsafe { ((self.base() + rva) as *const T).read_unaligned() }
+        }
+    }
+
+    fn grid_image(tier: i32) -> Img {
+        let mut img = Img::new(tier);
+        for i in 0..3 {
+            img.put(TABLE.tier_table + ROW * i + 0x20, [1u32; 3]);
+        }
+        img
+    }
+
+    fn arm_grid(img: &Img, guard: bool, update: bool, shader: bool) {
+        set_full_resolution(true);
+        NAN_GUARD.store(guard, Ordering::Release);
+        // SAFETY: the fake image TABLE describes, held by the test through the last reset.
+        unsafe { hooked(img.base(), &TABLE) };
+        installed().as_mut().unwrap().request_full_resolution(update, shader);
+    }
+
+    #[test]
+    fn reflection_grid_is_opt_in_and_requires_every_guard_and_all_four_rows() {
+        let _s = statics();
+        assert!(resolution_status().starts_with("Auto."));
+        let img = grid_image(1);
+        let stock = img.0.clone();
+        NAN_GUARD.store(true, Ordering::Release);
+        // SAFETY: the fake image TABLE describes.
+        unsafe { hooked(img.base(), &TABLE) };
+        before_sr_reset();
+        after_sr_reset();
+        assert_eq!(&img.0[0x200 / 8..], &stock[0x200 / 8..]);
+        assert_eq!(img.get::<u8>(TABLE.sr_upscale_mode), 1);
+        for (guard, update, shader) in [(false, true, true), (true, false, true), (true, true, false)] {
+            reset_statics();
+            let img = grid_image(2);
+            arm_grid(&img, guard, update, shader);
+            assert!(resolution_status().contains("Using Auto"));
+            before_sr_reset();
+            after_sr_reset();
+            assert_eq!(&img.0[0x200 / 8..], &stock[0x200 / 8..]);
+            assert!(!larp_gpu::q3_indirect_split());
+        }
+        for wrong in (0..4).flat_map(|i| (0..3).map(move |j| TABLE.tier_table + ROW * i + 0x20 + j * 4))
+            .chain([TABLE.q2_ssr_steps, TABLE.q3_rough_table[1], TABLE.q3_probe_spacing])
+        {
+            reset_statics();
+            let mut img = grid_image(1);
+            img.put(wrong, 0x101u32);
+            let saved = img.0.clone();
+            arm_grid(&img, true, true, true);
+            before_sr_reset();
+            after_sr_reset();
+            assert_eq!(&img.0[0x200 / 8..], &saved[0x200 / 8..]);
+            assert_eq!(img.get::<u8>(TABLE.sr_upscale_mode), 1);
+            assert!(!larp_gpu::q3_indirect_split());
+        }
+    }
+
+    #[test]
+    fn full_reflections_change_only_two_grids_and_track_the_live_tier_across_resets() {
+        let _s = statics();
+        let mut img = grid_image(2);
+        let mut expected = grid_image(2);
+        for tier in [1, 2] {
+            expected.put(TABLE.tier_table + ROW * tier + 0x20, [0u32; 3]);
+        }
+        arm_grid(&img, true, true, true);
+        assert!(resolution_status().contains("Waiting"));
+        for tier in [2, 1, 0, 3, 1, 0] {
+            img.put(TABLE.sr_active_gi_tier, tier);
+            before_sr_reset();
+            after_sr_reset();
+            assert_eq!(&img.0[0x200 / 8..], &expected.0[0x200 / 8..]);
+            assert!(resolution_status().starts_with("Full enabled"));
+            assert_eq!(img.get::<i32>(TABLE.sr_active_gi_tier), tier);
+            assert_eq!(img.get::<i32>(TABLE.rtgi_probe_clamp), STOCK_RTGI_PROBE_CLAMP);
+            assert_eq!(img.get::<u8>(TABLE.sr_upscale_mode), u8::from(tier == 0));
+            assert_eq!(larp_gpu::q3_indirect_split(), tier != 0);
+            img.put(TABLE.sr_upscale_mode, u8::from(tier != 0));
+            on_sr_frame_update();
+            assert_eq!(img.get::<u8>(TABLE.sr_upscale_mode), u8::from(tier == 0));
+            if tier == 2 {
+                before_sr_destroy();
+                assert_eq!(img.get::<[u64; 3]>(TABLE.sr_tile_buf_a), [0, 0x2222, 0]);
+                assert_eq!(img.get::<[u64; 3]>(TABLE.sr_tile_view_a), [0, 0x5555, 0]);
+            }
         }
     }
 

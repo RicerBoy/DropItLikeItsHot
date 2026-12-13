@@ -1,11 +1,12 @@
 # View | ini key | label | application | choices | explanation
-simple|global_illumination_quality|Global illumination|reset|low medium high ultra|Controls indirect light. Ultra also changes reflection resolution. Both Xbox profiles use Medium. Check cars and glass for grid artifacts on Ultra.
+simple|global_illumination_quality|Global illumination|reset|low medium high ultra|Controls indirect light. With Auto reflection resolution, Ultra also increases the tracing grid. Both Xbox profiles use Medium. Check cars and glass for grid artifacts on Ultra.
 simple|shadow_soft_shadows|Soft shadows|reset|low medium high ultra|Changes the shadow filter. Each tier requests a different filter setting. DILH defaults to Low. Both Xbox profiles use High.
 simple|rt_clarity|RT denoiser clarity|now|off crisp gi max raw auto|Off keeps the game's filters. Crisp changes GI and reflection filtering. GI changes only indirect light. Max also changes trace range and cache updates. Raw and Auto need active Ray Reconstruction or fall back to Crisp.
 advanced|bvh_quality|RT geometry detail|now|low medium high ultra ultra+|Changes the detail of the structures used to trace rays. Ultra+ is untested. The RT preset also changes this value.
 advanced|rt_dynamic_shadows|RT moving shadows|now|off on|Ray-traced shadows from moving objects. Both Xbox profiles use On.
 advanced|rt_lod_light_shadows|RT distant lights|now|off on|Ray-traced shadows from distant lights. Both Xbox profiles use Off.
-experimental|gi_high_plus|GI High+|restart|off on|Only for High global illumination. Extends the screen-space march and enlarges the probe atlas. Reflection resolution stays at High's setting.
+experimental|gi_high_plus|GI High+|restart|off on|Only for High global illumination. Extends the screen-space march and enlarges the probe atlas. Leaves the tracing grid alone.
+experimental|reflection_resolution|Reflection resolution|restart|auto full|Auto follows GI. Full traces reflections at the internal render size on Medium and High GI. Low stays half size and Ultra already uses full size. Can cost GPU time and memory. Check cars and glass for artifacts.
 experimental|reflection_quality|Reflection quality|reset|low medium high ultra|Low selects a smaller reflection target in one pass. Medium to Ultra share the larger size there. GI also controls the ray-tracing grid.
 experimental|directional_shadow_quality|Sun shadow maps|reset|low medium high ultra|The base map widths are 1536, 1280, 2048 and 4096 from Low to Ultra. Medium is smaller than Low. RT sun shadows have a separate limit.
 experimental|local_shadow_quality|Lamp shadow maps|reset|low medium high ultra|The requested sizes are 384, 512, 512 and 1024 from Low to Ultra. Medium and High share a size. Ultra also changes other lamp settings.

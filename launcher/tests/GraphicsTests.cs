@@ -102,6 +102,9 @@ namespace Larp
                 Same("Simple hides individual RT controls", Settings.ShownIn(row("bvh_quality"), s).ToString(), "False");
                 Same("Simple hides lamp map detail", (row("local_shadow_quality") != null && !Settings.ShownIn(row("local_shadow_quality"), s)).ToString(), "True");
                 Same("disputed fields stay out of graphics", (row("texture_quality") == null && row("water_quality") == null && row("sharpen_intensity") == null).ToString(), "True");
+                Same("resolution opt-in only", (row("reflection_resolution") != null && Array.Find(Settings.ForStore(Stored()), o => o.Key == "reflection_resolution") == null).ToString(), "True");
+                if (row("reflection_resolution") == null) return;
+                Same("Simple hides the grid", Settings.ShownIn(row("reflection_resolution"), s).ToString(), "False");
                 string[] more = { "ambient_lighting_quality", "particle_lighting_quality", "volumetrics_raymarch_quality", "sharpen_enabled" };
                 foreach (string name in more)
                 {
@@ -120,6 +123,9 @@ namespace Larp
                     Same(name + " is an Advanced experiment", (Settings.ShownIn(row(name), s) && row(name).Hint.Contains("Experimental")).ToString(), "True");
                     GraphicsControls.Pick(s, row(name), name == "sharpen_enabled" ? "off" : "ultra");
                 }
+                Same("independent grid", string.Join(" ", row("reflection_resolution").Values), "default auto full");
+                Same("grid shown in Advanced with timing", (Settings.ShownIn(row("reflection_resolution"), s) && row("reflection_resolution").Hint.Contains("restart")).ToString(), "True");
+                GraphicsControls.Pick(s, row("reflection_resolution"), "full");
                 Same("reflection timing", row("reflection_quality").Hint.Contains("renderer reset").ToString(), "True");
                 Same("shadow map timing", row("directional_shadow_quality").Hint.Contains("renderer reset").ToString(), "True");
                 Same("tier warning", row("shadow_alpha_shadow_quality").Hint.Contains("High").ToString(), "True");
@@ -137,6 +143,7 @@ namespace Larp
                 foreach (string name in more)
                     Same(name + " writes only the requested selection", GameIni.Read(path)[name], name == "sharpen_enabled" ? "off" : "ultra");
                 var saved = GameIni.Read(path);
+                Same("RT presets leave the grid alone", saved["reflection_resolution"], "full");
                 Same("preset cannot overwrite a later change", saved["bvh_quality"] + " " + saved["rt_dynamic_shadows"] + " " + saved["reflection_quality"], "medium on high");
                 Same("no unrelated defaults written", saved.ContainsKey("global_illumination_quality") + " " + saved.ContainsKey("gi_high_plus"), "False False");
                 GraphicsControls.Pick(s, row("bvh_quality"), "high");
@@ -168,6 +175,12 @@ namespace Larp
                 overridden.Graphics.Overrides(overridden);
                 Same("invalid last value cannot lock an editable setting", Array.Find(locked, o => o.Key == "rt_clarity").Disabled, null);
                 Same("explicit off still locks a setting", (Array.Find(locked, o => o.Key == "gi_high_plus").Disabled != null).ToString(), "True");
+                overridden.Set("extra", "GRAPHICS_CONTROLS=1\nREFLECTION_RESOLUTION=auto");
+                overridden.Graphics.Overrides(overridden);
+                Same("explicit Auto locks Full", (Array.Find(locked, o => o.Key == "reflection_resolution").Disabled != null).ToString(), "True");
+                overridden.Set("extra", "GRAPHICS_CONTROLS=1\nREFLECTION_RESOLUTION=off");
+                overridden.Graphics.Overrides(overridden);
+                Same("invalid grid does not lock Full", (Array.Find(locked, o => o.Key == "reflection_resolution").Disabled == null).ToString(), "True");
                 overridden.Set("extra", "GRAPHICS_CONTROLS=1");
                 overridden.Graphics.Overrides(overridden);
                 Same("removing a switch re-enables the row", Array.Find(locked, o => o.Key == "gi_high_plus").Disabled, null);
