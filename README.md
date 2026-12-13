@@ -300,6 +300,27 @@ a change takes effect at the next start.
 
 F1 or F9 shows the performance panel: frame rate and time, lows, the card, CPU and memory.
 
+### Optional graphics controls
+
+In **Settings > Advanced > Further switches**, put `GRAPHICS_CONTROLS=1` on its own line and reopen the launcher.
+This sets `LARP_GRAPHICS_CONTROLS=1`, which is off by default. In **Settings > Graphics** or **F10 > Ray tracing**
+and **Detail**, choose **Simple** for the RT preset, global illumination, soft shadows and RT clarity.
+Choose **Advanced** to adjust individual ray tracing settings. Both views keep your saved choices and the usual
+shadow limits. F10 starts in Simple unless the launcher or `LARP_GRAPHICS_VIEW=advanced` selects Advanced.
+Changing the view in F10 lasts until you exit. Remove the switch and reopen the launcher to restore the usual menus.
+
+The [graphics settings guide](docs/graphics-settings.md) explains what each control changes, when it takes
+effect and how to compare experimental settings in the same scene.
+
+Advanced also offers ambient lighting, particle lighting, volumetric ray marching and the game's sharpening.
+Each starts at Default. Switching to Simple keeps your choices active. Removing `GRAPHICS_CONTROLS=1` keeps
+the four choices on file and lets the game control them again.
+
+To try full-size reflections with Medium or High global illumination, set **Reflection resolution** to **Full**
+and restart. **Auto** keeps the usual resolution. Low and Ultra are unchanged. You can also set
+`LARP_REFLECTION_RESOLUTION=full` or `auto` with either menu layout. This overrides the saved choice.
+If a required check fails, the usual resolution stays in use.
+
 ### Console defaults (ray tracing and shadows)
 
 The ray-tracing and shadow settings are not locked. Left at their default (the launcher's Ray tracing row at
