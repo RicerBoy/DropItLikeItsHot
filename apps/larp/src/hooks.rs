@@ -3012,13 +3012,20 @@ pre_hook!(sr_destroy_hook, sr_destroying, SR_DESTROY);
 /// are loaded.
 pub fn rt_clarity(blake3_hex: &str, base: usize) {
     larp_hle::rt_clarity::read_env();
+    let update = install_rt_clarity(blake3_hex, base);
+    larp_hle::rt_clarity::configure_resolution(update);
+}
+
+// Full-size reflections also require the per-frame sync. The existing Q3 guard
+// records whether the destruction hook was available.
+fn install_rt_clarity(blake3_hex: &str, base: usize) -> bool {
     if !larp_hle::rt_clarity::asked() {
         tracing::info!("rt tuning: nothing asked (rt_clarity off, gi_high_plus off, LARP_RT_Q3_NAN_GUARD=0, LARP_GI_ULTRA_PROBES and LARP_GI_BATCH unset); no hooks placed");
-        return;
+        return false;
     }
     let Some(table) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.rt_clarity.as_ref()) else {
         tracing::warn!("rt tuning: no table for this build; rt_clarity, gi_high_plus and the Q3 guard do nothing");
-        return;
+        return false;
     };
     let f = &table.sr_init_reset;
     // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title code
@@ -3030,9 +3037,10 @@ pub fn rt_clarity(blake3_hex: &str, base: usize) {
             let fu = &table.sr_frame_update;
             // SAFETY: as above; `detour` checks the entry's bytes and that they are whole
             // instructions, and the thunk keeps every argument register.
-            match unsafe {
+            let update = unsafe {
                 larp_loader::detour(base + fu.rva, fu.entry, fu.rip_relative, sr_frame_update_hook as *const () as usize, &SR_FRAME_UPDATE)
-            } {
+            };
+            match &update {
                 Ok(()) => tracing::debug!("rt tuning: sr_frame_update at title+{:#x} hooked", fu.rva),
                 Err(e) => tracing::warn!(
                     "rt tuning: sr_frame_update at title+{:#x} not placed: {e}; timecycle ticks may revert SR tuning",
@@ -3063,7 +3071,11 @@ pub fn rt_clarity(blake3_hex: &str, base: usize) {
                 "rt tuning: sr_init_reset at title+{:#x} hooked (Ultra RT 2.0; each value checked at the first reflection reset)",
                 f.rva
             );
+            update.is_ok()
         }
-        Err(e) => tracing::warn!("rt tuning: sr_init_reset at title+{:#x} not placed: {e}; nothing of Ultra RT 2.0 is applied", f.rva),
+        Err(e) => {
+            tracing::warn!("rt tuning: sr_init_reset at title+{:#x} not placed: {e}, nothing of Ultra RT 2.0 is applied", f.rva);
+            false
+        }
     }
 }

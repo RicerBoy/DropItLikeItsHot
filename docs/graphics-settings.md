@@ -1,6 +1,6 @@
 # Choosing graphics settings
 
-In **Settings → Advanced → Further switches**, put `GRAPHICS_CONTROLS=1` on its own line and reopen the launcher. Choose **Advanced** on Graphics or in F10 on Ray tracing or Detail. The F10 view lasts until exit. Remove the switch to return to the usual menus. Existing DILH settings stay active. The four controls exclusive to this view are described below.
+In **Settings → Advanced → Further switches**, put `GRAPHICS_CONTROLS=1` on its own line and reopen the launcher. Choose **Advanced** on Graphics or in F10 on Ray tracing or Detail. The F10 view lasts until exit. Remove the switch to return to the usual menus. Existing DILH settings stay active. The next sections cover the four new native controls and the optional reflection grid.
 
 These notes cover game build 1.0.2.1. **Experimental** means we can trace a setting into a rendering decision, but the visible result can depend on the scene. Matching values in one pass do not prove that entire tiers are equivalent. Keep any existing selection when comparing other settings.
 
@@ -15,6 +15,7 @@ These notes cover game build 1.0.2.1. **Experimental** means we can trace a sett
 |---|---|---|
 | `global_illumination_quality` | Reset | With the normal grid, Ultra traces reflections at the internal render size. Lower GI tiers reduce that grid. Hold the upscaler and its mode fixed. |
 | `reflection_quality` | Reset | One target uses a smaller size at Low than at Medium and above. Compare it separately from GI, mirror quality and water reflections. |
+| `reflection_resolution` | Restart | Auto follows GI. Full traces at the internal render size on Medium and High GI. Low and Ultra are unchanged. |
 | `lighting_quality` | Live | A lighting path switches above Low. Compare a lit area with the same time of day. |
 | `alpha_transmission` | Live | Low and the higher tiers select different modes for thin surfaces. Check backlit leaves and cloth. |
 | `water_lighting_quality` | Reset | A water lighting flag changes above Low. Keep simulation and reflection sizes fixed. |
@@ -42,6 +43,14 @@ These notes cover game build 1.0.2.1. **Experimental** means we can trace a sett
 | `decal_quality` | Live | One decal path changes at High. Compare surface markings at a fixed distance. |
 | `fur_display_quality` | Live | One fur path changes at High. Compare the same animal at the same distance. |
 | `imposter_quality` | Live | Low and Medium agree on two parameters for distant stand-ins. High and Ultra each change one. Check transitions as the camera moves away. |
+
+## Reflection resolution
+
+In Advanced, select **Full** and restart. Check the game log for `full reflection grid enabled`. With Medium or High GI the tier line should report `upscale 0`. Auto normally reports `upscale 1` at those tiers. Full refers to the render size before display upscaling. The setting leaves GI probe density, accumulation limits, reflection quality and the RT preset alone. GPU memory use and rendering time can increase.
+
+The menu stores `reflection_resolution` for the next launch with graphics controls enabled. To override either menu, use `LARP_REFLECTION_RESOLUTION=full` or `auto`. The override also works on its own. Remove it to return control to the menu. If the log reports a failed check the game keeps its normal grid. Keep the Ultra guard and reflection shader fixes on.
+
+Use fresh launches for GI comparisons. When switching back from Ultra in a running session, the game can keep Ultra's probe spacing even on Auto.
 
 ## Four controls exclusive to the new view
 

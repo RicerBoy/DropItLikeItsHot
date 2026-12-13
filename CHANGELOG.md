@@ -5,6 +5,7 @@
 - Try Simple and Advanced graphics controls in the launcher and F10 with `GRAPHICS_CONTROLS=1` in Further switches. Reopen the launcher after changing the switch. Both menus show when the five ray tracing settings form a custom mix.
 - Advanced now explains the unusual shadow map sizes and offers lighting, texture streaming, skin and detail experiments. Developer mode identifies disputed settings. Available with `GRAPHICS_CONTROLS=1`.
 - Choose ambient lighting, particle lighting, volumetric ray marching and game sharpening in Advanced with `GRAPHICS_CONTROLS=1`. Remove the switch to use the game's own values for those four options.
+- Try full-size reflections on Medium or High global illumination in Advanced or with `LARP_REFLECTION_RESOLUTION=full`. Restart to apply. Auto keeps the usual sizes.
 
 ## dilih-stable 1.4.1 (2026-12-12)
 

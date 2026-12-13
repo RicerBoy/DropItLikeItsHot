@@ -85,13 +85,13 @@ namespace Larp
         {
             bool changed = false;
             List<string> items = Settings.ExtraItems(s.Get("extra", ""));
-            foreach (string key in new string[] { "rt_clarity", "gi_high_plus" })
+            foreach (string key in new string[] { "rt_clarity", "gi_high_plus", "reflection_resolution" })
             {
                 string name = "LARP_" + key.ToUpperInvariant();
                 string last = items.FindLast(item => Switches.Full(item.Substring(0, item.IndexOf('='))) == name);
                 string value = last == null ? "" : last.Substring(last.IndexOf('=') + 1).Trim().ToLowerInvariant();
                 string[] aliases = key == "rt_clarity" ? new string[] { "0", "1", "2", "3", "4", "5", "rr", "rr_passthrough" }
-                    : new string[] { "0", "1", "true", "false", "yes", "no" };
+                    : key == "reflection_resolution" ? new string[0] : new string[] { "0", "1", "true", "false", "yes", "no" };
                 bool valid = (value != "default" && rows[key].Has(value)) || Array.IndexOf(aliases, value) >= 0;
                 string why = valid ? "Fixed by " + name + "=" + value + " in Further switches." : null;
                 if (rows[key].Disabled != why) changed = true;

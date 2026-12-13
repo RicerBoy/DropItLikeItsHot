@@ -764,6 +764,17 @@ fn graphics_row(s: &State, o: usize) -> Option<&'static graphics::Row> {
 fn option_status(s: &State, o: usize, current: impl FnOnce(Target) -> String) -> (String, bool) {
     let opt = &s.opts[o];
     let row = graphics_row(s, o);
+    if matches!(opt.def.target, Target::RtTuning(super::RtKnob::Resolution)) {
+        // The requested grid may have failed its startup checks. Report the live decision
+        // even when an environment value locks the row or a different choice is saved.
+        let live = current(opt.def.target);
+        let next = match (&opt.env, opt.def.env) {
+            (Some((text, _)), Some(var)) => format!("Fixed by {var}={text}."),
+            _ if opt.wanted != opt.running => format!("Next start: {}.", opt.text(opt.wanted)),
+            _ => "Changes take effect at the next start.".to_owned(),
+        };
+        return (format!("{live} {next}"), false);
+    }
     match (&opt.env, opt.def.env) {
         _ if let Some(i) = idle(s, o) => (i.why.to_owned(), false),
         (Some((text, _)), Some(var)) => (format!("Fixed by {var}={text} in the environment; the file's value is not used."), false),
@@ -1010,6 +1021,24 @@ mod tests {
     use larp_game::settings::Topic;
 
     #[test]
+    fn reflection_status_shows_the_actual_fallback_before_the_request() {
+        let mut s = state_with(&[]);
+        let o = s.opts.len();
+        let def = &larp_game::settings::REFLECTION_RESOLUTION;
+        s.opts.push(super::super::Opt {
+            def, wanted: Some(1), running: Some(1), queued: None, title: None, env: Some(("full".into(), 1.)), refused: false,
+        });
+        s.menu.graphics = Some(true);
+        let refused = "Full unavailable. Using Auto.";
+        let status = option_status(&s, o, |_| refused.into()).0;
+        assert!(status.starts_with(refused) && status.contains("LARP_REFLECTION_RESOLUTION=full"), "{status}");
+        s.opts[o].env = None;
+        s.opts[o].wanted = Some(0);
+        let status = option_status(&s, o, |_| refused.into()).0;
+        assert!(status.starts_with(refused) && status.contains("Next start: auto") && !status.contains("This run: full"), "{status}");
+    }
+
+    #[test]
     fn a_completed_submission_refreshes_the_view_without_input_once() {
         let mut s = state_with(&[]);
         s.menu.open = true;
@@ -1040,6 +1069,34 @@ mod tests {
             assert!(!reset_targets(&s, Item::ResetPage, page).contains(&o));
             assert!(!reset_targets(&s, Item::ResetAll, page).contains(&o));
         }
+    }
+
+    #[test]
+    fn reflection_resolution_only_changes_the_next_start() {
+        let key = "reflection_resolution";
+        assert!(!super::super::graphics::definitions(false).any(|d| d.key == key));
+        let def = super::super::graphics::definitions(true).find(|d| d.key == key).unwrap();
+        assert_eq!(def.topic(), Topic::RayTracing);
+        assert_eq!(def.env, Some("LARP_REFLECTION_RESOLUTION"));
+        assert!(matches!(def.when, When::Restart(_)));
+        assert_eq!(def.choices.iter().map(|c| c.text).collect::<Vec<_>>(), ["auto", "full"]);
+        larp_core::sense::dev_for_this_thread(Some(false));
+        let mut s = state_with(&[("global_illumination_quality", "high"), ("reflection_quality", "medium")]);
+        let o = s.opts.len();
+        s.opts.push(super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None, refused: false });
+        s.menu.graphics = Some(false);
+        assert!(hidden(&s, o));
+        s.menu.graphics = Some(true);
+        assert!(!hidden(&s, o));
+        let saved: Vec<_> = s.opts.iter().map(|v| v.wanted).collect();
+        change(&mut s, o, Some(1), false);
+        assert_eq!(s.opts[o].wanted, Some(1));
+        assert_eq!(s.opts[o].running, None);
+        assert_eq!(s.opts[o].queued, None);
+        assert!(s.opts[..o].iter().zip(saved).all(|(v, was)| v.wanted == was));
+        s.opts[o].env = Some(("auto".into(), 0.0));
+        assert_eq!(fixed(&s, o), Some("LARP_REFLECTION_RESOLUTION"));
+        larp_core::sense::dev_for_this_thread(None);
     }
 
     #[test]

@@ -254,6 +254,16 @@ fn choice_named(s: &Setting, text: &str) -> Option<f64> {
 
 #[cfg(test)]
 #[test]
+fn full_reflections_accept_only_auto_and_full() {
+    let d = &larp_game::settings::REFLECTION_RESOLUTION;
+    assert_eq!(choice_named(d, ""), None);
+    assert_eq!(choice_named(d, "auto"), Some(0.0));
+    assert_eq!(choice_named(d, " Full "), Some(1.0));
+    assert_eq!(choice_named(d, "off"), None);
+}
+
+#[cfg(test)]
+#[test]
 fn upscaler_scale_takes_a_mode_name() {
     let s = SETTINGS.iter().find(|s| s.key == "upscaler_mode").unwrap();
     assert_eq!(choice_named(s, "Quality"), Some(2.0 / 3.0));
@@ -506,6 +516,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "5" | "auto" => Some(5.0),
             _ => None,
         },
+        Target::RtTuning(RtKnob::Resolution) => choice_named(s, &text),
         Target::RtTuning(RtKnob::HighPlus) => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
@@ -720,6 +731,7 @@ fn ours(target: Target, value: Option<f64>) {
         // off by default since 1.4.1 (owner; crisp, 1.4's default, is a choice).
         Target::RtTuning(RtKnob::Clarity) => crate::rt_clarity::set(crate::rt_clarity::Mode::from_u8(value.unwrap_or(0.0) as u8)),
         Target::RtTuning(RtKnob::HighPlus) => crate::rt_clarity::set_high_plus(value == Some(1.0)),
+        Target::RtTuning(RtKnob::Resolution) => crate::rt_clarity::set_full_resolution(value == Some(1.0)),
         Target::Pad(_)
         | Target::Launcher
         | Target::Extra(Extra::ExitGame | Extra::GameLanguage)
@@ -745,6 +757,7 @@ fn ours_status(target: Target) -> String {
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } | Target::Perf(_) | Target::Pad(_) => String::new(),
         Target::DualSense(_) => String::new(),
+        Target::RtTuning(RtKnob::Resolution) => crate::rt_clarity::resolution_status(),
         Target::RtTuning(_) => crate::rt_clarity::status(),
         Target::Extra(_) | Target::Launcher | Target::World(World::HideCursor) => String::new(),
         Target::World(World::Weather | World::Season | World::WeatherHold) => crate::world::status(crate::world::Line::Weather),
@@ -815,6 +828,11 @@ pub fn early_hdr(path: &Path) {
 pub fn load(path: PathBuf) {
     let menu = menu::Menu::new();
     let extended = menu.graphics.is_some();
+    // A standalone environment request also works with the original menu.
+    if !extended {
+        let def = &larp_game::settings::REFLECTION_RESOLUTION;
+        ours(def.target, env(def).map(|(_, value)| value));
+    }
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -866,7 +884,7 @@ pub fn load(path: PathBuf) {
         }
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
             // Keep opt-in entries in the file for a later run with the switch on.
-            if !extended && graphics::extra(e.key) {
+            if !extended && (graphics::extra(e.key) || e.key == larp_game::settings::REFLECTION_RESOLUTION.key) {
                 continue;
             }
             tracing::warn!(
