@@ -19,18 +19,7 @@
 - Soft shadows left at default run at Low, as in 1.3 to 1.4, also without the launcher (`shadow_soft_shadows =
   default`); High or another value you pick is kept. Medium and Ultra are marked "non-console" in F10 and the
   launcher, no longer "known issue".
-- Faster shader translation (vodka's fast float lowering, clean-up passes and mesh counts) and VODKA's replacement
-  compute shaders are now on by default: `LARP_FAST_FP`, `LARP_VODKA_PASSES`, `LARP_MESH_EXACT` and
-  `LARP_VODKA_SHADERS`; `=0` turns each off.
-- Four LarpCeption ports are now on by default: the pipeline wait budget kept to the newest frame, leaner
-  ray-tracing build bookkeeping, the full barrier after ray-tracing builds, and the render-phase scheduler's dynamic
-  pop (with `LARP_SUBRENDER_LPT` on). `LARP_PIPELINE_BUDGET_FIX`, `LARP_RT_LEAN`, `LARP_RT_POST_BUILD_SYNC` and
-  `LARP_LPT_DYNAMIC_POP`; `=0` turns each off.
-- ATLAS's GPU ports (ciips/ATLAS, ported by WhoTookCiips) are now on by default: parallel ray-tracing structure
-  builds, deeper barrier narrowing, narrowed execute-indirect barriers, batched texture submits and the shader D2
-  clean-up passes; the loop exit and join edge translation, on AMD cards only before, is now on for every card.
-  `LARP_RT_PARALLEL_BUILDS`, `LARP_DEEP_BARRIERS`, `LARP_NARROW_INDIRECT`, `LARP_WDDM_BATCH`, `LARP_SHADER_D2`,
-  `LARP_LOOP_EXIT` and `LARP_JOIN_EDGES`; `=0` turns each off. Shaders are translated again once.
+- The first start after updating prepares the game's shaders again once.
 
 ### Fixed
 
@@ -42,28 +31,6 @@
 - Keyboard: the arrow keys work in the car minigames (lock-picking, slim-jims, hot-wiring), also with the game's
   single-stick lock-pick (#365, #380).
 - A bindings.ini made before 1.4.1 gets these keys once at the next Play; lines you changed yourself are kept.
-
-### New (off by default)
-
-From the ATLAS package (ciips/ATLAS, ported by WhoTookCiips), each behind its own switch; none changes anything
-unless set. docs/SWITCHES.md has each.
-
-- Descriptor tables: `LARP_ENTRY_CACHE=1` takes an entry walked from the same record again within a host list.
-- Barriers: `LARP_COPY_BATCH_BARRIERS=1` makes back-to-back copies of the layer's share one copy-to-copy barrier.
-- Barriers: `LARP_CLAMP_WAIT_NARROW` and `LARP_SYNC_AFTER_COPY` bring two more of 1.2's barrier narrowings to
-  1.4.1.
-- Recording: `LARP_RECORD_PACK=1` skips setting the same input buffers again and reads kept staged views under a read
-  lock.
-- Retirement: `LARP_RETIRE_BUCKETS=1` keeps retired objects by submission so each drain takes only the finished ones.
-- Draws: `LARP_SKIP_EMPTY_WORK=1` leaves out draws and dispatches with no work before setting their state.
-- Root signatures: `LARP_ROOT_SIG_DEDUP=1` shares one root signature object between pipelines of the same bytes.
-- Shading rate: `LARP_VRS_CACHE=1` reuses a rate image's downsample on the same list until the image is written.
-- Card compare: `LARP_CARD_COMPARE_RUNS=1` compares meeting pieces of one buffer in one dispatch;
-  `LARP_SCOPED_DIFFERS_BARRIER=1` narrows the barrier before the in-flight fetch to its flags buffer.
-- Counters: `LARP_DRAIN_COUNT`, `LARP_BARRIER_NEED`, `LARP_BARRIER_TAGS` count barriers, waits and state changes, and
-  map which pipelines each barrier stands between (from 1.2).
-- Bench: `LARP_DRIVE_BENCH=1` flies a fixed route at noon by itself and writes each lap's frames
-  (docs/DRIVE-BENCH.md).
 
 ## 1.4: shader cache and pipelines, from the 1.3.4 work (Nipeno, unreleased)
 
