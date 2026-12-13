@@ -68,6 +68,7 @@ namespace Larp
                     try { f.Shot(view, Path.Combine(dir, view + ".png")); }
                     catch (Exception e) { File.WriteAllText(Path.Combine(dir, view + ".error.txt"), e.ToString()); }
                 }
+                f.GraphicsShots(dir);
                 f.Close();
             }
             return 0;
@@ -76,6 +77,20 @@ namespace Larp
 
     partial class MainForm
     {
+        internal void GraphicsShots(string dir)
+        {
+            if (store.Graphics == null) return;
+            string saved = store.Get("graphics_view", "simple");
+            foreach (string view in new string[] { "simple", "advanced" })
+            {
+                store.Set("graphics_view", view);
+                foreach (OptionsPanel panel in panels) panel.Grey();
+                Fill();
+                Shot("00-settings-graphics-" + view, Path.Combine(dir, "graphics-" + view + ".png"));
+            }
+            store.Set("graphics_view", saved);
+        }
+
         // View `view` set up and saved into `file`.
         internal void Shot(string view, string file)
         {
@@ -86,7 +101,11 @@ namespace Larp
             string tab = view.Substring(3);
             if (tab.StartsWith("play") || tab.StartsWith("wide-play")) { ShowTab("Play"); explain("upscaler_mode"); }
             else if (tab.StartsWith("system")) { ShowTab("System"); lastFacts = SystemChecks.Read(store, Settings.LarpExe(), null, true); checks = SystemChecks.Judge(lastFacts); checking = false; shownChecks = null; Fill(); }
-            else if (tab.StartsWith("settings-graphics")) { page("Graphics"); explain("resolution"); }
+            else if (tab.StartsWith("settings-graphics"))
+            {
+                page("Graphics");
+                explain(tab.EndsWith("-advanced") ? "reflection_quality" : tab.EndsWith("-simple") ? "raytracing" : "resolution");
+            }
             else if (tab.StartsWith("settings-upscaling") || tab.StartsWith("wide-settings")) { page("Upscaling & Frame generation"); explain("fps"); }
             else if (tab.StartsWith("settings-controls-keyboard")) { store.Set("controls", "kbm"); ModeShown(); page("Controls"); explain("mnk"); }
             else if (tab.StartsWith("settings-controls-controller")) { store.Set("controls", Settings.PadMode); ModeShown(); page("Controls"); explain("pad_rumble"); store.Set("controls", "kbm"); }

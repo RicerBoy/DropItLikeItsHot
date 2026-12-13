@@ -24,6 +24,7 @@ if (Test-Path $icon) { $iconArg = @("-win32icon:$icon") } else { Write-Warning "
 $bindings = Join-Path $repo 'crates\larp-hle\src\modules\gameinput\bindings.txt'
 $classic = Join-Path $repo 'crates\larp-hle\src\modules\gameinput\bindings-classic.txt'
 # larp's switch names (scripts\known-switches.ps1), for Further switches' check (1.4).
+$graphics = Join-Path $repo 'crates\larp-hle\src\settings\graphics.txt'
 $switches = Join-Path $repo 'launcher\known-switches.txt'
 # The package's default settings.ini (1.4), for a user folder that has none and no install to take it from (Seed.cs).
 $settings = Join-Path $repo 'package\data\7952987A\settings.ini'
@@ -32,6 +33,6 @@ if ($Programs) {
     if (-not (Test-Path $Programs)) { throw "no $Programs" }
     $programsArg = @("-resource:$Programs,programs.sha256")
 }
-& $csc -nologo -target:winexe -platform:x64 -optimize+ "-out:$exe" @iconArg @programsArg "-resource:$bindings,bindings.txt" "-resource:$classic,bindings-classic.txt" "-resource:$switches,known-switches.txt" "-resource:$settings,settings.ini" -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll -r:System.IO.Compression.dll -r:System.IO.Compression.FileSystem.dll -r:System.Management.dll (Join-Path $repo 'launcher\*.cs')
+& $csc -nologo -target:winexe -platform:x64 -optimize+ "-out:$exe" @iconArg @programsArg "-resource:$bindings,bindings.txt" "-resource:$classic,bindings-classic.txt" "-resource:$switches,known-switches.txt" "-resource:$graphics,graphics.txt" "-resource:$settings,settings.ini" -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll -r:System.IO.Compression.dll -r:System.IO.Compression.FileSystem.dll -r:System.Management.dll (Join-Path $repo 'launcher\*.cs')
 if ($LASTEXITCODE -ne 0) { throw 'the launcher did not compile' }
 "built $exe"

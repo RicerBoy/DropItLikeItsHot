@@ -1,0 +1,15 @@
+# View | ini key | label | application | choices | explanation
+simple|global_illumination_quality|Global illumination|reset|low medium high ultra|Controls indirect light. Ultra also changes reflection resolution. Both Xbox profiles use Medium. Check cars and glass for grid artifacts on Ultra.
+simple|shadow_soft_shadows|Soft shadows|reset|low medium high ultra|Controls shadow softness. DILH defaults to Low. Both Xbox profiles use High.
+simple|rt_clarity|RT denoiser clarity|now|off crisp gi max raw auto|Off keeps the game's filters. Crisp changes GI and reflection filtering. GI changes only indirect light. Max also changes trace range and cache updates. Raw and Auto need active Ray Reconstruction or fall back to Crisp.
+advanced|bvh_quality|RT geometry detail|now|low medium high ultra ultra+|Changes the detail of the structures used to trace rays. Ultra+ is untested. The RT preset also changes this value.
+advanced|rt_dynamic_shadows|RT moving shadows|now|off on|Ray-traced shadows from moving objects. Both Xbox profiles use On.
+advanced|rt_lod_light_shadows|RT distant lights|now|off on|Ray-traced shadows from distant lights. Both Xbox profiles use Off.
+experimental|gi_high_plus|GI High+|restart|off on|Only for High global illumination. Extends the screen-space march and enlarges the probe atlas. Reflection resolution stays at High's setting.
+experimental|reflection_quality|Reflection quality|reset|low medium high ultra|Controls the game's reflection quality setting. GI can limit the tracing resolution. Differences between the individual tiers need verification.
+# Preset | name | sun and lamp shadows, geometry, moving shadows, distant lights
+preset|auto|default default default default default
+preset|ultra|low low ultra on on
+preset|high|low low high on on
+preset|medium|low low medium default default
+preset|low|low low low default off

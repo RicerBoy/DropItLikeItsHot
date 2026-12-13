@@ -27,6 +27,7 @@ mod binds;
 mod coherent;
 mod controls;
 mod file;
+mod graphics;
 /// The F10 menu's hand-back of the input after it closes (nerr-kodachrome 6823f10).
 mod handback;
 mod menu;
@@ -946,7 +947,7 @@ pub fn load(path: PathBuf) {
         path,
         file,
         opts,
-        menu: menu::Menu::default(),
+        menu: menu::Menu::new(),
         manager: None,
         live: false,
         applied: false,
