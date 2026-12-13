@@ -10844,7 +10844,10 @@ impl HostList {
                 // ...}`, which the sums by placement read): a dispatch's
                 // note runs to thousands of characters, and cut at 300
                 // those sums saw only the shortest notes.
-                let full = &notes[i].0;
+                let full = match &notes[i].0 {
+                    notes::NoteText::Text(text) => std::borrow::Cow::Borrowed(text.as_str()),
+                    program => std::borrow::Cow::Owned(program.to_string()),
+                };
                 let mut text: String = full.chars().take(300).collect();
                 if text.len() < full.len()
                     && let Some(at) = full.rfind(" {mem ")
