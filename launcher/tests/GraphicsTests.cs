@@ -102,11 +102,24 @@ namespace Larp
                 Same("Simple hides individual RT controls", Settings.ShownIn(row("bvh_quality"), s).ToString(), "False");
                 Same("Simple hides lamp map detail", (row("local_shadow_quality") != null && !Settings.ShownIn(row("local_shadow_quality"), s)).ToString(), "True");
                 Same("disputed fields stay out of graphics", (row("texture_quality") == null && row("water_quality") == null && row("sharpen_intensity") == null).ToString(), "True");
+                string[] more = { "ambient_lighting_quality", "particle_lighting_quality", "volumetrics_raymarch_quality", "sharpen_enabled" };
+                foreach (string name in more)
+                {
+                    Same(name + " is an optional control", (row(name) != null && Array.Find(Settings.ForStore(Stored()), o => o.Key == name) == null).ToString(), "True");
+                    if (row(name) == null) return;
+                    Same(name + " hidden in Simple", Settings.ShownIn(row(name), s).ToString(), "False");
+                    Same(name + " values", string.Join(" ", row(name).Values), name == "sharpen_enabled" ? "default off on" : "default low medium high ultra");
+                }
                 Same("view selector belongs to the first rendering section", row("graphics_view").Group.ToString(), "Rendering");
                 Same("held sun and lamp stay protected", Array.Exists(opts, o => o.Key == "rt_directional_shadows" || o.Key == "rt_local_shadows").ToString(), "False");
                 Same("existing mixed RT values are Custom", row("raytracing").Of(s), "custom");
                 GraphicsControls.Pick(s, row("graphics_view"), "advanced");
                 Same("Advanced without Developer mode", Settings.ShownIn(row("reflection_quality"), s) + " " + Settings.Dev(s), "True False");
+                foreach (string name in more)
+                {
+                    Same(name + " is an Advanced experiment", (Settings.ShownIn(row(name), s) && row(name).Hint.Contains("Experimental")).ToString(), "True");
+                    GraphicsControls.Pick(s, row(name), name == "sharpen_enabled" ? "off" : "ultra");
+                }
                 Same("reflection timing", row("reflection_quality").Hint.Contains("renderer reset").ToString(), "True");
                 Same("shadow map timing", row("directional_shadow_quality").Hint.Contains("renderer reset").ToString(), "True");
                 Same("tier warning", row("shadow_alpha_shadow_quality").Hint.Contains("High").ToString(), "True");
@@ -121,6 +134,8 @@ namespace Larp
                 Same("individual control leaves preset", row("raytracing").Of(s), "custom");
                 GraphicsControls.Pick(s, row("reflection_quality"), "high");
                 Settings.Push(s, opts, path);
+                foreach (string name in more)
+                    Same(name + " writes only the requested selection", GameIni.Read(path)[name], name == "sharpen_enabled" ? "off" : "ultra");
                 var saved = GameIni.Read(path);
                 Same("preset cannot overwrite a later change", saved["bvh_quality"] + " " + saved["rt_dynamic_shadows"] + " " + saved["reflection_quality"], "medium on high");
                 Same("no unrelated defaults written", saved.ContainsKey("global_illumination_quality") + " " + saved.ContainsKey("gi_high_plus"), "False False");

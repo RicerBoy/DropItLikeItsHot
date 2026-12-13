@@ -2,6 +2,15 @@
 use std::sync::OnceLock;
 
 use super::{Pick, State};
+use larp_game::settings::{GRAPHICS_FIELDS, SETTINGS, Setting};
+
+pub(super) fn definitions(extended: bool) -> impl Iterator<Item = &'static Setting> {
+    SETTINGS.iter().chain(if extended { GRAPHICS_FIELDS } else { &[] })
+}
+
+pub(super) fn extra(key: &str) -> bool {
+    GRAPHICS_FIELDS.iter().any(|s| s.key == key)
+}
 
 pub(super) fn starting_view() -> Option<bool> {
     larp_core::switch::on("LARP_GRAPHICS_CONTROLS").then(|| {
@@ -100,7 +109,55 @@ impl Preset {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use larp_game::settings::{SETTINGS, When};
+    use larp_game::settings::When;
+
+    #[test]
+    fn four_native_controls_are_advanced_experiments() {
+        for (key, choices) in [
+            ("ambient_lighting_quality", "low medium high ultra"),
+            ("particle_lighting_quality", "low medium high ultra"),
+            ("volumetrics_raymarch_quality", "low medium high ultra"),
+            ("sharpen_enabled", "off on"),
+        ] {
+            assert!(!SETTINGS.iter().any(|s| s.key == key), "legacy options changed for {key}");
+            assert!(SOURCE.lines().any(|l| l.starts_with(&format!("experimental|{key}|")) && l.split('|').nth(4) == Some(choices)), "{key}");
+            assert!(!row(key).unwrap().simple);
+        }
+    }
+
+    #[test]
+    fn opt_in_fields_have_disjoint_storage_and_reject_values_outside_the_native_menu() {
+        use larp_game::settings::{BLOCK_SIZE, Kind, Target};
+        use super::super::{Opt, get, put};
+        let all = definitions(true).collect::<Vec<_>>();
+        assert_eq!(definitions(false).count(), SETTINGS.len());
+        assert_eq!(all.len(), SETTINGS.len() + 4);
+        for d in &all[SETTINGS.len()..] {
+            let Target::Field { at, kind } = d.target else { panic!("{}", d.key) };
+            let width = |k| if k == Kind::Bool { 1 } else { 4 };
+            let end = at + width(kind);
+            assert!(end <= BLOCK_SIZE);
+            for other in &all {
+                if other.key != d.key && let Target::Field { at: start, kind: k } = other.target {
+                    assert!(start >= end || start + width(k) <= at, "{} overlaps {}", d.key, other.key);
+                }
+            }
+            let mut data = [0x55u8; BLOCK_SIZE];
+            let mut opt = Opt { def: d, wanted: Some(0), running: Some(0), queued: Some(Some(0)), title: None, env: None, refused: false };
+            for c in d.choices {
+                // SAFETY: a full block, and checked field bounds above.
+                unsafe {
+                    put(data.as_mut_ptr(), d.target, c.value);
+                    assert!(opt.accepts(get(data.as_ptr(), d.target).unwrap()));
+                }
+            }
+            assert!(data[..at].iter().chain(&data[end..]).all(|&b| b == 0x55));
+            assert!(!opt.accepts(d.choices.len() as f64));
+            assert!(opt.refused && opt.running.is_none() && opt.queued.is_none());
+            assert_eq!(opt.wanted, Some(0));
+            assert!(!opt.accepts(0.0), "refused until restart");
+        }
+    }
 
     #[test]
     fn guidance_does_not_unlock_developer_settings() {
@@ -123,7 +180,7 @@ mod tests {
         for spec in SOURCE.lines().filter(|s| !s.starts_with('#') && !s.is_empty() && !s.starts_with("preset|") && !s.starts_with("note|")) {
             let fields: Vec<_> = spec.split('|').collect();
             let key = fields[1];
-            let def = SETTINGS.iter().find(|d| d.key == key).unwrap();
+            let def = definitions(true).find(|d| d.key == key).unwrap();
             assert!(seen.insert(key), "{key}");
             assert!(matches!(fields[0], "simple" | "advanced" | "experimental"));
             assert_eq!(def.experimental(), fields[0] == "experimental", "{key}");

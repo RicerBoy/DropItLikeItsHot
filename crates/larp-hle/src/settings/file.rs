@@ -2,7 +2,7 @@
 //! headers, with `;` or `#` comments. Kept as its lines, so that a value
 //! changed from the menu replaces its one line and every comment stays.
 
-use larp_game::settings::{Page, SETTINGS, Setting, When};
+use larp_game::settings::{Page, Setting, When};
 
 pub(super) struct File {
     lines: Vec<String>,
@@ -143,7 +143,7 @@ pub(super) fn when(when: When) -> String {
 
 /// The file as it is written when there is none: every option at its
 /// default, which leaves the title's own values.
-pub(super) fn default_text() -> String {
+pub(super) fn default_text(extended: bool) -> String {
     let mut out = String::from(
         "; The compatibility layer's settings for this title: the title's graphics settings, which the
 ; console build has no menu for, and the layer's own options.
@@ -165,7 +165,7 @@ pub(super) fn default_text() -> String {
             ),
         }
         out.push_str(&format!("[{}]\n", section(page)));
-        for s in SETTINGS.iter().filter(|s| s.page == page && !s.at_launch()) {
+        for s in super::graphics::definitions(extended).filter(|s| s.page == page && !s.at_launch()) {
             out.push('\n');
             out.push_str(&format!("; {}. {}\n", s.label, s.about));
             let mut tail = format!("Values: {}. {}", values(s), when(s.when));
@@ -187,15 +187,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_new_graphics_fields_are_opt_in_and_keep_the_games_values_by_default() {
+        let off = File::parse(&default_text(false));
+        let on = File::parse(&default_text(true));
+        for key in ["ambient_lighting_quality", "particle_lighting_quality", "volumetrics_raymarch_quality", "sharpen_enabled"] {
+            assert!(!off.entries().any(|e| e.key == key));
+            assert_eq!(on.entries().filter(|e| e.key == key).map(|e| e.value).collect::<Vec<_>>(), ["default"]);
+        }
+    }
+
+    #[test]
     fn the_frame_rate_comment_says_the_file_wins() {
-        let text = default_text();
+        let text = default_text(false);
         assert!(text.contains("LARP_FRAME_RATE is used only while this is default."));
         assert!(text.contains("LARP_UPSCALER wins over it."));
     }
 
     #[test]
     fn the_new_keys_round_trip_through_the_file() {
-        let mut file = File::parse(&default_text());
+        let mut file = File::parse(&default_text(false));
         let has = |f: &File, key: &str| f.entries().find(|e| e.key == key).map(|e| e.value.to_owned());
         for key in ["perf_position", "perf_size", "perf_layout", "perf_background", "button_prompts", "ds_triggers", "ds_lightbar", "pad_hides_cursor", "pad_rumble", "ds_trigger_strength", "ds_haptics"] {
             assert_eq!(has(&file, key).as_deref(), Some("default"), "{key} in the default file");
@@ -219,7 +229,7 @@ mod tests {
         let again = File::parse(&file.text());
         for (key, value) in set {
             assert_eq!(has(&again, key).as_deref(), Some(value));
-            let s = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            let s = super::super::graphics::definitions(false).find(|s| s.key == key).unwrap();
             let pick = super::super::parse(s, value).expect("a value of the option").expect("not default");
             assert_eq!(s.choices[pick].text, value);
         }

@@ -21,6 +21,10 @@ experimental|texture_streaming_quality|Texture streaming|now|low medium high ult
 experimental|imposter_quality|Distant stand-ins|now|low medium high ultra|Controls flat substitutes for distant objects. Two detail parameters agree at Low and Medium, then change at High and Ultra.
 experimental|decal_quality|Decals|now|low medium high ultra|A decal path changes at High. Compare surface markings at the same distance.
 experimental|fur_display_quality|Fur detail|now|low medium high ultra|A fur rendering path changes at High. Compare the same animal at a fixed distance.
+experimental|ambient_lighting_quality|Ambient lighting|now|low medium high ultra|Selects the ambient lighting tier separately from GI. Compare shaded areas with the same weather and exposure.
+experimental|particle_lighting_quality|Particle lighting|now|low medium high ultra|Selects lighting for particle effects. Compare the same effect under a light. The particle detail level stays as set.
+experimental|volumetrics_raymarch_quality|Volumetric ray marching|reset|low medium high ultra|Changes sampling along rays through fog and clouds. Hold volumetric lighting and the resolution limit fixed.
+experimental|sharpen_enabled|Game sharpening|now|off on|Switches the game's sharpening where available. Its strength stays as set. Upscalers may skip this stage and have their own sharpening.
 # Developer guidance only. No launcher row or player access.
 note|desired_fps|Use Frame rate and frame pacing to change the cap. This older request is stored separately.
 note|graphics_quality_preset|This saved number is separate from the launcher's presets, which write several settings.

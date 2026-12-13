@@ -1,6 +1,6 @@
 # Choosing graphics settings
 
-In **Settings → Advanced → Further switches**, put `GRAPHICS_CONTROLS=1` on its own line and reopen the launcher. Choose **Advanced** on Graphics or in F10 on Ray tracing or Detail. The F10 view lasts until exit. Remove the switch to return to the usual menus. Saved values still apply.
+In **Settings → Advanced → Further switches**, put `GRAPHICS_CONTROLS=1` on its own line and reopen the launcher. Choose **Advanced** on Graphics or in F10 on Ray tracing or Detail. The F10 view lasts until exit. Remove the switch to return to the usual menus. Existing DILH settings stay active. The four controls exclusive to this view are described below.
 
 These notes cover game build 1.0.2.1. **Experimental** means we can trace a setting into a rendering decision, but the visible result can depend on the scene. Matching values in one pass do not prove that entire tiers are equivalent. Keep any existing selection when comparing other settings.
 
@@ -42,6 +42,19 @@ These notes cover game build 1.0.2.1. **Experimental** means we can trace a sett
 | `decal_quality` | Live | One decal path changes at High. Compare surface markings at a fixed distance. |
 | `fur_display_quality` | Live | One fur path changes at High. Compare the same animal at the same distance. |
 | `imposter_quality` | Live | Low and Medium agree on two parameters for distant stand-ins. High and Ultra each change one. Check transitions as the camera moves away. |
+
+## Four controls exclusive to the new view
+
+These four requests are active only with `GRAPHICS_CONTROLS=1`. Switching back to Simple keeps them active. Removing the switch preserves the entries in settings.ini and lets the game decide. The native Graphics menu and the settings it submits agree on the values below. The size of any visual change on PC is unverified. An unexpected value from the game leaves that field untouched and disables its row for the run.
+
+| Advanced setting in F10 → Detail | Values | What to compare |
+|---|---|---|
+| `ambient_lighting_quality` | Low through Ultra | Ambient shading in an area protected from direct light. Leave GI, time of day and exposure unchanged. |
+| `particle_lighting_quality` | Low through Ultra | Lighting on the same particle effect. Particle count and particle shadows have separate controls. |
+| `volumetrics_raymarch_quality` | Low through Ultra | Sampling through clouds and fog. Keep volumetric lighting and the resolution limit fixed. Check a fresh launch as well. |
+| `sharpen_enabled` | Off, On | The game's sharpening stage. Compare the same edge at native resolution with upscaler sharpening off. Some rendering paths may skip this stage. |
+
+Each also accepts `default`, which leaves the game's setting in place. The four keys can be used through Advanced without enabling the game's native Graphics menu.
 
 ## Developer fields with an unverified effect
 

@@ -949,7 +949,17 @@ const fn untested(
     Setting { key, page: Page::Untested, label, about, target: field(at, kind), choices, when, env: None }
 }
 
-/// Every option: those of the file and the menu in their order there, and
+/// The additional 1.0.2.1 graphics fields, loaded only with LARP_GRAPHICS_CONTROLS.
+/// Confirmed against the native Graphics menu and the values it submitted to the
+/// settings manager. A default selection always defers to the game.
+pub const GRAPHICS_FIELDS: &[Setting] = &[
+    untested("ambient_lighting_quality", "Ambient lighting", "Ambient lighting tier, independent of global illumination.", 0x494, Kind::I32, QUALITY, When::Now),
+    untested("particle_lighting_quality", "Particle lighting", "Lighting tier for particles, separate from particle quality.", 0x578, Kind::I32, QUALITY, When::Now),
+    untested("volumetrics_raymarch_quality", "Volumetric ray marching", "Sampling tier for volumetric effects. Keep lighting and resolution fixed.", 0x5e4, Kind::I32, QUALITY, When::Reset),
+    untested("sharpen_enabled", "Game sharpening", "Enables the game's own sharpening stage where available. Upscaler sharpening is separate.", 0x5b0, Kind::Bool, SWITCH, When::Now),
+];
+
+/// The original options of the file and the menu, in their order there, and
 /// the one given at the launch alone. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
 /// presentation decides on this host (adapter and output, the other
