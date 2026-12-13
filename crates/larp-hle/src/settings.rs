@@ -76,9 +76,28 @@ struct Opt {
     /// The environment's value, when a variable fixes the option: its text
     /// and the number.
     env: Option<(String, f64)>,
+    /// This build supplied an unrecognized value for an opt-in field.
+    refused: bool,
 }
 
 impl Opt {
+    /// On 1.0.2.1 the four extra fields use exactly the menu's four quality
+    /// values or a single boolean byte. Check the incoming block each time,
+    /// including the copy sent to the manager for live edits.
+    fn accepts(&mut self, title: f64) -> bool {
+        if self.refused {
+            return false;
+        }
+        if graphics::extra(self.def.key) && !self.def.choices.iter().any(|c| c.value == title) {
+            tracing::warn!("graphics controls: {} has an unexpected value ({title}), leaving it unchanged for this run", self.def.key);
+            self.refused = true;
+            self.running = None;
+            self.queued = None;
+            return false;
+        }
+        true
+    }
+
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
         self.env
@@ -794,10 +813,12 @@ pub fn early_hdr(path: &Path) {
 /// if there is none, and says in the log what it changes. Call before the
 /// title runs.
 pub fn load(path: PathBuf) {
+    let menu = menu::Menu::new();
+    let extended = menu.graphics.is_some();
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let text = file::default_text();
+            let text = file::default_text(extended);
             match save(&path, &text) {
                 Ok(()) => println!(
                     "settings       {} written with its defaults",
@@ -819,8 +840,7 @@ pub fn load(path: PathBuf) {
         }
     };
     let file = file::File::parse(&text);
-    let mut opts: Vec<Opt> = SETTINGS
-        .iter()
+    let mut opts: Vec<Opt> = graphics::definitions(extended)
         .map(|def| resolution::setting(def, file.entries().filter(|e| e.key == def.key).last().map(|e| e.value)))
         .map(unlocked)
         .map(|def| Opt {
@@ -830,6 +850,7 @@ pub fn load(path: PathBuf) {
             queued: None,
             title: None,
             env: env(def),
+            refused: false,
         })
         .collect();
     for line in file.strays() {
@@ -844,6 +865,10 @@ pub fn load(path: PathBuf) {
             continue;
         }
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
+            // Keep opt-in entries in the file for a later run with the switch on.
+            if !extended && graphics::extra(e.key) {
+                continue;
+            }
             tracing::warn!(
                 "settings: {} line {}: unknown key `{}`, ignored",
                 path.display(),
@@ -947,7 +972,7 @@ pub fn load(path: PathBuf) {
         path,
         file,
         opts,
-        menu: menu::Menu::new(),
+        menu,
         manager: None,
         live: false,
         applied: false,
@@ -1464,6 +1489,9 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
+        if !o.accepts(was) {
+            continue;
+        }
         if first {
             console_check(o.def.key, was);
         }
@@ -1640,7 +1668,7 @@ mod floor_tests {
     fn opt(key: &str, wanted: Option<&str>, title: Option<f64>) -> super::Opt {
         let def = def(key);
         let pick = wanted.map(|t| def.choices.iter().position(|c| c.text == t).unwrap());
-        super::Opt { def, wanted: pick, running: pick, queued: None, title, env: None }
+        super::Opt { def, wanted: pick, running: pick, queued: None, title, env: None, refused: false }
     }
 
     /// `floor` with the developer override (`LARP_DEV=1`) on or off, on this test's thread alone.
@@ -1966,6 +1994,10 @@ pub unsafe fn asking(manager: usize) {
         let Some(pick) = o.queued.take() else {
             continue;
         };
+        // SAFETY: our own full copy of the current settings block.
+        if graphics::extra(o.def.key) && !unsafe { get(block, o.def.target) }.is_some_and(|current| o.accepts(current)) {
+            continue;
+        }
         o.running = pick;
         if o.def.target.in_block()
             && let Some(v) = pick.map(|i| o.def.choices[i].value).or_else(|| o.title.map(|t| at_default(o.def.key, t, taa_off, uncapped)))

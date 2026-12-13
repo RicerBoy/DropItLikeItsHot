@@ -49,7 +49,7 @@ const CONTROLS: usize = TOPICS.len();
 #[derive(Default)]
 pub(super) struct Menu {
     // None keeps the legacy menu. Simple and Advanced are local to this session.
-    graphics: Option<bool>,
+    pub(super) graphics: Option<bool>,
     /// The displayed graphics rows include a pending request. Redraw after the title drains the queue.
     waiting: bool,
     open: bool,
@@ -383,6 +383,9 @@ fn asked(s: &State, key: &str) -> Option<f64> {
 /// Why option `o` can do nothing as the other options stand ([`super::coherent::idle`]): its row is
 /// greyed out and its value is left alone.
 fn idle(s: &State, o: usize) -> Option<super::coherent::Idle> {
+    if s.opts[o].refused {
+        return Some(super::coherent::Idle { short: "unsupported", why: "Unexpected value from the game. Left unchanged for this run." });
+    }
     super::coherent::idle(s.opts[o].def.key, &|k| asked(s, k), s.hdr)
 }
 
@@ -611,7 +614,7 @@ fn reset_targets(s: &State, item: Item, page: usize) -> Vec<usize> {
         Item::ResetPage => items(s, page).into_iter().filter_map(|i| if let Item::Opt(o) = i { Some(o) } else { None }).collect(),
         _ => (0..s.opts.len()).filter(|&o| !s.opts[o].def.at_launch()).collect(),
     };
-    all.into_iter().filter(|&o| s.opts[o].env.is_none() && s.opts[o].wanted.is_some()).collect()
+    all.into_iter().filter(|&o| s.opts[o].env.is_none() && !s.opts[o].refused && s.opts[o].wanted.is_some()).collect()
 }
 
 /// What reset row `item` of page `page` resets, in words.
@@ -630,7 +633,7 @@ fn reset(s: &mut State, item: Item, page: usize, confirm: Option<(Item, Instant)
     let targets = reset_targets(s, item, page);
     let what = reset_what(item, page);
     if targets.is_empty() {
-        s.menu.note = Some((format!("Every setting of {what} is at its default already."), false));
+        s.menu.note = Some((format!("Every editable setting of {what} is at its default already."), false));
         return;
     }
     if !confirm.is_some_and(|(i, at)| i == item && now.saturating_duration_since(at) <= CONFIRM_WITHIN) {
@@ -695,7 +698,7 @@ enum Saved {
 /// [`change`], written to the file as `saved` says.
 fn change_as(s: &mut State, o: usize, to: Pick, saved: Saved) {
     let opt = &mut s.opts[o];
-    if opt.wanted == to {
+    if opt.refused || opt.wanted == to {
         return;
     }
     let (was, def) = (opt.text(opt.wanted), opt.def);
@@ -953,7 +956,7 @@ fn show(s: &mut State) {
             ),
             {
                 let n = reset_targets(s, item, page).len();
-                if n == 0 { format!("Every setting of {} is at its default already.", reset_what(item, page)) } else { format!("{n} setting(s) not at default.") }
+                if n == 0 { format!("Every editable setting of {} is at its default already.", reset_what(item, page)) } else { format!("{n} setting(s) not at default.") }
             },
             false,
         ),
@@ -1022,6 +1025,39 @@ mod tests {
         assert!(redraw(&s, DOWN));
         s.menu.open = false;
         assert!(!redraw(&s, DOWN));
+    }
+
+    #[test]
+    fn refused_settings_are_never_counted_as_successful_resets() {
+        let mut s = state_with(&[]);
+        s.menu.graphics = Some(true);
+        for def in larp_game::settings::GRAPHICS_FIELDS {
+            let page = TOPICS.iter().position(|&t| t == def.topic()).unwrap();
+            let o = s.opts.len();
+            s.opts.push(super::super::Opt {
+                def, wanted: Some(1), running: None, queued: None, title: None, env: None, refused: true,
+            });
+            assert!(!reset_targets(&s, Item::ResetPage, page).contains(&o));
+            assert!(!reset_targets(&s, Item::ResetAll, page).contains(&o));
+        }
+    }
+
+    #[test]
+    fn new_fields_need_the_graphics_view_and_refused_fields_are_inactive() {
+        larp_core::sense::dev_for_this_thread(Some(false));
+        let mut s = state_with(&[]);
+        for def in larp_game::settings::GRAPHICS_FIELDS {
+            let o = s.opts.len();
+            s.opts.push(super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None, refused: false });
+            s.menu.graphics = Some(false);
+            assert!(hidden(&s, o));
+            s.menu.graphics = Some(true);
+            assert!(!hidden(&s, o));
+            assert!(idle(&s, o).is_none());
+            assert!(!s.opts[o].accepts(255.0));
+            assert_eq!(idle(&s, o).unwrap().short, "unsupported");
+        }
+        larp_core::sense::dev_for_this_thread(None);
     }
 
     /// After F10 closes the menu, a key Windows reports held for good and a drifting stick (not
@@ -1102,7 +1138,7 @@ mod tests {
             .map(of)
             .map(|def| {
                 let pick = wanted.iter().find(|(k, _)| *k == def.key).map(|(_, text)| def.choices.iter().position(|c| c.text == *text).unwrap());
-                super::super::Opt { def, wanted: pick, running: pick, queued: None, title: None, env: None }
+                super::super::Opt { def, wanted: pick, running: pick, queued: None, title: None, env: None, refused: false }
             })
             .collect();
         State {
