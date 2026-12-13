@@ -44,6 +44,7 @@ namespace Larp
                 {
                     if (line.Length == 0 || line.StartsWith("#")) continue;
                     string[] fields = line.Split('|');
+                    if (fields[0] == "note") continue; // F10 guidance for Developer mode only.
                     if (fields[0] == "preset")
                     {
                         int i = Array.IndexOf(preset.Values, fields[1]);

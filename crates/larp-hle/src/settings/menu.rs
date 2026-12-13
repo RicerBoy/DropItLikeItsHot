@@ -911,10 +911,11 @@ fn show(s: &mut State) {
             let opt = &s.opts[o];
             let row = graphics_row(s, o);
             let (status, warn) = option_status(s, o, super::ours_status);
-            let description = row.map_or(opt.def.about, |r| r.about);
+            let note = s.menu.graphics.and_then(|_| graphics::note(opt.def.key));
+            let description = note.map_or_else(|| row.map_or(opt.def.about, |r| r.about).to_owned(), |n| format!("Effect unverified. {n}"));
             let about = match s.menu.edit {
                 Some(_) => format!("{} Now: {}.", description, opt.text(opt.wanted)),
-                None => description.to_owned(),
+                None => description,
             };
             // The value shown, if no console runs it by default: its mark in words.
             let about = match marked_about(opt, s.menu.edit.map_or(opt.wanted, pick)) {
@@ -1463,6 +1464,36 @@ mod tests {
         assert_eq!(s.opts[up].def.env, Some("LARP_UPSCALER"));
         s.opts[up].env = Some(("off".into(), 0.0));
         s
+    }
+
+    #[test]
+    fn the_graphics_view_keeps_disputed_fields_out_of_player_controls() {
+        larp_core::sense::dev_for_this_thread(Some(false));
+        let mut s = state_with_the_upscaler_fixed();
+        let standard = shown_keys(&s);
+        s.menu.graphics = Some(false);
+        let simple = shown_keys(&s);
+        s.menu.graphics = Some(true);
+        let advanced = shown_keys(&s);
+        for key in [
+            "directional_shadow_quality", "local_shadow_quality", "shadow_alpha_shadow_quality", "shadow_grass_shadows",
+            "directional_screen_space_shadow_quality", "world_height_shadow_quality", "alpha_transmission", "lighting_quality",
+            "water_lighting_quality", "subsurface_scatter_quality", "texture_streaming_quality", "imposter_quality", "decal_quality",
+            "fur_display_quality",
+        ] {
+            assert!(!standard.contains(&key) && !simple.contains(&key) && advanced.contains(&key), "{key}");
+        }
+        let disputed = [
+            "desired_fps", "graphics_quality_preset", "texture_quality", "volumetrics_quality", "water_quality", "async_compute_enabled",
+            "transfer_queues_enabled", "grass_lod", "hair_gpu_memory_budget", "ped_max_texture_quality", "pom_quality", "shadow_long_shadows",
+            "sharpen_intensity", "ssro_sample_count", "water_reflection_ssr", "map_msaa",
+        ];
+        larp_core::sense::dev_for_this_thread(Some(true));
+        let dev = shown_keys(&s);
+        for key in disputed {
+            assert!(dev.contains(&key) && !advanced.contains(&key) && !simple.contains(&key) && !standard.contains(&key), "{key}");
+        }
+        larp_core::sense::dev_for_this_thread(None);
     }
 
     #[test]
