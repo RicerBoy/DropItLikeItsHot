@@ -421,7 +421,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if ["game", "title", "default", "off", "0"].iter().any(|w| t.eq_ignore_ascii_case(w)) => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (70.0..=120.0).contains(v)),
         },
-        Target::NvapiCvv
+        Target::FrameWarp
+        | Target::NvapiCvv
         | Target::Extra(Extra::ExitGame)
         | Target::MfgUnlock
         | Target::World(World::HideCursor)
@@ -626,6 +627,7 @@ fn cohere(opts: &mut [Opt], apply: bool) {
 fn ours(target: Target, value: Option<f64>) {
     use larp_gpu::reflex::{self, Mode};
     match target {
+        Target::FrameWarp => larp_gpu::dlssfg::warp::set(value != Some(0.0)),
         Target::Reflex => reflex::set(match value {
             Some(0.0) => Mode::Off,
             Some(1.0) => Mode::On,
@@ -633,7 +635,7 @@ fn ours(target: Target, value: Option<f64>) {
             // Default: off, as on the driver held the update thread so long the
             // card stood idle 1.3 ms more a frame (PERF-GF-*); but on with frame
             // generation, which adds latency Reflex wins back (applied after it).
-            _ if larp_gpu::dlssfg::asked() > 0 => Mode::On,
+            _ if larp_gpu::dlssfg::asked() > 0 || larp_gpu::dlssfg::warp::enabled() => Mode::On,
             _ => Mode::Off,
         }),
         Target::FrameGeneration => {
@@ -713,6 +715,7 @@ fn ours(target: Target, value: Option<f64>) {
 fn ours_status(target: Target) -> String {
     match target {
         Target::Reflex => larp_gpu::reflex::status(),
+        Target::FrameWarp => larp_gpu::dlssfg::warp::status().to_owned(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::OwnScale => larp_gpu::dlss::own_scale_status(),
@@ -891,7 +894,7 @@ pub fn load(path: PathBuf) {
         }
     }
     cohere(&mut opts, false);
-    // Reflex last: its default follows frame generation (see `ours`).
+    // Reflex last. Its default follows frame generation and Frame Warp.
     let (reflex, rest): (Vec<_>, Vec<_>) = opts.iter().partition(|o| matches!(o.def.target, Target::Reflex));
     for o in rest.into_iter().chain(reflex) {
         ours(o.def.target, o.written());
@@ -1306,6 +1309,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             Target::UpscalerScale
             | Target::OwnScale
             | Target::Reflex
+            | Target::FrameWarp
             | Target::Upscaler
             | Target::Sharpening
             | Target::UpscalerAutoExposure
@@ -1354,6 +1358,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             Target::UpscalerScale
             | Target::OwnScale
             | Target::Reflex
+            | Target::FrameWarp
             | Target::Upscaler
             | Target::Sharpening
             | Target::UpscalerAutoExposure
@@ -1887,7 +1892,9 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
         }
         match *run {
             (0, _) | (_, 0) => {}
-            (3840, 2160) => write(block, 0x638, Kind::Bool, 0.0),
+            // Reuse the title's normal overlay plane at 4K too. The scene can
+            // then move underneath the UI without resampling text or icons.
+            (3840, 2160) if !larp_gpu::dlssfg::warp::separate_ui() => write(block, 0x638, Kind::Bool, 0.0),
             _ => {
                 write(block, 0x638, Kind::Bool, 1.0);
                 write(block, 0x63C, Kind::U32, 3840.0);

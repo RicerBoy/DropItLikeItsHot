@@ -120,6 +120,13 @@ pub(super) fn idle(key: &str, asked: &dyn Fn(&str) -> Option<f64>, hdr: Hdr) -> 
             "needs an upscaler",
             "Needs an upscaler: Upscaler is off, and the game's TAA renders at Render scale (upscaler off).",
         ),
+        "frame_warp" if asked("frame_generation").is_some_and(|v| v > 0.0)
+            && asked("frame_generator").is_some_and(|v| v != 1.0) => {
+            idle_as("needs native DLSS", "Choose the native DLSS generator or turn frame generation off to use Frame Warp.")
+        }
+        "frame_warp" if asked("reflex") == Some(0.0) => {
+            idle_as("needs Reflex", "Set NVIDIA Reflex to On or Boost to use Frame Warp.")
+        }
         "frame_generator" if asked("frame_generation").is_none_or(|f| f <= 0.0) => {
             idle_as("needs frame generation", "Needs frame generation: Frame generation is off.")
         }
@@ -168,6 +175,8 @@ pub(super) struct Card {
     pub nvidia: bool,
     /// DLSS and DLSS Ray Reconstruction: an RTX card.
     pub dlss: bool,
+    /// A local Late Warp model has been selected for this session.
+    pub latewarp: bool,
     /// DLSS frame generation: NGX says it is there (RTX 40/50; RTX 20/30 with the MFG Unlocker).
     pub dlss_fg: bool,
     /// Skodar: Streamline takes the card (RTX 40/50).
@@ -188,6 +197,7 @@ pub(super) fn offered(key: &str, value: f64, card: Card) -> bool {
         // RTX 50 makes 3x and 4x already; RTX 20/30 make 2x at most; others have no DLSS.
         "dlss_mfg_unlock" => card.rtx_40 || value == 0.0,
         "reflex" => card.nvidia || value == 0.0,
+        "frame_warp" => value == 0.0 || (card.nvidia && card.dlss && card.latewarp),
         _ => true,
     }
 }
@@ -372,7 +382,11 @@ mod tests {
 
     #[test]
     fn the_menu_offers_only_what_the_card_runs() {
-        let rtx_40_50 = Card { nvidia: true, dlss: true, dlss_fg: true, skodar: true, rtx_40: true };
+        let rtx_40_50 = Card { nvidia: true, dlss: true, dlss_fg: true, skodar: true, rtx_40: true, latewarp: true };
+        let no_model = Card { latewarp: false, ..rtx_40_50 };
+        assert!(offered("frame_warp", 1.0, rtx_40_50));
+        assert!(!offered("frame_warp", 1.0, no_model));
+        assert!(offered("frame_warp", 0.0, no_model));
         let rtx_20_30 = Card { dlss_fg: false, skodar: false, rtx_40: false, ..rtx_40_50 };
         // RTX 20/30 with the MFG Unlocker: NGX says DLSS frame generation is there; Streamline still
         // refuses Skodar (#247), and the layer's 3x/4x unlock is not for it.
@@ -386,6 +400,8 @@ mod tests {
         assert!(!offered("dlss_mfg_unlock", 1.0, rtx_50));
         let gtx = Card { dlss: false, ..rtx_20_30 };
         let amd = Card { nvidia: false, ..gtx };
+        assert!(!offered("frame_warp", 1.0, amd));
+        assert!(!offered("frame_warp", 1.0, gtx));
         assert!(offered("upscaler", 1.0, rtx_40_50));
         assert!(offered("upscaler", 3.0, rtx_20_30));
         assert!(!offered("upscaler", 1.0, gtx));

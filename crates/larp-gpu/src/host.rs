@@ -2450,6 +2450,7 @@ pub(crate) struct HostList {
     repeat: std::sync::atomic::AtomicU8,
     /// The hudless copy this list recorded (`crate::hudless`), taken at its submission.
     hudless: std::sync::atomic::AtomicU64,
+    pub(crate) warp: crate::dlssfg::warp::Recording,
     /// With [`fill_late`]: fills of this submission done on the card, in its
     /// prelude: the scratch chunk and the offset in it, the host copy and
     /// the offset in its buffer, the bytes.
@@ -6723,6 +6724,7 @@ impl Host {
                 card_reads: Mutex::default(),
                 repeat: std::sync::atomic::AtomicU8::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
+                warp: Default::default(),
                 card_fills: Mutex::default(),
                 card_declared: Mutex::default(),
                 card_closed: Mutex::default(),
@@ -9957,6 +9959,7 @@ impl Host {
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
+        let mut warp = crate::dlssfg::warp::Submission::default();
         // Reuse the submitting thread's `Batch` capacity across submissions.
         thread_local! {
             static BATCH_POOL: std::cell::RefCell<Batch> = std::cell::RefCell::new(Batch::default());
@@ -10120,6 +10123,9 @@ impl Host {
                 // leave are the textures' from here.
                 list.layouts_submitted();
                 lists.push(list.list.cast().ok());
+                if lists.last().is_some_and(Option::is_some) {
+                    warp.include(list);
+                }
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
@@ -10277,6 +10283,7 @@ impl Host {
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
             sendprep::sent(queue, fence, runs);
+            warp.sent();
             crate::copyback::signalled(this_submission, queue, fence);
             let back = gathered.take().unwrap_or_else(|| declared_writes(runs));
             let closed = closed_ranges(runs);
@@ -10426,6 +10433,7 @@ impl Host {
             let _ = (i, started);
         }
         let _ = &firsts;
+        warp.sent();
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::Release);
         let gpu = prepared.elapsed();
@@ -10971,6 +10979,7 @@ impl HostList {
     fn clear(&self) {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
+        self.warp.clear();
         {
             let _zone = larp_tracy::zone!("list reset: deferred");
             let mut deferred = self.deferred();

@@ -319,6 +319,13 @@ fn process_start() -> Instant {
     }
 }
 
+static SCRIPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A validated script supplies pad input even without foreground focus.
+pub(super) fn running() -> bool {
+    SCRIPTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The host's input, with the script `LARP_INPUT_SCRIPT` names played on
 /// slot 0; the host's alone when it is unset, unreadable or has a bad line.
 pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
@@ -336,6 +343,7 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
     match parse(&text) {
         Ok(steps) => {
             let started = process_start();
+            SCRIPTED.store(true, std::sync::atomic::Ordering::Relaxed);
             tracing::info!(
                 path = %path.display(),
                 steps = steps.len(),

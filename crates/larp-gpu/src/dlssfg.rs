@@ -110,6 +110,9 @@ use crate::dlss::{Map, Params, succeeded};
 use crate::host::{Host, HostList, transition};
 use crate::object::This;
 
+/// Opt-in NVIDIA Reflex 2 Frame Warp, with optional native DLSS frame generation.
+pub mod warp;
+
 /// `NVSDK_NGX_Feature_FrameGeneration`.
 const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
 
@@ -1093,13 +1096,16 @@ fn a_held_pair_of_input_copies_is_not_written_again() {
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+    let mut sampled = None;
     // `LARP_CAMERA_PLACES`: the camera's position, once a frame, for the place service.
     if crate::place::camera_wanted()
         && let Some(c) = camera_now()
     {
         crate::place::note_camera(&c.matrix);
+        sampled = Some(c);
     }
     if generated_each() == 0 {
+        warp::dispatched(list, d, sampled);
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -1140,8 +1146,13 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         depth_inverted: d.depth_inverted,
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
-        camera: CAMERA_SOURCE.get().and_then(|read| read()),
+        camera: camera_now(),
     };
+    // Capture the same camera as the generator. Depth is independently
+    // fenced because a later presentation can outlive the generator's ring.
+    if warp::enabled() && generated_each() != 0 {
+        warp::dispatched(list, d, inputs.camera);
+    }
     // (The list the submission will name: with calls written down, not the
     // title's, `crate::list::thin`; the title's otherwise.)
     let key = crate::list::submitted_as(title_list) as usize;
@@ -1568,6 +1579,8 @@ struct Presenting {
     sent: u64,
     lists: Vec<OwnList>,
     pictures: Option<Arc<Pictures>>,
+    warp_history: warp::combined::History,
+    warp: Option<Arc<warp::combined::Batch>>,
     feature: Option<Arc<Feature>>,
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
@@ -1616,6 +1629,8 @@ impl Presenting {
             sent: 0,
             lists: Vec::new(),
             pictures: None,
+            warp_history: Default::default(),
+            warp: None,
             feature: None,
             refused: None,
             retiring: Vec::new(),
@@ -1712,9 +1727,14 @@ impl Presenting {
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
             && !crate::planes::exposure_active()
             && crate::planes::aspect_viewport(size).is_none();
-        // The layer's panel over the picture, if one shows: its buffer.
-        let mut panel = None;
-        let ran = self.run(host, |list| {
+        let batch = self.warp.clone();
+        let mut draw = None;
+        let mut proof = None;
+        let mut record = |list: &ID3D12GraphicsCommandList| {
+            let mut panel = None;
+            draw = batch.as_ref().and_then(|b| b.record(list, source, DXGI_FORMAT(pictures.made_for.2), shown)).map(Arc::new);
+            let corrected = draw.as_ref().and_then(|d| d.corrected());
+            let mut pair = batch.as_ref().and_then(|b| warp::combined::Proof::begin(b, shown, corrected.is_some()));
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 if *state != next {
@@ -1724,15 +1744,15 @@ impl Presenting {
                     *state = next;
                 }
             };
-            // SAFETY: an open list of ours, the swap chain's current buffer
-            // and textures of ours in their states of rest.
-            unsafe {
+            // SAFETY: the open display list owns the buffer and the
+            // generator or the warp pass left the source in PICTURE_REST.
+            let compose = |state: &mut D3D12_RESOURCE_STATES, source: &ID3D12Resource| unsafe {
                 if whole {
-                    to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                    to(state, D3D12_RESOURCE_STATE_COPY_DEST);
                     list.CopyResource(&back, source);
                 }
                 if !whole || !pictures.over.is_empty() {
-                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    to(state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     let base = (source, DXGI_FORMAT(pictures.made_for.2));
                     let one = match pictures.over.as_slice() {
                         [(plane, viewed)] => Some((plane, *viewed)),
@@ -1747,18 +1767,33 @@ impl Presenting {
                         }
                     }
                 }
-                if crate::overlay::shown() {
-                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                    panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
-                }
-                to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
+            };
+            if let Some(pair) = &mut pair && corrected.is_some() {
+                compose(&mut state, source);
+                to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                pair.reference(crate::capture::read_back(&host.device, list, &back));
             }
-        });
-        if let Some(panel) = panel {
-            // Until that list has run (or at once, if it did not).
-            self.retire(Box::new(panel));
+            compose(&mut state, corrected.unwrap_or(source));
+            if let Some(pair) = &mut pair {
+                to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                pair.displayed(crate::capture::read_back(&host.device, list, &back));
+            }
+            proof = pair.map(Arc::new);
+            if crate::overlay::shown() {
+                to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
+            }
+            to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
+            (panel, draw.clone(), proof.clone())
+        };
+        let mut kept = None;
+        let ran = self.run(host, |list| { kept = Some(record(list)); });
+        if let Some(held) = kept && (held.0.is_some() || held.1.is_some() || held.2.is_some()) {
+            self.retire(Box::new(held));
         }
         if ran {
+            if let Some(d) = draw { d.submitted(); }
+            if let Some(pair) = proof { pair.submitted(&self.fence, self.sent); }
             self.present();
         }
     }
@@ -2161,6 +2196,8 @@ pub(crate) fn present(
     size: [u32; 2],
     window: [u32; 2],
     format: DXGI_FORMAT,
+    frame: u64,
+    warp: Option<&Arc<warp::Frame>>,
     plain: bool,
 ) -> bool {
     // The frame's colour without the interface: this present's texture joins the
@@ -2244,7 +2281,11 @@ pub(crate) fn present(
         p.earlier = None;
         false
     };
-    if plain {
+    // A diagnostic pair follows the actual display list. Ordinary photo
+    // requests still take the existing synchronous path.
+    let display_proof = plain && generator == Generator::Dlss && warp.is_some()
+        && warp::enabled() && warp::proof(frame);
+    if plain && !display_proof {
         return aside(p, &STEPPED_ASIDE);
     }
     let Some(inputs) = inputs else {
@@ -2302,6 +2343,7 @@ pub(crate) fn present(
         give_up(generator, format_args!("no textures for the generated frames"));
         return aside(p, failed);
     };
+    p.warp = None;
     let reset = p.anew || inputs.reset || p.earlier.is_none();
     let earlier = p.earlier.unwrap_or(view);
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
@@ -2506,6 +2548,12 @@ pub(crate) fn present(
     p.failures = 0;
     p.anew = false;
     p.earlier = Some(view);
+    if warp::requested() {
+        p.warp = p.warp_history.prepare(warp::combined::Interval {
+            number: frame, frame: warp, pictures: &pictures, render: inputs.render,
+            earlier, view, reset, generator,
+        });
+    }
     layer_saw(p, generator, true, Some(true));
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
@@ -3231,6 +3279,7 @@ static SKODAR_REARM: Mutex<crate::fgresume::Rearm> = Mutex::new(crate::fgresume:
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
 pub(crate) fn before_resize() {
+    warp::before_resize();
     crate::skodar::resizing();
     // Skodar starts anew after the resize; its lists for the colour without
     // the interface have run.

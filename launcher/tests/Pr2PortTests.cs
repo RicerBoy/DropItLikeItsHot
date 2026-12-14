@@ -81,7 +81,7 @@ namespace Larp
             Same("preset dilih: the bench's settings", dRow("upscaler_mode") + " " + Array.Find(opts, o => o.Key == "sharpening").Ini + "=" + dRow("sharpening") + " rr=" + dRow("rr")
                 + " fg=" + dRow("framegen") + " " + dRow("textures") + " " + dKey("bvh_quality") + " " + dKey("shadow_soft_shadows"),
                 "quality upscaler_sharpening=off rr=off fg=off full low low");
-            Same("preset dilih: Reflex's default is off without frame generation", Regex.IsMatch(rs, "Target::Reflex => Some\\(\"off; on with frame generation\"\\)").ToString(), "True");
+            Same("preset dilih: Reflex defaults off without frame generation or Frame Warp", Regex.IsMatch(rs, "Target::Reflex => Some\\(\"off; on with frame generation or Frame Warp\"\\)").ToString(), "True");
             Same("preset dilih: help", dilih.Help, "dilih: the settings dilih-stable is tested and tuned with on our PCs (Quality upscaling, Low soft shadows and ray-tracing structures).");
             Same("preset dilih: larp's soft shadows Low and Series X's High structures", Regex.IsMatch(rs, "key: \"shadow_soft_shadows\",\\s*series_s: 2.0,\\s*series_x: 2.0,\\s*larp: Some\\(0.0\\)").ToString()
                 + " " + Regex.IsMatch(rs, "key: \"bvh_quality\", series_s: 0.0, series_x: 2.0, larp: None").ToString(), "True True");

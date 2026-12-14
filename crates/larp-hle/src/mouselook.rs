@@ -207,7 +207,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     let direct_aim = crate::native::enabled() && crate::native::native_camera() && aiming() && aimed_direct();
     if crate::native::enabled() && crate::native::native_camera() && !direct_aim {
         // (The counts are the stick feed's here; these are dropped, so aiming starts from none.)
-        let _ = take_delta(block as usize);
+        let _ = take_delta(block as usize, false);
         if larp_gpu::mousetrace::on() {
             let before = look_turn(block);
             turn_cap(block);
@@ -218,7 +218,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         }
         return;
     }
-    let (dx, dy) = take_delta(block as usize);
+    let (dx, dy) = take_delta(block as usize, true);
     if dx == 0 && dy == 0 {
         return;
     }
@@ -434,14 +434,20 @@ static AIM_SCALE_BITS: AtomicU32 = AtomicU32::new(0x3f80_0000);
 /// Sends the mouse's counts to [`take_raw`] (`on`) or back to the look.
 pub fn divert(on: bool) {
     if DIVERTED.swap(on, Ordering::Relaxed) != on {
-        RAW_DX.store(0, Ordering::Relaxed);
-        RAW_DY.store(0, Ordering::Relaxed);
+        larp_gpu::dlssfg::warp::input::clear(clear_counts);
     }
+}
+
+fn clear_counts() {
+    RAW_DX.store(0, Ordering::Relaxed);
+    RAW_DY.store(0, Ordering::Relaxed);
 }
 
 /// The counts gathered since the last call while [`divert`]ed.
 pub fn take_raw() -> (i32, i32) {
-    (RAW_DX.swap(0, Ordering::AcqRel), RAW_DY.swap(0, Ordering::AcqRel))
+    larp_gpu::dlssfg::warp::input::take(false, || {
+        (RAW_DX.swap(0, Ordering::AcqRel), RAW_DY.swap(0, Ordering::AcqRel))
+    })
 }
 
 /// The sensitivity when aimed in (a multiplier of the look's, 0.10 to 2.00), at once (F10).
@@ -494,7 +500,7 @@ fn aiming() -> bool {
 }
 
 /// The counts for one run of the look on `block`.
-fn take_delta(block: usize) -> (i32, i32) {
+fn take_delta(block: usize, consumed: bool) -> (i32, i32) {
     if DIVERTED.load(Ordering::Relaxed) {
         return (0, 0);
     }
@@ -505,8 +511,11 @@ fn take_delta(block: usize) -> (i32, i32) {
         || STICK_MODE.load(Ordering::Relaxed)
         || now.saturating_sub(last) > STALE_US
     {
-        RAW_DX.store(0, Ordering::Relaxed);
-        RAW_DY.store(0, Ordering::Relaxed);
+        if CAPTURED.load(Ordering::Relaxed) && !STICK_MODE.load(Ordering::Relaxed) {
+            larp_gpu::dlssfg::warp::input::clear(clear_counts);
+        } else {
+            clear_counts();
+        }
         return (0, 0);
     }
     let engine = engine_ms();
@@ -515,8 +524,9 @@ fn take_delta(block: usize) -> (i32, i32) {
     if same_tick(block, last_block, engine, last_engine, now.saturating_sub(last_us)) {
         return (last_dx, last_dy);
     }
-    let dx = RAW_DX.swap(0, Ordering::AcqRel);
-    let dy = RAW_DY.swap(0, Ordering::AcqRel);
+    let (dx, dy) = larp_gpu::dlssfg::warp::input::take(consumed, || {
+        (RAW_DX.swap(0, Ordering::AcqRel), RAW_DY.swap(0, Ordering::AcqRel))
+    });
     *latch = (block, now, engine, dx, dy);
     (dx, dy)
 }
@@ -555,8 +565,7 @@ static STICK_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// Sets [`STICK_MODE`]; its counts gathered meanwhile are dropped when it ends.
 pub fn set_stick_mode(on: bool) {
     if STICK_MODE.swap(on, Ordering::Relaxed) && !on {
-        RAW_DX.store(0, Ordering::Relaxed);
-        RAW_DY.store(0, Ordering::Relaxed);
+        larp_gpu::dlssfg::warp::input::clear(clear_counts);
     }
 }
 
@@ -572,8 +581,11 @@ pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
     use windows_sys::Win32::UI::WindowsAndMessaging::ClipCursor;
     let was = CAPTURED.swap(on, Ordering::Relaxed);
     if !on {
-        RAW_DX.store(0, Ordering::Relaxed);
-        RAW_DY.store(0, Ordering::Relaxed);
+        if was {
+            larp_gpu::dlssfg::warp::input::clear(clear_counts);
+        } else {
+            clear_counts();
+        }
         if was {
             // SAFETY: releases the clip.
             unsafe { ClipCursor(std::ptr::null()) };
@@ -774,13 +786,17 @@ fn raw_input(lparam: isize) {
     let mouse = unsafe { &raw.data.mouse };
     // Relative motion only (a tablet's absolute positions are left out).
     if mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0 {
-        crate::native::on_raw_motion(mouse.lLastX, mouse.lLastY, true);
-        RAW_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
-        larp_gpu::mousetrace::raw(mouse.lLastX, mouse.lLastY);
-        if mouse.lLastX.unsigned_abs() + mouse.lLastY.unsigned_abs() > 2 {
+        let delta = [mouse.lLastX, mouse.lLastY];
+        let camera = captured() && !DIVERTED.load(Ordering::Relaxed) && !STICK_MODE.load(Ordering::Relaxed);
+        larp_gpu::dlssfg::warp::input::packet(if camera { delta } else { [0, 0] }, || {
+            crate::native::on_raw_motion(delta[0], delta[1], true);
+            RAW_DX.fetch_add(delta[0], Ordering::Relaxed);
+            RAW_DY.fetch_add(delta[1], Ordering::Relaxed);
+        });
+        larp_gpu::mousetrace::raw(delta[0], delta[1]);
+        if delta[0].unsigned_abs().saturating_add(delta[1].unsigned_abs()) > 2 {
             MOVED_US.store(now_us(), Ordering::Relaxed);
         }
-        RAW_DY.fetch_add(mouse.lLastY, Ordering::Relaxed);
     }
 }
 

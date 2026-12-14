@@ -635,8 +635,12 @@ fn save_photo(width: u32, height: u32, pitch: usize, format: DXGI_FORMAT, rows: 
         );
     }
     let raw = photo_rows(width, height, pitch, texel, rows);
+    write_png(folder, format!("photo_{}.png", photo_stamp()), width, height, raw);
+}
+
+fn write_png(folder: PathBuf, name: String, width: u32, height: u32, raw: Vec<u8>) {
     let write = move || {
-        let path = folder.join(format!("photo_{}.png", photo_stamp()));
+        let path = folder.join(name);
         let written = std::fs::create_dir_all(&folder)
             .and_then(|()| std::fs::write(&path, png(width, height, &raw)));
         match written {
@@ -647,6 +651,47 @@ fn save_photo(width: u32, height: u32, pitch: usize, format: DXGI_FORMAT, rows: 
     if let Err(e) = std::thread::Builder::new().name("photo".into()).spawn(write) {
         tracing::warn!(error = %e, "photo: not saved; no thread for it");
     }
+}
+
+/// The proof already contains the displayed picture. Preserve ordinary
+/// snapshots and photos without sending RGB10 to the 8-bit-only writer.
+pub(crate) fn warp_display(
+    frame: u64,
+    corrected: bool,
+    buffer: &ID3D12Resource,
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) {
+    warp_picture(frame, if corrected { "after" } else { "plain" }, buffer, footprint);
+    if footprint.Footprint.Format != DXGI_FORMAT_R10G10B10A2_UNORM || photo_due(frame) {
+        save_read_back(frame, buffer, footprint);
+    }
+}
+
+/// An explicitly listed frame in the optional Frame Warp probe. Use the
+/// photo encoder at full resolution including RGB10 (encoded PQ in HDR).
+pub(crate) fn warp_picture(
+    frame: u64,
+    which: &str,
+    buffer: &ID3D12Resource,
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) {
+    let f = footprint.Footprint;
+    let (Some(dir), Some(texel)) = (folder(), Texel::of(f.Format)) else { return };
+    let mut data = std::ptr::null_mut();
+    let pitch = f.RowPitch as usize;
+    // SAFETY: the caller waited for the copy. All accepted formats have
+    // four bytes per texel. Do not read past the last row's pixels.
+    let raw = unsafe {
+        if buffer.Map(0, None, Some(&mut data)).is_err() {
+            return;
+        }
+        let len = pitch * (f.Height as usize).saturating_sub(1) + f.Width as usize * 4;
+        let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
+        let raw = photo_rows(f.Width, f.Height, pitch, texel, rows);
+        buffer.Unmap(0, None);
+        raw
+    };
+    write_png(dir.clone(), format!("warp-{frame}-{which}.png"), f.Width, f.Height, raw);
 }
 
 fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {

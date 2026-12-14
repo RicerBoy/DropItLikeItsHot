@@ -20,6 +20,7 @@ impl Host {
         shown: &crate::resource::HostTexture,
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
+        warp: Option<std::sync::Arc<crate::dlssfg::warp::Frame>>,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
         let texture = &shown.texture;
@@ -131,7 +132,7 @@ impl Host {
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
-        if crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now) {
+        if crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, frame, warp.as_ref(), read_now) {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
@@ -166,6 +167,8 @@ impl Host {
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).
             crate::cardzones::layer(list, false, "layer: the present's copy");
+            let warped = crate::dlssfg::warp::record(copy, shown, over.len(), format, frame, warp);
+            let texture = warped.as_ref().unwrap_or(texture);
             let reads = if whole { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
             let (mut read, mut unread) = crate::barriers::bracket(shown, reads);
             for plane in &over {
@@ -184,23 +187,36 @@ impl Host {
                     *state = next;
                 }
             };
-            if whole {
-                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                list.CopyResource(&back, texture);
-            }
-            if drawn {
-                to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                let size = [width, height];
-                let one = (over.len() == 1).then(|| (&over[0].0.texture, over[0].1));
-                if whole || !one.is_some_and(|p| crate::planes::fused(self, list, &back, size, format, (texture, format), p)) {
-                    if !whole {
-                        crate::planes::record(self, list, &back, size, format, texture, format, false);
-                    }
-                    for plane in &over {
-                        crate::planes::record(self, list, &back, size, format, &plane.0.texture, plane.1, true);
+            let compose = |state: &mut D3D12_RESOURCE_STATES, texture: &ID3D12Resource| {
+                if whole {
+                    to(state, D3D12_RESOURCE_STATE_COPY_DEST);
+                    list.CopyResource(&back, texture);
+                }
+                if drawn {
+                    to(state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    let size = [width, height];
+                    let one = (over.len() == 1).then(|| (&over[0].0.texture, over[0].1));
+                    if whole || !one.is_some_and(|p| crate::planes::fused(self, list, &back, size, format, (texture, format), p)) {
+                        if !whole {
+                            crate::planes::record(self, list, &back, size, format, texture, format, false);
+                        }
+                        for plane in &over {
+                            crate::planes::record(self, list, &back, size, format, &plane.0.texture, plane.1, true);
+                        }
                     }
                 }
-            }
+            };
+            // Explicit probe requests only. Compare two presentations of
+            // one scene, using the exact same post-warp UI in both.
+            let proof = read_now && crate::dlssfg::warp::proof(frame);
+            let reference = if proof && warped.is_some() {
+                compose(&mut state, &shown.texture);
+                to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                crate::capture::read_back(&self.device, list, &back)
+            } else {
+                None
+            };
+            compose(&mut state, texture);
             let capture = crate::capture::wanted(frame)
                 .then(|| {
                     if drawn {
@@ -244,8 +260,15 @@ impl Host {
                 // Until the list that copies from it has run.
                 retire_one(0, panel);
             }
+            if let Some((buffer, footprint)) = reference {
+                crate::capture::warp_picture(frame, "before", &buffer, &footprint);
+            }
             if let Some((buffer, footprint)) = capture {
-                crate::capture::save_read_back(frame, &buffer, &footprint);
+                if proof {
+                    crate::capture::warp_display(frame, warped.is_some(), &buffer, &footprint);
+                } else {
+                    crate::capture::save_read_back(frame, &buffer, &footprint);
+                }
             }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");

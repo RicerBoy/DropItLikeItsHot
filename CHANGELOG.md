@@ -1,5 +1,9 @@
 ﻿# larp-dilih changelog
 
+## Unreleased
+
+- F10 can adjust the scene for a late camera turn while keeping the HUD still, including with native DLSS frame generation. Experimental Reflex 2 Frame Warp is off by default. Set `LARP_FRAME_WARP=1` and `LARP_LATEWARP_PATH` before launch, then choose Reflex On or Boost.
+
 ## dilih-stable 1.4.1 (2026-12-12)
 
 ### Changed

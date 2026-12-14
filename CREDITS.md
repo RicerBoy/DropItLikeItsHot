@@ -10,6 +10,9 @@ of the title's own shader programs, which `docs/asset-policy.md` keeps out. The 
 them from `LARP_SHADERS_DIR` (on the owner's PC: `C:/path/to/larp-shaders`).
 
 Third-party code shipped by larp:
+- The Late Warp NGX parameter binding and camera rotation math in `crates/larp-gpu/src/dlssfg/warp/`
+  adapt [skuza-oss, vodka v0.7.0, framewarp.rs](https://github.com/skuza-oss/vodka/blob/ad61e45734ef790fe2de3f16e425eb566e48fc2d/crates/larp-gpu/src/framewarp.rs)
+  (GPL-3.0-or-later). The NVIDIA runtime is a separate local dependency.
 - D3D12 Memory Allocator (AMD, MIT): `crates/larp-gpu/d3d12ma/` (`LICENSE.txt`, `NOTICES.txt`).
 - NVIDIA Image Scaling (NVIDIA, MIT): `crates/larp-gpu/src/nis/NIS_Scaler.h`.
 - AMD FidelityFX CAS 1.20190610 (AMD, MIT): `crates/larp-gpu/src/cas/ffx_a.h`, `ffx_cas.h` (`cas/LICENSE.txt`),

@@ -931,6 +931,47 @@ title's 2 only halved its own rate. A value chosen in settings.ini or F10 stays.
 
 ## Frame generation, DLAA, MFG Unlocker and mods
 
+### Experimental Reflex 2 Frame Warp
+
+This opt-in D3D12 path uses NVIDIA NGX Late Warp for small mouse and right stick turns. It needs
+a supported RTX GPU, a compatible driver and an installed, trusted Late Warp runtime. The launcher
+does not install a model or change the driver. [NVIDIA's compatibility note](https://www.nvidia.com/en-us/geforce/news/reflex-2-frame-warp-available-now-in-the-finals/)
+excludes frame generation. The combination here is an independent experiment in the native DLSS
+presenter, with no vendor support implied.
+
+In the launcher's **Further switches**, add each switch on a separate line before starting.
+
+| Switch | Default | Effect |
+|---|---|---|
+| `LARP_FRAME_WARP=1` | Off | Allow the F10 control when the local model is available. |
+| `LARP_LATEWARP_PATH` | Unset | Absolute directory containing the installed, signed `nvngx_latewarp.dll`. NGX searches the existing DLSS directory first. |
+| `LARP_FRAME_WARP_PROBE=1` | Off | Report aggregate counts and allow matching captures in an opted-in session. |
+
+Use DLSS or DLSS Ray Reconstruction. Under **F10 → Frame generation**, set **NVIDIA Reflex** to
+**On** or **Boost**, then turn on **Reflex 2 Frame Warp**. The saved option is `frame_warp = on`
+or `off` in `[picture]`. Without a saved choice the session opt-in enables correction. To remove
+the opt-in entirely, restart without the switch. Reflex Off suspends correction.
+
+- With frame generation off, the last unambiguous submitted upscaler dispatch supplies the view
+  and a depth copy. The presenter samples input just before composing the scene.
+- With frame generation on, choose **DLSS** and use the native presenter (`LARP_FG_BACKEND=ngx`).
+  Each generated picture and the final rendered picture get their own input sample. The estimate
+  uses the picture's original position in the sequence even if the pacer skipped a picture. Other
+  generators and proxy swap chains keep their usual presentation path without correction.
+
+The scene rotates within a small angular limit. The HUD and settings overlay are drawn afterward.
+The first few moving frames establish the input scale. Missing depth, a missing separate HUD,
+old input, abrupt camera changes or a stopped turn leave the picture alone. A failed evaluation
+disables correction until restart. The F10 status and the `Reflex 2:` log entries help distinguish
+active correction from a pending or unavailable session.
+
+For troubleshooting use the probe with `LARP_CAPTURE` and a listed frame or a `now` request. A
+matching pair is named `warp-<frame>-before.png` and `warp-<frame>-after.png`. With no correction
+look for `warp-<frame>-plain.png`. The native presenter samples one displayed picture per request
+and can skip busy readbacks. HDR files store PQ code values. Turn capture off for timing tests.
+
+### Frame generation options
+
 - **Native with the game's own anti-aliasing, frame generation and sharpening (1.3)**: Upscaler off is the game's
   own anti-aliasing (TAA, its temporal pass `CS_TAA2_Resolve`) at the **Render scale (upscaler off)** row's size
   (settings `scaling_mode`, F10 Upscaling page, the launcher's Upscaling page; `LARP_TAA_SCALE=1/1` or `1.0`): 100%

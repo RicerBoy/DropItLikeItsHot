@@ -148,6 +148,12 @@ pub fn set(mode: Mode) {
     WANTED.store(mode as u8, Relaxed);
 }
 
+/// Driver has accepted low latency for this tick. Markers alone do not count.
+pub(crate) fn low_latency_active() -> bool {
+    let wanted = WANTED.load(Relaxed);
+    wanted != Mode::Off as u8 && wanted == GIVEN.load(Relaxed) && ACTIVE.load(Relaxed)
+}
+
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
     let wanted = WANTED.load(Relaxed);

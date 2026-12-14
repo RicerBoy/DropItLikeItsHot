@@ -165,7 +165,7 @@ pub fn camera_delta() -> (i32, i32) {
     if !mouse_captured() || WHEEL_HELD.load(Relaxed) {
         return (0, 0);
     }
-    (DX.swap(0, Relaxed), DY.swap(0, Relaxed))
+    larp_gpu::dlssfg::warp::input::take(true, || (DX.swap(0, Relaxed), DY.swap(0, Relaxed)))
 }
 
 /// Raw mouse counts and wheel delta since the last call (input timeline).

@@ -37,6 +37,8 @@ pub enum Target {
     /// The driver's low latency mode (`larp_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
+    /// Reproject the last rendered scene just before compositing the UI.
+    FrameWarp,
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
     Upscaler,
@@ -270,7 +272,8 @@ impl Target {
             Target::Exposure => Some("0.0 EV"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
-            Target::Reflex => Some("off; on with frame generation"),
+            Target::Reflex => Some("off; on with frame generation or Frame Warp"),
+            Target::FrameWarp => Some("on in a Frame Warp session"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("Skodar where the card runs it, else DLSS, else FSR"),
             Target::TextureDetail => Some("full"),
@@ -337,6 +340,7 @@ impl Target {
             Target::UpscalerScale
             | Target::OwnScale
             | Target::Reflex
+            | Target::FrameWarp
             | Target::Upscaler
             | Target::Sharpening
             | Target::UpscalerAutoExposure
@@ -642,6 +646,7 @@ impl Setting {
             _ => {}
         }
         match self.key {
+            "frame_warp" => Topic::FrameGeneration,
             "resolution" | "frame_rate" | "sync_interval" | "desired_fps" | "exposure" | "gamma" | "hud_placement" | "hud_scale"
             | "first_person" | "prepare_shaders" | "motion_blur" | "motion_blur_limit" | "motion_blur_scale" | "monitor" | "frame_cap"
             | "frame_pacing" => Topic::Display,
@@ -1187,6 +1192,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
         when: When::Now,
         env: Some("LARP_REFLEX"),
+    },
+    Setting {
+        key: "frame_warp",
+        page: Page::Picture,
+        label: "Reflex 2 Frame Warp",
+        about: "Experimental. Adjusts the scene for the latest mouse or right stick movement before drawing the HUD. Requires a supported NVIDIA runtime, Reflex On or Boost, a separate HUD and either native DLSS frame generation or frame generation off.",
+        target: Target::FrameWarp,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "texture_detail",
@@ -2167,6 +2182,7 @@ mod tests {
         assert_eq!(topic("bvh_quality"), Topic::RayTracing);
         assert_eq!(topic("water_quality"), Topic::Detail);
         assert_eq!(topic("reflex"), Topic::FrameGeneration);
+        assert_eq!(topic("frame_warp"), Topic::FrameGeneration);
         assert_eq!(topic("ds_triggers"), Topic::DualSense);
         for key in ["ds_lightbar", "ds_menu_quiet", "ds_triggers_cars", "ds_debug_pictures"] {
             assert_eq!(topic(key), Topic::DualSense);

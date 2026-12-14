@@ -125,6 +125,7 @@ fn card() -> super::coherent::Card {
     super::coherent::Card {
         nvidia: larp_gpu::vendor::nvidia_features(),
         dlss: larp_gpu::vendor::dlss_card(),
+        latewarp: larp_gpu::dlssfg::warp::requested(),
         dlss_fg: larp_gpu::vendor::dlss_fg_card(),
         skodar: larp_gpu::vendor::skodar_card(),
         rtx_40: larp_gpu::vendor::rtx_40_card(),
@@ -622,6 +623,12 @@ fn change_as(s: &mut State, o: usize, to: Pick, saved: Saved) {
     if matches!(def.target, Target::Upscaler | Target::UpscalerScale | Target::FrameGeneration | Target::FrameGenerator) {
         super::cohere(&mut s.opts, true);
     }
+    if matches!(def.target, Target::FrameWarp | Target::FrameGeneration)
+        && larp_gpu::dlssfg::warp::requested()
+        && let Some(reflex) = s.opts.iter().find(|o| o.def.target == Target::Reflex)
+    {
+        super::ours(Target::Reflex, reflex.written());
+    }
     super::fingerprint(&s.opts);
 }
 
@@ -991,6 +998,28 @@ mod tests {
         assert_eq!(row_idle(&s, "frame_rate"), Some("only with pacing = cap"));
         let s = state_with(&[("frame_pacing", "off"), ("frame_rate", "30")]);
         assert_eq!(row_idle(&s, "frame_rate"), Some("only with pacing = cap"));
+    }
+
+    #[test]
+    fn frame_warp_respects_reflex_and_frame_generation_and_saves() {
+        let s = state_with(&[("reflex", "off")]);
+        assert_eq!(row_idle(&s, "frame_warp"), Some("needs Reflex"));
+        let s = state_with(&[("frame_generation", "2x"), ("reflex", "boost")]);
+        assert_eq!(row_idle(&s, "frame_warp"), None);
+        let s = state_with(&[("frame_generation", "4x"), ("frame_generator", "dlss"), ("reflex", "on")]);
+        assert_eq!(row_idle(&s, "frame_warp"), None);
+        for other in ["fsr", "ditto", "mvfg", "skodar"] {
+            let s = state_with(&[("frame_generation", "2x"), ("frame_generator", other), ("reflex", "boost")]);
+            assert_eq!(row_idle(&s, "frame_warp"), Some("needs native DLSS"));
+        }
+        let mut s = state_writing(&[("reflex", "on"), ("frame_warp", "off")], "warp-toggle");
+        let t = s.opts.iter().position(|o| o.def.key == "frame_warp").unwrap();
+        assert_eq!(row_idle(&s, "frame_warp"), None);
+        let on = s.opts[t].def.choices.iter().position(|c| c.text == "on");
+        assert!(on.is_some());
+        change(&mut s, t, on, true);
+        assert_eq!((s.opts[t].wanted, s.opts[t].running, s.opts[t].queued), (on, on, None));
+        assert!(gone(&s).contains("frame_warp = on"));
     }
 
     /// The short idle label of option `key`'s row.

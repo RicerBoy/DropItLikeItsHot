@@ -472,6 +472,11 @@ ray-tracing switches, the ports from other larp forks and the tester package are
 **[docs/SWITCHES.md](docs/SWITCHES.md)**. Put a switch in Settings > Advanced > **Further switches**, one
 `NAME=value` a line (the `LARP_` prefix is optional). Test switches are off by default; some need Developer mode.
 
+[Experimental Reflex 2 Frame Warp](docs/SWITCHES.md#experimental-reflex-2-frame-warp) adjusts the
+scene for fresh mouse or right stick motion before drawing the HUD. It is off by default. With a compatible
+local NVIDIA Late Warp runtime and Reflex On or Boost, try it in F10 with frame generation off or with
+the native DLSS presenter.
+
 Also in docs/: [asset-policy.md](docs/asset-policy.md) (what the repository may hold) and
 [vendor-support.md](docs/vendor-support.md) (AMD, NVIDIA and Intel cards; AMD and Intel processors).
 

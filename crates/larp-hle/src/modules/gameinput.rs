@@ -1139,6 +1139,19 @@ impl Hub {
         // The pad's View button held for first person (`pad_first_person_hold`), before the keys' stand-in presses.
         let (pad, view_hold) = viewhold::poll(merged(&pads));
         let (mut pad, keys) = held_at_menu(menu_input(pad, perf_key(keys), view_hold));
+        if larp_gpu::dlssfg::warp::requested() {
+            let blocked = if f10_open() {
+                Some("overlay")
+            } else if larp_gpu::pipeline::holding_input() {
+                Some("loading")
+            } else if !host::focused() && !script::running() {
+                Some("unfocused")
+            } else {
+                crate::mouselook::menu_or_paused()
+                    .or_else(|| crate::mouselook::radial_wheel_active().then_some("wheel"))
+            };
+            larp_gpu::dlssfg::warp::input::controller([pad.right_x, pad.right_y], blocked);
+        }
         crate::benchfly::pad_hold(&mut pad.buttons, &mut pad.left_y, A); // LARP_DRIVE_BENCH's presses (off: one load)
         // `LARP_KEY_QUARANTINE`: keys held as a menu closes wait to be let go (`keyhold`).
         let keys = keyhold::filter(keys);
