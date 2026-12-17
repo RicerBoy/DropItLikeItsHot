@@ -49,21 +49,21 @@ const OUTPUT_PROLOGUE: [u8; 17] = [
 ];
 /// The mix group manager (a pointer, title offset) and the `PadHaptics`
 /// group's index (u16, a field of the audio engine object at 0x14aa31d00).
-const MANAGER: usize = 0xa92_4088;
+pub(super) const MANAGER: usize = 0xa92_4088;
 const PAD_HAPTICS_ID: usize = 0xaa3_6944;
 /// In the manager: group count (u32) and the groups (pointer).
-const GROUP_COUNT: usize = 0x14;
-const GROUPS: usize = 0x18;
-const GROUP_SIZE: usize = 0x820;
+pub(super) const GROUP_COUNT: usize = 0x14;
+pub(super) const GROUPS: usize = 0x18;
+pub(super) const GROUP_SIZE: usize = 0x820;
 /// In a group: channel buffer pointers, channel count, output object,
 /// output (send) count.
-const GROUP_BUFFERS: usize = 0x670;
-const GROUP_CHANNELS: usize = 0x7d0;
+pub(super) const GROUP_BUFFERS: usize = 0x670;
+pub(super) const GROUP_CHANNELS: usize = 0x7d0;
 const GROUP_OUTPUT: usize = 0x7b0;
 const GROUP_SENDS: usize = 0x7cc;
 
 /// Samples per channel in a mixer frame.
-const FRAME: usize = 256;
+pub(super) const FRAME: usize = 256;
 /// The mixer's and the controller's rate.
 const RATE: u32 = 48_000;
 /// Ring capacity in stereo frames (~85 ms); older audio is dropped beyond it.
@@ -466,13 +466,14 @@ fn lock() -> std::sync::MutexGuard<'static, Option<Ring>> {
 }
 
 /// Writes `frames` (stereo, before gain) into `out`, an interleaved buffer of
-/// `channels` channels, on channels 3 and 4; every other channel is zero.
-fn interleave(frames: &[[f32; 2]], gain: f32, channels: usize, out: &mut [f32]) {
+/// `channels` channels, on channels 3 and 4; channel 2 gets `speaker` (mono), every other channel is zero.
+fn interleave(frames: &[[f32; 2]], speaker: &[f32], gain: f32, channels: usize, out: &mut [f32]) {
     out.fill(0.0);
     if channels < 4 {
         return;
     }
-    for (frame, o) in frames.iter().zip(out.chunks_exact_mut(channels)) {
+    for (i, (frame, o)) in frames.iter().zip(out.chunks_exact_mut(channels)).enumerate() {
+        o[1] = speaker.get(i).copied().unwrap_or(0.0);
         o[2] = soft_clip(frame[0] * gain);
         o[3] = soft_clip(frame[1] * gain);
     }
@@ -525,6 +526,8 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
         unsafe {
             if pad_haptics_group(base) == Some(group) {
                 take(group);
+            } else if super::speaker::is_pad(group) {
+                super::speaker::take(group);
             }
         }
     }
@@ -911,16 +914,23 @@ mod player {
             // Every second with `ds_debug_log`.
             let every = || if super::super::playstation::diag() { Duration::from_secs(1) } else { Duration::from_secs(5) };
             let (mut played, mut starved) = (0u64, 0u64);
+            let mut spk_played: u64 = 0;
+            let mut spk_peak: f32 = 0.0;
             let mut shaper = Shaper::new(rate as f32);
+            let mut band = (rate == RATE && std::env::var("LARP_DS_BAND_FILTER").map_or(true, |v| v.trim() != "0"))
+                .then(super::super::band::Band::new);
             // The Bluetooth sender stands down while this plays.
             struct Playing;
             impl Drop for Playing {
                 fn drop(&mut self) {
                     USB_PLAYING.store(false, Ordering::Release);
+                    super::super::speaker::route(false);
                 }
             }
             USB_PLAYING.store(true, Ordering::Release);
+            super::super::speaker::route(true);
             let _playing = Playing;
+            let mut spk_buf = vec![0f32; size as usize];
             while !STOPPING.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(3));
                 if STOPPING.load(Ordering::Acquire) {
@@ -948,12 +958,28 @@ mod player {
                 };
                 // Nothing to play: let the endpoint run dry (it plays silence)
                 // rather than add latency ahead of the next haptic sound.
-                if got > 0 {
-                    let data = render.GetBuffer(got as u32)?;
-                    let frames = &mut frames[..got];
+                let spk_got = super::super::speaker::drain_into(&mut spk_buf[..want]);
+                if spk_got > 0 {
+                    spk_played += spk_got as u64;
+                    for &s in &spk_buf[..spk_got] {
+                        spk_peak = spk_peak.max(s.abs());
+                    }
+                }
+                let n = got.max(spk_got);
+                if n > 0 {
+                    if got < n {
+                        frames[got..n].fill([0.0, 0.0]);
+                    }
+                    let data = render.GetBuffer(n as u32)?;
+                    let frames = &mut frames[..n];
                     let gain = shaper.process(frames);
-                    let out = &mut mixed[..got * channels];
-                    interleave(frames, gain, channels, out);
+                    if let Some(b) = &mut band {
+                        for frame in frames.iter_mut() {
+                            *frame = b.push(*frame);
+                        }
+                    }
+                    let out = &mut mixed[..n * channels];
+                    interleave(frames, &spk_buf[..spk_got], gain, channels, out);
                     if float {
                         std::ptr::copy_nonoverlapping(out.as_ptr(), data.cast::<f32>(), out.len());
                     } else {
@@ -962,10 +988,13 @@ mod player {
                             *d = (s * 32767.0) as i16;
                         }
                     }
-                    render.ReleaseBuffer(got as u32, 0)?;
-                    played += got as u64;
+                    render.ReleaseBuffer(n as u32, 0)?;
+                    played += n as u64;
                 } else if padding == 0 {
                     starved += 1;
+                    if let Some(b) = &mut band {
+                        b.reset();
+                    }
                 }
                 if super::logging() && logged.elapsed() >= every() {
                     let secs = logged.elapsed().as_secs_f32();
@@ -975,11 +1004,15 @@ mod player {
                         peak_db = 20.0 * stats.2.max(1e-9).log10(),
                         played_per_s = played as f32 / secs,
                         starved,
+                        spk_per_s = spk_played as f32 / secs,
+                        spk_peak_db = 20.0 * spk_peak.max(1e-9).log10(),
                         "haptics: levels"
                     );
                     logged = Instant::now();
                     played = 0;
                     starved = 0;
+                    spk_played = 0;
+                    spk_peak = 0.0;
                 }
             }
             let _ = client.Stop();
@@ -1082,7 +1115,7 @@ mod tests {
     #[test]
     fn interleaves_on_channels_3_and_4() {
         let mut out = [9.0f32; 8];
-        interleave(&[[0.1, -0.2], [0.5, 0.9]], 2.0, 4, &mut out);
+        interleave(&[[0.1, -0.2], [0.5, 0.9]], &[], 2.0, 4, &mut out);
         assert_eq!(&out[..6], &[0.0, 0.0, 0.2, -0.4, 0.0, 0.0]);
         // Past the knee: bent towards 1, never over it, the order kept.
         assert!(out[6] > 0.9 && out[6] < out[7] && out[7] <= 1.0);

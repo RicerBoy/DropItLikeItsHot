@@ -54,7 +54,11 @@ pub(crate) fn f10_open() -> bool {
     mnk::MENU_OPEN.load(Ordering::Relaxed)
 }
 mod bt_haptics;
+mod band;
 mod haptics;
+mod limiter;
+mod speaker;
+mod vehicle;
 mod hidwatch;
 mod padkind;
 mod playstation;

@@ -190,7 +190,7 @@ fn sync_hooks() {
 }
 
 /// A DualSense at the start ([`dualsense_at_start`]) or open now ([`opened`]).
-fn dualsense_now() -> bool {
+pub(super) fn dualsense_now() -> bool {
     dualsense_at_start() || has_dualsense(OPEN_NOW.load(std::sync::atomic::Ordering::Acquire))
 }
 
@@ -698,6 +698,21 @@ pub(super) fn install_hook() {
     unsafe {
         larp_loader::vehicle_notch::install(base, IMAGE_MAX, log, on);
         larp_loader::ps5_rumble::install(base, IMAGE_MAX, rumble_curve_on(on, dualsense_now()));
+        if let Err(e) = super::limiter::install(base) {
+            tracing::info!("DualSense: adaptive speed limiter off: {e}");
+        } else {
+            tracing::info!("DualSense: adaptive speed limiter installed (PS5 1.75s re-arm, LARP_DS_SPEED_LIMITER=0 to disable)");
+        }
+        if let Err(e) = super::vehicle::install(base) {
+            tracing::info!("DualSense: PS5 engine haptics table off: {e}");
+        } else {
+            tracing::info!("DualSense: PS5 engine haptics table installed");
+        }
+        if let Err(e) = super::speaker::install(base) {
+            tracing::info!("DualSense: controller speaker off: {e}");
+        } else {
+            tracing::info!("DualSense: controller speaker (Pad group) installed (LARP_DS_SPEAKER=0 to disable)");
+        }
     }
     // A reader may have opened a pad while the hooks were being placed.
     sync_hooks();
@@ -1260,7 +1275,7 @@ pub(super) fn rumble_report_with_lightbar(
     lightbar: Option<[u8; 3]>,
 ) -> Vec<u8> {
     let (low, high) = ((low >> 8) as u8, (high >> 8) as u8);
-    let min_usb = if pad == Sony::DualSense && lightbar.is_some() {
+    let min_usb = if pad == Sony::DualSense && (lightbar.is_some() || super::speaker::routed()) {
         48
     } else {
         32
@@ -1329,6 +1344,10 @@ pub(super) fn rumble_report_with_lightbar(
             // faded), as SDL and the PS5 show it.
             r[common + 1] |= 0x10;
             r[common + 43] = 0x04 | 0x20;
+        }
+        if !bluetooth {
+            let audio = super::speaker::audio(super::speaker::Audio::Untouched, false);
+            super::speaker::set_report(&mut r[common..], audio);
         }
     }
     // DualShock 4: the light bar's flag, then its colour after the motors (as Linux's hid-playstation).
