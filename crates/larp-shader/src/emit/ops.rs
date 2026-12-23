@@ -1900,7 +1900,7 @@ mod tests {
     /// and without it.
     #[test]
     fn the_fog_tile_clamp_fits_the_real_program() {
-        let Some(path) = std::env::var_os(TEST_CREATED_SHADERS) else {
+        let Some(path) = dilih_core::env::var_os(TEST_CREATED_SHADERS) else {
             eprintln!("skipped: {TEST_CREATED_SHADERS} is not set");
             return;
         };

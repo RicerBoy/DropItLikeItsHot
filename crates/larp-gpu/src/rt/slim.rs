@@ -426,6 +426,7 @@ impl Drop for Swap {
             let old = s.lease.replace(new);
             // The top levels built from now on name the new range ([`super::live`]).
             super::BOTTOMS.fetch_add(1, Ordering::Relaxed);
+            super::EPOCH.fetch_add(1, Ordering::Relaxed);
             crate::rtbuilds::bottom_changed();
             old
         };

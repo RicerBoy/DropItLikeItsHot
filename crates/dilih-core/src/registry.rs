@@ -33,7 +33,7 @@ const fn sw(
 
 /// Every switch, sorted by name.
 #[rustfmt::skip]
-pub static REGISTRY: [Switch; 864] = [
+pub static REGISTRY: [Switch; 866] = [
     sw("LARP_ACCENT", Enum, "", "default|orange|blue|green|purple|red|pink", Startup, 0, "larp-hle", "The in-game panels' accent colour at the start; unset keeps the settings file's; fixes nothing"),
     sw("LARP_AFTERMATH", Path, "", "a folder; empty reads as unset", Startup, 0, "larp-gpu", "Folder for the card driver's fault dumps (NVIDIA Aftermath, Windows only); unset: off"),
     sw("LARP_AFTERMATH_PATH", Path, "", "a folder; empty reads as unset", Startup, 0, "larp-gpu", "Folder the Aftermath library is loaded from; unset: the usual library search"),
@@ -695,6 +695,7 @@ pub static REGISTRY: [Switch; 864] = [
     sw("LARP_RT_STRUCT_CACHE_SECS", Int, "30", "", Startup, 0, "larp-gpu", "Seconds a ray-tracing structure kept by LARP_RT_STRUCT_CACHE stays unused before it goes"),
     sw("LARP_RT_TLAS_EXACT", Bool(Core), "0", "", Startup, 0, "larp-gpu", "1: top levels name only bottom levels written earlier on their list or on one submitted before on a queue they wait for (brings LARP_RT_BLAS_VALID), structure work on one host queue goes behind the other's, a global barrier before every top-level build, refusals end their entries, ended structures' memory kept until the card is done; a line once a minute (AMD device-removed guard)"),
     sw("LARP_RT_TLAS_GUARD", Bool(Core), "0", "", Startup, 0, "larp-gpu", "1: in a build call with bottom and top levels, the bottom levels build first and a barrier stands before the top levels read them (AMD page-fault guard)"),
+    sw("LARP_RT_TLAS_VALIDATE", List, "", "empty: every part on AMD cards, none on others; 0 or off: none; 1, on or log: every part (log: the first bad entries and instances said too); else barriers, table, transform, keep, log joined by comma or plus; other words left out, warned", Startup, 0, "larp-gpu", "AMD device-removed guard (on for AMD cards unless set): barriers fences top-level builds from the work around them; table checks each top level's table of bottom levels again at its submission (unaligned, ended, moved, no live buffer, past its buffer, unmapped or overwritten entries name no structure); transform makes instances with a transform not finite or beyond 1e8 inactive; keep keeps ended or moved bottom levels' memory until the card is done; an acted: line every 5 s with the parts on and their counts"),
     sw("LARP_RT_TMIN_BIAS", Text, "", "1, off (any case), or <relative>[,<metres>] (finite floats >= 0, not both 0); anything else: off", Translate, 38, "larp-shader", "Raises host ray queries' start distance by a bias against surface acne; 1 is the built-in pair"),
     sw("LARP_RT_TMIN_CLAMP", Bool(CoreOn), "1", "", Translate, 39, "larp-shader", "A ray query's start distance is clamped to 0 or more in translated shaders; 0 turns it off"),
     sw("LARP_RT_TOP_BATCH", Bool(Core), "0", "", Startup, 0, "larp-gpu", "1: the top levels of one build call share one table upload and one barrier"),
@@ -785,6 +786,7 @@ pub static REGISTRY: [Switch; 864] = [
     sw("LARP_TAKEN_VIEW_GUARD", Bool(Core), "0", "", Startup, 0, "larp-gpu", "Testing: buffer views over memory the card took are not refreshed from the game's copy; padding-only window overlaps are debug lines"),
     sw("LARP_TEST", Bool(Core), "0", "", Startup, 0, "dilih-core", "A name of dilih-core's own tests; no program reads it"),
     sw("LARP_TEST_CPU_SAMPLE_FILE", Path, "", "a file path", Startup, 0, "larp-gpu", "Tests only: a file the CPU sampler's test writes its report text to"),
+    sw("LARP_TEST_CREATED_SHADERS", Path, "", "a file path", Startup, 0, "larp-shader", "Tests only: the test harness's created-shaders.bin the fog tile clamp's test reads; unset: that test is skipped"),
     sw("LARP_TEST_GBV", Bool(Core), "0", "", Startup, 0, "larp-shader", "Test only: shader tests make their device with the debug layer and GPU-based validation"),
     sw("LARP_TEXHEAP_FAST", Enum, "0", "1|cache|late", Startup, 0, "larp-gpu", "Streamed textures placement: cache keeps the card sizes per thread, late asks the budget late, 1 both"),
     sw("LARP_TEXHEAP_PACK", Bool(Core), "0", "", Startup, 0, "larp-gpu", "1: streamed textures are placed in the heaps of the pools by best fit"),

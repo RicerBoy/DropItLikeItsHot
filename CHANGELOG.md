@@ -2,6 +2,16 @@
 
 ## dilih-stable 1.5 (unreleased)
 
+### New in RC10
+
+- Some AMD cards stopping with "device removed" when ray tracing is on (#444, #442): before the card builds its
+  ray-tracing scene, larp now checks every entry and leaves out any that point at memory that is gone, keeps such
+  memory until the card is done with it, and keeps those builds from overlapping other work. This is on by default
+  on AMD cards only; `LARP_RT_TLAS_VALIDATE=0` in Settings > Advanced > Further switches turns it off, and its parts
+  can be tried one at a time (`barriers`, `table`, `transform`, `keep`). Other cards are unchanged.
+- The crash report now also lists the ray-tracing scene builds that were still running, and what memory they used.
+- The first start after the update prepares the shaders again.
+
 ### New in RC9
 
 - Fog: the blocky patches that could show in the sky while panning (the RC8 known issue) are fixed again, by a

@@ -96,10 +96,11 @@ pub const KEPT_AT_WARN: &[&str] = &["larp_gpu::heartbeat", "larp_gpu::memwatch",
 /// (`LARP_INPUT_SCRIPT`), the upscaler's and frame generation's rare
 /// feature lines, the present's rare swap chain lines, the table words'
 /// counts (`LARP_TABLE_WORDS`), the World page's weather and time of day
-/// lines (target `weather`: a clock set or set back, a weather set), and the
+/// lines (target `weather`: a clock set or set back, a weather set), the
 /// own denoiser's (`LARP_OWN_DENOISER`, off by default; a few dozen lines a
-/// run at most: whether its passes were made and run). Warnings and errors
-/// pass from every target.
+/// run at most: whether its passes were made and run), and the `acted:`
+/// line of `LARP_RT_TLAS_VALIDATE` (off by default; one every 5 s while it
+/// checks top levels). Warnings and errors pass from every target.
 pub const KEPT_IN_WORLD: &[&str] = &[
     "larp_core::logging",
     "larp_gpu::host::meter",
@@ -114,6 +115,7 @@ pub const KEPT_IN_WORLD: &[&str] = &[
     "larp_gpu::descriptor::words",
     "weather",
     "larp_gpu::denoise",
+    "larp_gpu::rt::tlasval",
 ];
 
 /// The header for a bare `warn`.

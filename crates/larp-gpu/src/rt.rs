@@ -123,13 +123,25 @@ mod safe;
 /// they run, on either host queue; issue #444; off by default). `crate::host` tells it about
 /// submissions.
 pub(crate) mod exact;
+/// `LARP_RT_TLAS_VALIDATE` (a top level's table checked again at its submission, instances with
+/// unbounded transforms inactive, top-level builds fenced; issues #444 and #442; on by default on
+/// AMD cards only).
+/// `crate::host` puts its counts in the device-removed report.
+pub(crate) mod tlasval;
+/// The structure builds of lists not yet done, for device-removed reports (always kept).
+pub(crate) mod inflight;
 
-/// The per-frame line of [`cache`] (every build; only with its switch), the 5 s line of
-/// [`slim`] (only with its switch), the minute lines of [`valid`] and [`safe`] (only with
-/// their switches), and of `LARP_ASYNC_RT_BUILD` (set at all).
+/// The per-frame line of [`cache`] (every build; only with its switch), the 5 s lines of
+/// [`slim`] and [`tlasval`] (only with their switches), the minute lines of [`valid`] and
+/// [`safe`] (only with their switches), and of `LARP_ASYNC_RT_BUILD` (set at all).
 pub(crate) fn log_switches(frames: f64) {
     cache::log(frames);
     slim::log();
+    if tlasval::keep_on() && !valid::on() {
+        // (what [`tlasval`] keeps past its record goes as `LARP_RT_BLAS_VALID`'s does)
+        valid::exhume();
+    }
+    tlasval::log();
     valid::log();
     safe::log();
     exact::log();
@@ -1011,6 +1023,142 @@ struct Structure {
     /// (a build, rehydrate or copy; an update keeps it), set when that write's list is submitted
     /// ([`safe::usable`]). `None`: known built, or the part off.
     written: Option<Arc<valid::Mark>>,
+    /// The number of its newest write ([`put`]): of two records whose bytes overlap, the older
+    /// is the one overwritten (`LARP_RT_TLAS_VALIDATE`, [`tlasval::overwritten`]).
+    seq: u64,
+}
+
+/// [`Structure::seq`]'s count.
+static SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Changes of [`MAP`] (a record put, taken out, or moved by `LARP_RT_REHYDRATE_SLIM`):
+/// `LARP_RT_TLAS_VALIDATE` finds the overwritten records again only after one
+/// ([`overwritten_now`]).
+static EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// `LARP_RT_TLAS_VALIDATE`: the names of the records a later write of another record overlaps
+/// ([`tlasval::overwritten`]), found again only after a change of [`MAP`] ([`EPOCH`]). Takes the
+/// map's read lock: with no lock of this module held.
+fn overwritten_now() -> Arc<std::collections::HashSet<u64>> {
+    static KEPT: Mutex<Option<(u64, Arc<std::collections::HashSet<u64>>)>> = Mutex::new(None);
+    let epoch = EPOCH.load(Ordering::Acquire);
+    if let Some((at, set)) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && *at == epoch
+    {
+        return set.clone();
+    }
+    let mut extents: Vec<tlasval::Extent> = map_read().as_ref().map_or_else(Vec::new, |m| {
+        m.iter()
+            .map(|(&name, s)| (s.gpu, s.gpu.saturating_add(s.size), s.seq, name, s.lease.as_ref().map_or(0, |l| l.gpu)))
+            .collect()
+    });
+    let set = Arc::new(tlasval::overwritten(&mut extents));
+    *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = Some((epoch, set.clone()));
+    set
+}
+
+/// `LARP_RT_TLAS_VALIDATE`: the live blocks of the title's structure memory, in address order.
+fn block_views() -> Vec<tlasval::BlockView> {
+    use windows::core::Interface;
+    blocks()
+        .by_gpu
+        .iter()
+        .map(|(&base, b)| tlasval::BlockView {
+            base,
+            width: b.width,
+            resource: b.resource.as_raw() as usize,
+            reserved: b.sparse.is_some(),
+            arena: b.arena,
+        })
+        .collect()
+}
+
+/// For device-removed reports: the ray-tracing buffers of the layer nearest the faulting card
+/// address `va` (the blocks of the title's structure memory and the prebuilt structures' slabs,
+/// the nearest below and whether `va` is inside). Takes no lock that is held (a busy one is
+/// said).
+pub(crate) fn near_fault(va: u64) -> String {
+    let mut text = String::new();
+    // (base, bytes, what)
+    let mut all: Vec<(u64, u64, &'static str)> = Vec::new();
+    match BLOCKS.try_lock() {
+        Ok(b) => all.extend(b.by_gpu.iter().map(|(&g, b)| (g, b.width, if b.sparse.is_some() { "reserved block" } else { "block" }))),
+        Err(_) => text.push_str("; ray-tracing blocks busy"),
+    }
+    match SLABS.try_lock() {
+        Ok(s) => all.extend(s.by_id.values().map(|b| (b.gpu, b.len, "prebuilt slab"))),
+        Err(_) => text.push_str("; ray-tracing slabs busy"),
+    }
+    if let Some(&(base, len, what)) = all.iter().filter(|c| c.0 <= va).max_by_key(|c| c.0) {
+        let place = if va < base + len { "inside".to_owned() } else { format!("{:#x} past its end", va - base - len) };
+        text.push_str(&format!(
+            "; the nearest ray-tracing buffer below it: {what} {base:#x}+{len:#x}, {place} ({} buffers)",
+            all.len()
+        ));
+    }
+    text
+}
+
+/// `LARP_RT_TLAS_VALIDATE`: when `l` is submitted, every entry of the table it uploaded for a top
+/// level (`table`, `offsets`: its upload memory, `entries` of them, as `live` made them and any
+/// earlier step patched them) is checked against the records and blocks alive then
+/// ([`tlasval::verdict`]); an entry that fails names no structure (address 0, no copy). The list
+/// holds a token while it is not reset, so a bottom level that ends meanwhile is counted
+/// ([`tlasval::ended`]). `instances`: the title's descriptions, for the counts.
+fn validate_at_submission(l: &HostList, live: &Arc<Live>, table: *mut u8, offsets: *mut u8, instances: Option<(u64, u32)>) {
+    let entries = live.offsets.len();
+    let (table, offsets) = (table as usize, offsets as usize);
+    let token = Arc::new(());
+    l.hold(Box::new(token.clone()));
+    let token = Arc::downgrade(&token);
+    let live = live.clone();
+    l.defer_host(move || {
+        // SAFETY: the table's `2 * entries` qwords of upload memory the list holds until it is
+        // reset; the list's steps run before it is sent.
+        let pairs: Vec<u64> =
+            (0..2 * entries).map(|k| unsafe { (table as *const u8).add(k * 8).cast::<u64>().read_unaligned() }).collect();
+        let blocks = block_views();
+        let over = overwritten_now();
+        let mut dropped: Vec<tlasval::Dropped> = Vec::new();
+        let (mut ended_held, mut moved_held) = (0u64, 0u64);
+        {
+            let m = map_read();
+            for i in 0..entries {
+                let (name, gpu) = (pairs[2 * i], pairs[2 * i + 1]);
+                if gpu == 0 {
+                    continue;
+                }
+                let rec = m.as_ref().and_then(|m| m.get(&name)).map(|s| {
+                    use windows::core::Interface;
+                    tlasval::RecView {
+                        gpu: s.gpu,
+                        size: s.size,
+                        top: s.top,
+                        lease: s.lease.as_ref().map(|l| (l.gpu, l.len)),
+                        resource: s.resource.as_raw() as usize,
+                        spanned: s.span.is_some(),
+                        overwritten: over.contains(&name),
+                    }
+                });
+                match tlasval::verdict(gpu, rec.as_ref(), tlasval::block_at(&blocks, gpu)) {
+                    Ok(tlasval::Keep::EndedHeld) => ended_held += 1,
+                    Ok(tlasval::Keep::MovedHeld) => moved_held += 1,
+                    Ok(_) => {}
+                    Err(why) => dropped.push((i as u32, name, gpu, why)),
+                }
+            }
+        }
+        for &(i, ..) in &dropped {
+            let i = i as usize;
+            // SAFETY: as above, and the offsets' `entries` dwords.
+            unsafe {
+                (table as *mut u8).add((2 * i + 1) * 8).cast::<u64>().write_unaligned(0);
+                (offsets as *mut u8).add(i * 4).cast::<u32>().write_unaligned(NONE);
+            }
+        }
+        tlasval::checked(entries, &dropped, ended_held, moved_held, instances);
+        tlasval::flying(token.clone(), live.clone());
+    });
 }
 
 /// What keeps the memory of a bottom level's place ([`valid::Version`]): its buffer, its
@@ -1183,7 +1331,9 @@ fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>)>
 }
 
 /// Maps `s` at `at`.
-fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
+fn put(m: &mut BTreeMap<u64, Structure>, at: u64, mut s: Structure) {
+    s.seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    EPOCH.fetch_add(1, Ordering::Relaxed);
     let new = bottom(&s);
     #[cfg(feature = "diagnostics")]
     with(&ENDED, |e| e.remove(&at));
@@ -1203,6 +1353,10 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
         // until the top levels recorded over it have run)
         if exact::on() && !o.top && o.gpu != gpu {
             exact::keep(Box::new(Kept::of(o)));
+        } else if tlasval::keep_on() && !o.top && o.gpu != gpu {
+            // (`LARP_RT_TLAS_VALIDATE`: likewise)
+            valid::bury_quiet(Box::new(Kept::of(o)));
+            tlasval::kept();
         }
         bury_top(o);
     }
@@ -1211,6 +1365,9 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
 /// Takes the structure mapped at `at` out.
 fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
     let mut old = m.remove(&at);
+    if old.is_some() {
+        EPOCH.fetch_add(1, Ordering::Relaxed);
+    }
     if old.as_ref().is_some_and(|s| !s.top) {
         crate::rtbuilds::bottom_changed();
         BOTTOMS.fetch_add(1, Ordering::Relaxed);
@@ -1220,6 +1377,14 @@ fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
         // recorded over it have run, whichever path ended it)
         if exact::on() && !o.top {
             exact::keep(Box::new(Kept::of(o)));
+        } else if tlasval::keep_on() && !o.top {
+            // (`LARP_RT_TLAS_VALIDATE`'s `keep`: likewise)
+            valid::bury_quiet(Box::new(Kept::of(o)));
+            tlasval::kept();
+        }
+        // (`LARP_RT_TLAS_VALIDATE`: counted when a submitted top level may still name it)
+        if tlasval::table_on() && !o.top {
+            tlasval::ended(at);
         }
         bury_top(o);
     }
@@ -2745,6 +2910,7 @@ fn reuse(dest: u64, hit: cache::Hit) {
             // are not meant together)
             track: None,
             written: None,
+            seq: 0,
         },
     );
     #[cfg(feature = "diagnostics")]
@@ -2938,6 +3104,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 built_as,
                 track,
                 written,
+                seq: 0,
             },
         );
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -3785,7 +3952,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let l4 = &l.list7;
     // `LARP_RT_BLAS_VALID`: top levels' holds kept long enough go (no lock of this module held).
     let valid = valid::on();
-    if valid {
+    // (`LARP_RT_TLAS_VALIDATE`: what it keeps goes the same way)
+    let validate = tlasval::parts();
+    if valid || validate.keep {
         valid::exhume();
     }
     // (`LARP_RT_REHYDRATE_SLIM`: once a frame, the compactions of rehydrates built earlier)
@@ -3918,6 +4087,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 if valid {
                     check_at_submission(l, &live, table_data, offsets_data, job.title_instances);
                 }
+                // (`LARP_RT_TLAS_VALIDATE`: after `LARP_RT_BLAS_VALID`'s patches, at the same step)
+                if validate.table {
+                    validate_at_submission(l, &live, table_data, offsets_data, job.title_instances);
+                }
                 uploaded = Some((live.clone(), table_gpu, offsets_gpu));
                 (table_gpu, offsets_gpu)
             }
@@ -3925,6 +4098,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         if valid {
             valid::top_recorded(!live.checks.is_empty());
             valid::sample(job.title_instances);
+        }
+        if validate.transform {
+            tlasval::sample(job.title_instances);
         }
         // (without the batch, a barrier before every pass)
         let bar = !batch || barred.is_empty() || barred.contains(&array.at);
@@ -3939,7 +4115,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let array_gpu = ready.copies.gpu + array.at;
         // SAFETY: an open list, live buffers.
         unsafe {
-            let flags = if valid { valid::PASS_INACTIVE } else { 0 };
+            let flags = if valid { valid::PASS_INACTIVE } else { 0 } | if validate.transform { tlasval::PASS_BOUNDED } else { 0 };
             let constants = [job.count, (table.len() / 2) as u32, bias, flags];
             l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
             l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
@@ -4335,6 +4511,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     built_as,
                     track,
                     written,
+                    seq: 0,
                 },
             );
             descs.push((
@@ -4439,7 +4616,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // `LARP_RT_BUILD_SAFE`'s `serial`: no call does)
     // (`LARP_RT_TLAS_EXACT`: no call does, and a call with top levels gets the global barrier)
     let exact_tops = exact && !tops.is_empty();
-    let parallel = if (valid && bottoms) || safe_parts.serial || exact {
+    // (`LARP_RT_TLAS_VALIDATE`: a call with top levels is fenced from the work before and after it)
+    let fenced = validate.barriers && !tops.is_empty();
+    if fenced {
+        tlasval::fenced();
+    }
+    let parallel = if (valid && bottoms) || safe_parts.serial || exact || fenced {
         None
     } else {
         parallel_builds(&jobs, &descs, post.is_some(), !tops.is_empty() && !bottoms, bottoms)
@@ -4448,7 +4630,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let overlap = parallel.is_some_and(|top| crate::barriers::rt_prepare(l, &ranges, top) == crate::barriers::RtPrep::Overlap);
     if overlap {
         // (the builds of the call before run beside these: no barrier between)
-    } else if valid && (bottoms || exact_tops) {
+    } else if (valid && (bottoms || exact_tops)) || fenced {
         // `LARP_RT_BLAS_VALID`: every stage before, a pixel shader's ray query among them (it may
         // read a bottom level this call updates or builds again in place). `LARP_RT_TLAS_EXACT`:
         // before top levels too, whatever the barrier options say: every bottom-level write
@@ -4468,7 +4650,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // SAFETY: an open list.
             let before = unsafe {
                 match l.list.GetType() {
-                    D3D12_COMMAND_LIST_TYPE_COMPUTE if exact => COMPUTE_BEFORE,
+                    D3D12_COMMAND_LIST_TYPE_COMPUTE if exact || fenced => COMPUTE_BEFORE,
                     D3D12_COMMAND_LIST_TYPE_COMPUTE => AFTER,
                     _ => D3D12_BARRIER_SYNC_ALL,
                 }
@@ -4541,6 +4723,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // (in card-time runs by kind, each kind its zone: the builds of a call have no barrier
         // between them, so their order is free)
         let mut order: Vec<usize> = (0..descs.len()).collect();
+        // (for device-removed reports: the builds of this call, [`inflight`])
+        let mut flown: Vec<inflight::Build> = Vec::with_capacity(descs.len());
         if crate::cardzones::times() {
             order.sort_by_key(|&i| descs[i].3);
         }
@@ -4554,7 +4738,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let guard = parallel.is_none()
             && bottoms
             && !tops.is_empty()
-            && (valid || crate::rtbuilds::tlas_guard() || safe_parts.scratch);
+            && (valid || crate::rtbuilds::tlas_guard() || safe_parts.scratch || fenced);
         if guard {
             order.sort_by_key(|&i| jobs[descs[i].1].top);
         }
@@ -4618,7 +4802,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 l.mark_command(what, usize::MAX - count as usize, || Some(named.as_str()));
             }
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+            flown.push(inflight::Build::of(top, desc, extents[i]));
         }
+        inflight::recorded(l, flown);
         // (`LARP_RT_NARROW_BARRIERS=1`: on what the builds, the position copies and the
         // post-build information wrote alone; `LARP_RT_ENHANCED_BARRIERS=1`: one global barrier
         // from the builds to compute, builds and copies, [`post_build_syncs`];
@@ -4628,6 +4814,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let compute_list = post_build_sync() && l.list.GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE;
             let syncs = post_build_syncs(post_build_sync(), compute_list).map(|s| s.0 as u32);
             crate::barriers::rt_defer(l, &ranges, top, syncs);
+        } else if fenced {
+            // `LARP_RT_TLAS_VALIDATE`: every stage after waits for the builds, whatever it reads
+            // or writes (the title's later passes may use the scratch it gave them again).
+            fence_after_builds(l);
         } else if enhanced_barriers() {
             let compute_list = post_build_sync() && l.list.GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE;
             rt_global_barrier(
@@ -5019,6 +5209,55 @@ unsafe fn rt_global_barrier(l: &HostList, sync: [D3D12_BARRIER_SYNC; 2], access:
     };
     // SAFETY: an open list (the caller's); the barrier outlives the call.
     unsafe { l.list7.Barrier(&[group]) };
+}
+
+/// `LARP_RT_TLAS_VALIDATE`: after a build call with top levels, one barrier from the builds (and
+/// the position copies' compute writes) to every later stage and access a buffer may have: no work
+/// after them overlaps them, whichever bytes it reads or writes (the title's scratch among them).
+/// Without enhanced barriers a barrier on all unordered access writes.
+fn fence_after_builds(l: &HostList) {
+    if !enhanced_barriers() {
+        // SAFETY: an open list.
+        unsafe { l.list7.ResourceBarrier(&[uav_barrier()]) };
+        return;
+    }
+    const BEFORE_SYNC: D3D12_BARRIER_SYNC =
+        D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0 | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0);
+    const BEFORE_ACCESS: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS(
+        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0 | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0,
+    );
+    // (what a compute list may do after)
+    const COMPUTE_ACCESS: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS(
+        D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+            | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+            | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+            | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
+            | D3D12_BARRIER_ACCESS_COPY_DEST.0
+            | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
+            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
+            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0,
+    );
+    const COMPUTE_SYNC: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC(
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+            | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+            | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0
+            | D3D12_BARRIER_SYNC_COPY.0
+            | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0,
+    );
+    // SAFETY: an open list.
+    let compute = unsafe { l.list.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    let (sync, access) = if compute {
+        (COMPUTE_SYNC, COMPUTE_ACCESS)
+    } else {
+        (
+            D3D12_BARRIER_SYNC_ALL,
+            D3D12_BARRIER_ACCESS(
+                COMPUTE_ACCESS.0 | D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0 | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0,
+            ),
+        )
+    };
+    // SAFETY: an open list.
+    unsafe { rt_global_barrier(l, [BEFORE_SYNC, sync], [BEFORE_ACCESS, access]) };
 }
 
 /// `LARP_RT_FEWER_BARRIERS=1` (off by default; uwutaube's PR #272): the host's ray-tracing
@@ -5525,7 +5764,9 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// (u2), [`NONE`] for an instance that names no bottom level or one with no host structure.
 /// An entry whose host address is 0 (`LARP_RT_BLAS_VALID`, a bottom level not built when the
 /// top level runs) gives its instances no structure: inactive. With `flags` bit 0
-/// ([`valid::PASS_INACTIVE`]) an instance with mask 0, or a transform not finite, names none.
+/// ([`valid::PASS_INACTIVE`]) an instance with mask 0, or a transform not finite, names none;
+/// with bit 1 ([`tlasval::PASS_BOUNDED`]) one with a transform value not finite or of magnitude
+/// 1e8 or more ([`tlasval::LIMIT_BITS`]).
 const INSTANCES: &str = r"
 cbuffer C : register(b0) { uint count; uint entries; uint bias; uint flags; };
 ByteAddressBuffer src : register(t0);
@@ -5550,6 +5791,12 @@ void main(uint3 id : SV_DispatchThreadID) {
     if ((flags & 1u) != 0u) {
         bool finite = all(isfinite(asfloat(d0))) && all(isfinite(asfloat(d1))) && all(isfinite(asfloat(d2)));
         if ((d3.x >> 24) == 0u || !finite) d3.zw = uint2(0u, 0u);
+    }
+    // flags 2 (LARP_RT_TLAS_VALIDATE): an instance with a transform value not finite or of
+    // magnitude 1e8 or more (its bits without the sign at or past 1e8's, 0x4CBEBC20) inactive.
+    if ((flags & 2u) != 0u) {
+        uint4 l = uint4(0x4CBEBC20u, 0x4CBEBC20u, 0x4CBEBC20u, 0x4CBEBC20u);
+        if (any((d0 & 0x7FFFFFFFu) >= l) || any((d1 & 0x7FFFFFFFu) >= l) || any((d2 & 0x7FFFFFFFu) >= l)) d3.zw = uint2(0u, 0u);
     }
     uint2 blas = d3.zw;
     uint copy = 4294967295u;
@@ -6725,6 +6972,9 @@ mod tests {
         assert!(DECODE.contains("v.x >= limit"));
         assert!(POSITIONS.contains("0x7FC00000u"));
         assert!(INSTANCES.contains("(flags & 1u) != 0u"));
+        // (`LARP_RT_TLAS_VALIDATE`: the pass's bound is the module's)
+        assert!(INSTANCES.contains("(flags & 2u) != 0u") && super::tlasval::PASS_BOUNDED == 2);
+        assert!(INSTANCES.contains(&format!("{:#X}u", super::tlasval::LIMIT_BITS).replace("0X", "0x")));
         // (`LARP_RT_BUILD_SAFE`'s `clamp`: a triangle with an index at or past the vertices is 0 0 0)
         let clamp = super::safe::CLAMP;
         assert!(clamp.contains("index_at(t) >= limit"));

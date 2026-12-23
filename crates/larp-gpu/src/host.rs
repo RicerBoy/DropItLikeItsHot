@@ -10513,6 +10513,10 @@ impl Host {
         // Per host queue the last fence wait and signal, whatever DRED says (issue #444).
         let mut text = self.removal_dred(runs);
         text.push_str(&fencewait::report());
+        // (`LARP_RT_TLAS_VALIDATE`'s counts since the start, with the switch on)
+        text.push_str(&crate::rt::tlasval::report());
+        // (the top-level builds in flight, their ranges and what those meet: #444)
+        text.push_str(&crate::rt::inflight::report());
         text
     }
 
@@ -10575,6 +10579,8 @@ impl Host {
                 }
                 text.push_str(&crate::shadow::near(va));
                 text.push_str(&crate::descriptor::host::near_heaps(va));
+                // (the ray-tracing buffers near it: #444)
+                text.push_str(&crate::rt::near_fault(va));
             }
             // The plain output: the extended one (with marker texts) came
             // back without stopped lists on this host.

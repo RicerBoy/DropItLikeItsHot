@@ -5592,6 +5592,26 @@ pub(crate) fn near(va: u64) -> String {
     text
 }
 
+/// For device-removed reports: the copies of title memory whose host range meets host card
+/// addresses `[lo, hi)`: how many, and the first `most` (title start, length, host address).
+/// Takes the tables' locks only when free (`None` when one is held).
+pub(crate) fn meeting(lo: u64, hi: u64, most: usize) -> Option<(usize, Vec<(u64, u64, u64)>)> {
+    let meets = |gpu: u64, len: u64| gpu < hi && lo < gpu.saturating_add(len);
+    let mut all: Vec<(u64, u64, u64)> = Vec::new();
+    {
+        let b = BUFFERS.try_read().ok()?;
+        all.extend(b.values().filter_map(|e| e.shadow.as_deref()).filter(|s| meets(s.gpu, s.len)).map(|s| (s.start, s.len, s.gpu)));
+    }
+    {
+        let l = LOOSE.try_lock().ok()?;
+        all.extend(l.values().filter(|s| meets(s.gpu, s.len)).map(|s| (s.start, s.len, s.gpu)));
+    }
+    let n = all.len();
+    all.sort_unstable_by_key(|c| c.2);
+    all.truncate(most);
+    Some((n, all))
+}
+
 /// Length of a request through a mirrored window if it reaches any taken
 /// buffer. An unsized root view can read to the end of the window, while a
 /// sized request only reaches its own end. Check again on every reuse.
