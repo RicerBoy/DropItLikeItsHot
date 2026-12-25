@@ -4,11 +4,12 @@
 
 use super::user_zero_tests::{S_ENDPGM, lower_native};
 use super::{Lowered, with_lane_pairs};
-use crate::emit::TEST_LANE_PAIRS_LDS;
+use crate::emit::{TEST_LANE_PAIRS_LDS, TEST_WAVE64_LEAN};
 use crate::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
 
 /// One console wave of 64 lanes (a 64 x 1 group) that writes LDS, meets the group at an
-/// `s_barrier` and reads LDS back, lowered as lane pairs with the switch as `on` says.
+/// `s_barrier` and reads LDS back, lowered as lane pairs with the switch as `on` says
+/// (`LARP_WAVE64_LEAN` off, on by default since 1.5 RC11: its fences are `lean_tests.rs`').
 fn lowered(on: bool) -> std::thread::Result<Lowered> {
     let words = [
         0x7E02_0280,             // v_mov_b32 v1, 0
@@ -37,9 +38,11 @@ fn lowered(on: bool) -> std::thread::Result<Lowered> {
         postfx: Vec::new(),
     };
     let was = TEST_LANE_PAIRS_LDS.replace(Some(on));
+    let lean = TEST_WAVE64_LEAN.replace(Some(false));
     let lower = || with_lane_pairs(|| lower_native(&native, Vec::new()));
     let lowered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(lower));
     TEST_LANE_PAIRS_LDS.set(was);
+    TEST_WAVE64_LEAN.set(lean);
     lowered
 }
 

@@ -104,6 +104,9 @@ mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
 mod buffer_tests;
+/// `LARP_COMPOSITE_LEAN`'s composites through root constant buffers (`lower/roots.rs`).
+#[cfg(test)]
+mod composite_lean_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{
     NativeRules, NativeSpeed, code_key, lamp_shadow_fix, native_fast, native_rules, native_speed, rules_for, shadow_atlas_layout, sun_leaf_alpha,
@@ -120,6 +123,9 @@ mod f16native;
 mod f16host_tests;
 mod interphigh;
 mod lower;
+/// `LARP_LOCAL_SHADOW_RETRY`'s retry loops served in one pass, and the loops it leaves.
+#[cfg(test)]
+mod lsretry_tests;
 mod made;
 mod meshprune;
 pub(crate) mod ops;
@@ -157,6 +163,7 @@ pub use shader::{
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 pub use shader::{CONST_ROOT_REACH, CONST_ROOT_SPACE, CONST_ROOTS_MAX, TABLE_ROOT_SPACE, TABLE_ROOTS_MAX, USER_CONST_ROOT, USER_TABLE_ROOT};
 pub use shader::{PACKED_SHIFT_BITS, pack_shift};
+pub use shader::{STATIC_SRVS_MAX, STATIC_UAVS_MAX, STATIC_VIEW_SPACE};
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -648,6 +655,8 @@ pub fn shader_opt() -> u32 {
         };
         let asked = if merge_table_loads() { asked | bitcode::opt::TABLE_LOADS } else { asked };
         let asked = if legacy_sweep() { asked | bitcode::opt::LEGACY_SWEEP } else { asked };
+        let asked = if spread_serial_on() { asked | bitcode::opt::SPREAD } else { asked };
+        let asked = if list_words_early() { asked | bitcode::opt::LIST_WORDS } else { asked };
         if dxil_exact_on() { asked | bitcode::opt::EXACT } else { asked }
     });
     // A program [`by_hash`]'s `OPT_PASSES` names: held to its entry's passes too, unless a speed
@@ -674,6 +683,77 @@ pub fn pass_stats() -> Option<String> {
 pub(crate) fn dxil_exact_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| dilih_core::switch::on("LARP_DXIL_EXACT"))
+}
+
+/// `LARP_SPREAD_SERIAL=1` (off): [`bitcode::opt::SPREAD`] for every program: a compute group's
+/// serial work between two group barriers (one thread clearing group memory or adding up
+/// integers from it while the others wait) spread over the group's threads, where the result is
+/// the same. A program can also take it alone, by a speed rule (`by_hash/speed.rs`,
+/// `Speed::Passes(SPREAD)`). Part of the translation: in [`crate::SWITCHES`].
+fn spread_serial_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| dilih_core::switch::on("LARP_SPREAD_SERIAL"))
+}
+
+/// `LARP_SPREAD_SERIAL`'s counts over this process's translations: stretches of one thread's
+/// work spread over the group, and stretches with a one-thread store left as they were. `None`
+/// with the switch off.
+pub fn spread_serial_counts() -> Option<[u64; 2]> {
+    spread_serial_on().then(bitcode::opt::spread::counts)
+}
+
+/// `LARP_LIST_WORDS_EARLY` (on unless `=0`, since 1.5 RC11; read once): the clean-up pass
+/// [`bitcode::opt::LIST_WORDS`] (`opt/list_words.rs`): the reads of the stage's table lists
+/// (`t<SLOT_TABLES>`) made in the entry block where their places are known there. Part of the
+/// translation: in the shader cache's key.
+pub(crate) fn list_words_early() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| dilih_core::switch::on("LARP_LIST_WORDS_EARLY"))
+}
+
+/// `LARP_LIST_WORDS_EARLY`'s counts over this process's translations: programs whose list
+/// reads moved, the reads moved, the arithmetic of their places moved with them. `None` with
+/// the switch off.
+pub fn list_words_counts() -> Option<[u64; 3]> {
+    list_words_early().then(bitcode::opt::list_words::counts)
+}
+
+/// `LARP_LAMP_BYTE_DECODE=1` (off; with the shadow atlas layout; `lower/lampbyte.rs`): whether
+/// the tiled lighting's lamp shadow atlas byte reads are decoded. Part of the translation: in
+/// the shader cache's key (with the layout's state, `larp-gpu` `shader_cache.rs`).
+pub fn lamp_byte_decode() -> bool {
+    lower::lampbyte::on()
+}
+
+/// `LARP_LAMP_BYTE_DECODE`'s counts over this process's translations: programs with a read
+/// decoded, the reads decoded. `None` with the switch off.
+pub fn lamp_byte_counts() -> Option<[u64; 2]> {
+    lamp_byte_decode().then(lower::lampbyte::counts)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_COMPOSITE_LEAN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_COMPOSITE_LEAN` (on unless `=0`, since 1.5 RC11; read once): the title's final composite pixel programs
+/// (`by_hash::composite_lean`) read their constant views through root constant buffers in the
+/// bounded form (`lower/roots.rs`), in place of raw loads through the heap view. Exact: the
+/// same bytes, a row past the view's reads 0 as the raw view does. Part of the translation: in
+/// [`crate::SWITCHES`], so the shader cache keys on it.
+pub fn composite_lean() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_COMPOSITE_LEAN.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| dilih_core::switch::on("LARP_COMPOSITE_LEAN"))
+}
+
+/// `LARP_COMPOSITE_LEAN`'s counts over this process's translations: composite programs that read
+/// constant views through root constant buffers, and those views. `None` with the switch off.
+pub fn composite_lean_counts() -> Option<[u64; 2]> {
+    composite_lean().then(lower::roots::composite_counts)
 }
 
 /// `LARP_HEAP_INDEX_GUARD=1` (off): [`bitcode::opt::APART`] for every program, so the
@@ -872,6 +952,186 @@ pub fn packed_shift() -> bool {
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static TEST_STATIC_VIEWS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_STATIC_VIEWS` (on unless `=0`, since 1.5 RC11; read once; after larp-more-better's
+/// static view promotion): a heavy compute or full-screen pixel program reads the texture and typed buffer
+/// views it loads from fixed entries of its view tables through a descriptor table of its own
+/// (`t<reg>`/`u<reg>` in [`STATIC_VIEW_SPACE`], `lower/staticviews.rs`) in place of the list
+/// word and the view heap index; the host copies the descriptor the list names into that table
+/// at each bind (`larp_gpu::staticviews`). Exact: the same descriptor. Part of the translation,
+/// and the host reads it too: in [`crate::SWITCHES`], so the shader cache keys on it.
+pub fn static_views() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_STATIC_VIEWS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| dilih_core::switch::on("LARP_STATIC_VIEWS"))
+}
+
+/// Whether the host card runs native 16-bit shader operations
+/// (`D3D12_OPTIONS4.Native16BitShaderOpsSupported`): set by `larp-gpu` when the host device is
+/// made, before the first translation ([`set_host_native16`]); false until then.
+static HOST_NATIVE16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host card runs native 16-bit shader operations
+/// ([`f16_alu_native`] needs them).
+pub fn set_host_native16(on: bool) {
+    HOST_NATIVE16.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host card runs native 16-bit shader operations, as last told.
+pub fn host_native16() -> bool {
+    HOST_NATIVE16.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`f16_alu_native`] as given, whatever the environment and the
+    /// host say.
+    pub(crate) static TEST_F16_ALU_NATIVE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_F16_ALU_NATIVE` as asked (off unless `1`; read once), whatever the host card has.
+pub fn f16_alu_native_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| dilih_core::switch::on("LARP_F16_ALU_NATIVE"))
+}
+
+/// `LARP_F16_ALU_NATIVE=1` on a card with native 16-bit operations ([`host_native16`]): the
+/// console's 16-bit float sums, differences and products (`v_add_f16`, `v_sub_f16`,
+/// `v_subrev_f16`, `v_mul_f16`, `v_pk_add_f16`, `v_pk_mul_f16`) are made as native `half`
+/// operations (SM 6.2 16-bit types) instead of through f32 and back (`lower/valu.rs`
+/// `half_native`). Exact: IEEE's half sum, difference and product rounded to nearest even
+/// with half denormals kept, which is the console's result and the emulation's (f32 holds the
+/// exact result of two halves well enough that its one rounding to a half is the same:
+/// 24 >= 2 x 11 + 2); where the console rounds otherwise (toward zero, `s_round_mode`), with
+/// an output multiplier (`omod`), and for multiply-adds (two roundings in f32, no exact half
+/// form) the op is left as it was. NaN payloads may differ (the card's own NaN). Unlike
+/// `LARP_F16_NATIVE` (the narrowing only, which `LARP_FAST_FP` skips), it acts with
+/// `LARP_FAST_FP` on. Part of the translation: in [`crate::SWITCHES`], and the host's
+/// native 16-bit support is in the shader cache's key while it is on.
+pub fn f16_alu_native() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_F16_ALU_NATIVE.get() {
+        return on;
+    }
+    f16_alu_native_asked() && host_native16()
+}
+
+/// `LARP_F16_ALU_NATIVE`: programs this process translated with a native 16-bit operation,
+/// the operations made so, and the candidates left in f32 (a toward-zero rounding mode, an
+/// output multiplier; or no native 16-bit operations on the card) (each lowering that stood,
+/// `lower/roots.rs`).
+pub(crate) static F16_ALU_MADE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// [`F16_ALU_MADE`] since the start; `None` with the switch off (as asked).
+pub fn f16_alu_native_counts() -> Option<[u64; 3]> {
+    f16_alu_native_asked().then(|| F16_ALU_MADE.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`const_root_host_bounds`] as given.
+    pub(crate) static TEST_CONST_ROOT_HOST_BOUNDS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    /// [`with_const_root_guards`]: the switch read as off on this thread.
+    static CONST_ROOT_GUARDS_KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `LARP_CONST_ROOT_HOST_BOUNDS` (on unless `=0`, since 1.5 RC11; read once): a compute program's root constant buffers
+/// (`LARP_CS_CONST_ROOTS`, `lower/roots.rs`) are read with no bound in the program: no clamp of
+/// the row and no compare and select per dword. The host checks at each bind that the rows the
+/// view may be read at (its user-data dword) cover every row the program reads
+/// ([`ConstRoot::max_bytes`]); where one does not (a view shorter than the program reads), the
+/// dispatch runs the program's bounded form ([`with_const_root_guards`], made on first use),
+/// so a row past the view still reads 0. Exact. Part of the translation: in
+/// [`crate::SWITCHES`].
+pub fn const_root_host_bounds() -> bool {
+    if CONST_ROOT_GUARDS_KEPT.get() {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_CONST_ROOT_HOST_BOUNDS.get() {
+        return on;
+    }
+    const_root_host_bounds_asked()
+}
+
+/// `LARP_CONST_ROOT_HOST_BOUNDS` as asked, whatever this thread reads ([`with_const_root_guards`]).
+pub fn const_root_host_bounds_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| dilih_core::switch::on("LARP_CONST_ROOT_HOST_BOUNDS"))
+}
+
+/// `f` with `LARP_CONST_ROOT_HOST_BOUNDS` read as off on this thread: a translation made inside
+/// is the program's bounded form, the same binding (the host's twin for a short view).
+pub fn with_const_root_guards<R>(f: impl FnOnce() -> R) -> R {
+    let was = CONST_ROOT_GUARDS_KEPT.replace(true);
+    let r = f();
+    CONST_ROOT_GUARDS_KEPT.set(was);
+    r
+}
+
+/// `LARP_CONST_ROOT_HOST_BOUNDS`: programs this process translated with unbounded root constant
+/// buffer reads, the rows read so (each one's clamp and compare gone), and the dwords (each
+/// one's select gone) (each lowering that stood, `lower/roots.rs`).
+pub(crate) static CONST_ROOT_BOUNDS_MADE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// [`CONST_ROOT_BOUNDS_MADE`] since the start; `None` with the switch off (as asked).
+pub fn const_root_host_bounds_counts() -> Option<[u64; 3]> {
+    const_root_host_bounds_asked()
+        .then(|| CONST_ROOT_BOUNDS_MADE.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)))
+}
+
+/// `LARP_STATIC_VIEWS`: translations this process made with a descriptor table of their own,
+/// and the views of those tables (each lowering that stood, `lower/roots.rs`).
+pub(crate) static STATIC_VIEWS_MADE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// [`STATIC_VIEWS_MADE`]: the translations and their views, since the start.
+pub fn static_views_made() -> [u64; 2] {
+    STATIC_VIEWS_MADE.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// A view a program reads through its own descriptor table (`LARP_STATIC_VIEWS`,
+/// [`HostShader::static_views`]): `t<reg>` (or `u<reg>`) in [`STATIC_VIEW_SPACE`], the
+/// descriptor of entry `entry` of the view table at root parameter `table`, as the table's list
+/// names it at the bind. The table's SRVs come first (`t0..`), then its UAVs (`u0..`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StaticView {
+    /// Its register: `t<reg>`, or `u<reg>` for a UAV.
+    pub reg: u8,
+    /// The view table's root parameter.
+    pub table: u8,
+    /// The view's entry in the table (32 bytes each).
+    pub entry: u32,
+    pub uav: bool,
+    /// The DXIL resource kind (1 1D, 2 2D, 4 3D, 5 cube, 6 1D array, 7 2D array, 10 typed
+    /// buffer).
+    pub shape: u8,
+    /// The DXIL component type of its elements (4 i32, 5 u32, 9 f32) and their count (1..=4).
+    pub component: u8,
+    pub count: u8,
+}
+
+impl StaticView {
+    /// Its place in the stage's table: SRVs from 0, UAVs after the `srvs` SRVs.
+    pub fn place(&self, srvs: u32) -> u32 {
+        if self.uav { srvs + u32::from(self.reg) } else { u32::from(self.reg) }
+    }
+}
+
+/// The SRVs of `views` (a stage's [`HostShader::static_views`]): the place of its first UAV.
+pub fn static_srvs(views: &[StaticView]) -> u32 {
+    views.iter().filter(|v| !v.uav).map(|v| u32::from(v.reg) + 1).max().unwrap_or(0)
+}
+
+#[cfg(test)]
+thread_local! {
     pub(crate) static TEST_LANE_PAIRS_LDS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
@@ -888,6 +1148,35 @@ pub fn lane_pairs_lds() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| dilih_core::switch::on("LARP_LANE_PAIRS_LDS"))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_WAVE64_LEAN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_WAVE64_LEAN` (on unless `=0`, since 1.5 RC11; read once): console wave64 compute programs run as lane
+/// pairs ([`lane_pairs`]) leave out the group-shared memory fences before their LDS accesses
+/// where no access lies since the last group barrier, or every access since the last barrier or
+/// fence kept runs in one and the same lane of each console wave; and a first-lane read whose
+/// EXEC is one such lane at most reads that lane (`lower/lean.rs`). No program changes form.
+/// Exact. Part of the translation: in [`crate::SWITCHES`], so the shader cache keys on it.
+pub fn wave64_lean() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_WAVE64_LEAN.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| dilih_core::switch::on("LARP_WAVE64_LEAN"))
+}
+
+/// `LARP_WAVE64_LEAN`'s counts over this process's translations taken as lane pairs: programs
+/// it changed, fences left out, first-lane reads made one lane's.
+static LEAN_COUNTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// [`LEAN_COUNTS`], `None` with the switch off.
+pub fn wave64_lean_counts() -> Option<[u64; 3]> {
+    wave64_lean().then(|| LEAN_COUNTS.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)))
 }
 
 /// `LARP_LEGACY_SWEEP=1` (off by default; read once): the clean-up pass
@@ -1025,6 +1314,9 @@ pub struct HostShader {
     /// host binds `b<table>` in [`TABLE_ROOT_SPACE`] at the table's list at each bind and sets
     /// the table's [`USER_TABLE_ROOT`] dword.
     pub table_roots: Vec<u8>,
+    /// `LARP_STATIC_VIEWS`: the views the program reads through its own descriptor table, by
+    /// register, SRVs first ([`StaticView`]). The host binds a table of them at each bind.
+    pub static_views: Vec<StaticView>,
 }
 
 /// A constant view at a fixed place of a descriptor table that a program reads through a root
@@ -1075,6 +1367,7 @@ pub struct UserData {
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    LOCAL_SHADOW_RETRY.set(None);
     let first = translate_for_host(container);
     // A host whose widest waves are 64 lanes (AMD RDNA) runs waves of 32 too: a program
     // that does not translate for 64 lanes is translated once more with the forms for 32
@@ -1204,6 +1497,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         lds_meetings: [0; 2],
         const_roots: Vec::new(),
         table_roots: Vec::new(),
+        static_views: Vec::new(),
     })
 }
 
@@ -1646,6 +1940,15 @@ thread_local! {
     /// that is not proven exact, so a wave-wide result (a tile's OR, sum or count) becomes two
     /// half-wave ones.
     static APPROXIMATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What `LARP_LOCAL_SHADOW_RETRY` did in the last [`translate`] on this thread: `Some(true)`
+    /// its program's retry loops served in one pass, `Some(false)` refused (the rule's form as
+    /// without the switch), `None` not tried.
+    static LOCAL_SHADOW_RETRY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// See [`LOCAL_SHADOW_RETRY`]: read right after [`translate`] on the same thread.
+pub fn last_local_shadow_retry() -> Option<bool> {
+    LOCAL_SHADOW_RETRY.get()
 }
 
 /// See [`APPROXIMATE`]: read right after [`translate`] on the same thread.
@@ -1667,6 +1970,7 @@ fn emit_forms(
     lower::take_live_quads();
     lower::coherent::reset();
     APPROXIMATE.set(false);
+    LOCAL_SHADOW_RETRY.set(None);
     // the rules of this one program, for every form of it tried below
     let _rules = by_hash::enter(by_hash::rules(c));
     let _hash = by_hash::enter_hash(by_hash::hash(c));
@@ -1845,6 +2149,18 @@ fn emit_forms(
         // around its cross-lane code are the whole wave's ([`widen`]), and the two host
         // waves exchange there.
         if by_hash::rule(c) == Some(by_hash::Rule::WaveWide) {
+            // `LARP_LOCAL_SHADOW_RETRY` ([`by_hash::local_shadow_retry_of`]): first with the
+            // register-index retry loops of exactly the compiler's form proven and served in one
+            // pass ([`resource::with_index_retries`]), taken only where every one of them is.
+            // An unproven loop would still need the first lane of the console wave, which the
+            // two host waves meet for on every pass; the form is then the rule's own as without
+            // the switch, never a mix in which the halves could count their passes differently.
+            if by_hash::local_shadow_retry_of(by_hash::current_hash())
+                && let Some((shader, _)) = wave_wide_one_pass(c, native, p)
+            {
+                by_hash::form_note(c, by_hash::Rule::WaveWide);
+                return Ok(shader);
+            }
             let again = widen(c, native, p, false);
             if done(&again) {
                 by_hash::form_note(c, by_hash::Rule::WaveWide);
@@ -2124,6 +2440,21 @@ fn widen(
     }
 }
 
+/// `LARP_LOCAL_SHADOW_RETRY`: [`widen`] (the rule's whole-wave form) with the register-index
+/// retry loops of exactly the compiler's form proven and served in one pass
+/// ([`resource::with_index_retries`]); `None` (refused) unless it translates for 32-lane waves
+/// and every such loop, at least one, is proven. Says which in [`LOCAL_SHADOW_RETRY`].
+fn wave_wide_one_pass(c: &Container, native: &NativeProgram, p: &ir::Program) -> Option<(HostShader, Option<u32>)> {
+    let (again, loops) = resource::with_index_retries(|| widen(c, native, p, false));
+    let served = matches!(&again, Ok((_, wave)) if *wave != Some(64)) && loops.all_proven();
+    LOCAL_SHADOW_RETRY.set(Some(served));
+    if !served {
+        lower::take_needs();
+        return None;
+    }
+    again.ok()
+}
+
 /// The bits of a corner's vertex index in a mesh primitive export. The hardware's export
 /// gives each corner ten bits: a 9-bit index and above it the corner's edge flag (bits 9,
 /// 19 and 29), which is no part of the index. `LARP_MESH_EDGE_FLAGS=1` reads it so;
@@ -2185,8 +2516,18 @@ fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<
     let io = io::raise(p, native)?;
     let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
     lower::take_needs();
+    lower::take_lean_counts();
     let r = lower::with_lane_pairs(|| emit_program(c, native, p, &st, &io, &res));
     lower::take_needs();
+    let [fences, reads] = lower::take_lean_counts();
+    if wave64_lean() && matches!(&r, Ok((_, wave)) if *wave != Some(64)) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if fences + reads > 0 {
+            LEAN_COUNTS[0].fetch_add(1, Relaxed);
+        }
+        LEAN_COUNTS[1].fetch_add(u64::from(fences), Relaxed);
+        LEAN_COUNTS[2].fetch_add(u64::from(reads), Relaxed);
+    }
     r
 }
 
@@ -2280,9 +2621,16 @@ fn emit_program(
         prims,
         mesh_stride,
     };
+    let composite = by_hash::composite_lean(c);
     let l = shader::with_rt_temporal_cap(by_hash::rt_temporal_blend_cap(c), by_hash::rt_spatial_filter_bypass(c), || {
-        lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))
+        lower::roots::with_composite(composite, || {
+            lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))
+        })
     })?;
+    lower::lampbyte::count(l.lamp_bytes);
+    if composite {
+        lower::roots::count_composite(l.const_roots.len());
+    }
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
@@ -2312,6 +2660,7 @@ fn emit_program(
         slot_views: l.slot_views,
         const_roots: l.const_roots,
         table_roots: l.table_roots,
+        static_views: l.static_views,
     };
     Ok((shader, wave_size))
 }

@@ -1303,7 +1303,13 @@ impl State {
         // wardrobe's tabs read the pad itself).
         let native = crate::native::enabled() && mnk::enabled();
         let keys_typed = typed.pressed() || (native && !keys.is_empty());
-        let typed = if native { PadState { buttons: mnk::menu_shoulders(), ..PadState::default() } } else { typed };
+        // And in photo mode its keys' triggers (the zoom; `mnk::photo_triggers`, #460).
+        let photo = mnk::photo_triggers();
+        let typed = if native {
+            PadState { buttons: mnk::menu_shoulders(), left_trigger: photo[0], right_trigger: photo[1], ..PadState::default() }
+        } else {
+            typed
+        };
         // A tap shorter than a title frame stays pressed until the title reads it (`taps`).
         let typed = self.taps.poll(typed, mnk::enabled(), now);
         // The input used last, for the button prompts (larp-frontier's rule): a host pad pressing
@@ -1329,7 +1335,8 @@ impl State {
         crate::native::set_pad_sticks([pad.left_x, pad.left_y, pad.right_x, pad.right_y]);
         // And the host pads' triggers, for the trigger entries whose second source the mouse
         // buttons took (`native_input::trigger_combo_source`; 1.3 RC4: R2 did not shoot).
-        crate::native::set_pad_triggers([pad.left_trigger, pad.right_trigger]);
+        // Photo mode's keys' triggers too (0 everywhere else).
+        crate::native::set_pad_triggers([pad.left_trigger.max(photo[0]), pad.right_trigger.max(photo[1])]);
         // And the title's pad buttons (the stand-in's too), for
         // the button entries whose second source an action's keys took (`native_input::button_combo_source`).
         crate::native::set_pad_buttons(given.buttons);

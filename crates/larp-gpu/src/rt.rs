@@ -1096,6 +1096,8 @@ pub(crate) fn near_fault(va: u64) -> String {
             all.len()
         ));
     }
+    // (which in-flight structure build's ranges hold it: #444)
+    text.push_str(&inflight::holding(va));
     text
 }
 

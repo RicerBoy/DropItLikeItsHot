@@ -79,6 +79,9 @@ pub(crate) struct Caps {
     pub(crate) wave_ops: bool,
     /// Typed unordered-access loads of the additional formats.
     pub(crate) typed_uav_loads: bool,
+    /// Native 16-bit shader operations (`D3D12_OPTIONS4.Native16BitShaderOpsSupported`), for
+    /// `LARP_F16_ALU_NATIVE` (`larp_shader::emit::set_host_native16`).
+    pub(crate) native16: bool,
 }
 
 impl Caps {
@@ -98,6 +101,7 @@ impl Caps {
             binding_tier3: true,
             wave_ops: true,
             typed_uav_loads: true,
+            native16: true,
         }
     }
 
@@ -192,6 +196,11 @@ impl Caps {
             D3D12_FEATURE_D3D12_OPTIONS3,
             D3D12_FEATURE_DATA_D3D12_OPTIONS3::default(),
         );
+        let o4 = ask(
+            device,
+            D3D12_FEATURE_D3D12_OPTIONS4,
+            D3D12_FEATURE_DATA_D3D12_OPTIONS4::default(),
+        );
         let o5 = ask(
             device,
             D3D12_FEATURE_D3D12_OPTIONS5,
@@ -221,6 +230,7 @@ impl Caps {
             binding_tier3: o.ResourceBindingTier.0 >= D3D12_RESOURCE_BINDING_TIER_3.0,
             wave_ops: o1.WaveOps.as_bool(),
             typed_uav_loads: o.TypedUAVLoadAdditionalFormats.as_bool(),
+            native16: o4.Native16BitShaderOpsSupported.as_bool(),
         }
     }
 

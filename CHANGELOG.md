@@ -2,6 +2,31 @@
 
 ## dilih-stable 1.5 (unreleased)
 
+### New in RC11
+
+- Photo mode's Save Photo no longer saves a black picture (#460): the photo is the picture on screen when the game
+  takes it, or the next one that is not black.
+- Speed improvements: several kinds of shaders do less work on the graphics card. The picture is unchanged. The first
+  start after the update prepares the shaders again, which takes a few minutes.
+- Some AMD cards stopping with "device removed" (#444): the crash report now also says whose memory the card faulted
+  in.
+- New test options in Settings > Advanced > Further switches, all off by default; please report what you see in the
+  issue named:
+  - `LARP_COPY_RETIRE=1` (#444): keeps memory the card may still be reading until it is done with it.
+  - `LARP_PHOTO_MODE_KEYS=1` (#460): in photo mode with keyboard and mouse, the left and right mouse buttons zoom and
+    holding Mouse4 while moving the mouse turns the angle. Other keys can be set in bindings.ini with `PhotoLT`,
+    `PhotoRT` and `PhotoAngle` lines (`none` for no key).
+  - `LARP_LAMP_BYTE_DECODE=1` (#236, #244, #275, #458): lamp shadows at night without the faint light in shadowed
+    patches. Try it with soft shadows above Low.
+  - `LARP_UI_PLANE_LOG=1` with `LARP_UI_PLANE=output` (#383): writes what the game draws on the interface into the
+    log, for the loading screens and the map cursor on ultrawide screens.
+  - `LARP_LOCAL_SHADOW_RETRY=1`: for long frames near lamps and headlights at night.
+  - `LARP_TRANSLATOR_DEMAND_PRIO=1` and `LARP_DSTORAGE_DECODE_CACHE=1`: for PCs where the processor is the limit.
+  - `LARP_SPREAD_SERIAL=1`: another shader speed test.
+- The speed changes of this release can each be turned off for a test: `LARP_STATIC_VIEWS=0`,
+  `LARP_LIST_WORDS_EARLY=0`, `LARP_WAVE64_LEAN=0`, `LARP_CONST_ROOT_HOST_BOUNDS=0`, `LARP_COMPOSITE_LEAN=0` and
+  `LARP_LMB_BUDGET_AT_CLOSE=0`.
+
 ### New in RC10
 
 - Some AMD cards stopping with "device removed" when ray tracing is on (#444, #442): before the card builds its

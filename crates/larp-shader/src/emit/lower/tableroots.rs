@@ -38,7 +38,7 @@ pub(in crate::emit) fn without_table_roots<R>(f: impl FnOnce() -> R) -> R {
 /// The view table (root parameter) and entry a non-sampler descriptor load at `load`, dword
 /// `first`, reads, when the code fixes both: a load at a constant offset from a table's
 /// user-data dword, on an entry's first dword, not a waterfall loop's.
-fn fixed(x: &Parts, a: &Address, load: Site, first: u8) -> Option<(u8, u32)> {
+pub(super) fn fixed(x: &Parts, a: &Address, load: Site, first: u8) -> Option<(u8, u32)> {
     if a.dynamic.is_some() || x.res.waterfall.loads.contains(&load) {
         return None;
     }

@@ -666,6 +666,30 @@ the narrowing of a two-test guard to its one finite factor (`narrow_single_finit
 `crates/larp-shader/src/emit/bitcode/opt/flm3.rs`, which names vodka's depth-3 finite reading as its origin; here
 `class_test_cone` and `narrow_fast_guards` in `crates/larp-shader/src/emit/bitcode/opt/lmb/flm3.rs`, on our own
 `LARP_FAST_FP` reading.
+Branch `rework/static-views-rc9`, from the same read of larp-more-better v0.8.1 (its authors, the larp-more-better
+maintainers; GPL-3.0-or-later), off by default: `LARP_STATIC_VIEWS`, after its static view promotion: a heavy compute
+or full-screen pixel program's views at fixed table entries read through a one-dword descriptor table of its own in
+place of the bindless path, with its gates (compute: 700 instructions and 12 views; pixel: at most 3 interpolated
+inputs, 250 instructions and 8 views) and its idea of a CPU-only copy of the staged views to copy descriptors from
+(`select_static_views` and `static_view_handle` of its `crates/larp-shader/src/emit/lower.rs` and `emit/shader.rs`,
+`resolve_static_views` of its `crates/larp-gpu/src/draw.rs`, `static_view_cpu` of its `descriptor/stage.rs`). Here
+`crates/larp-shader/src/emit/lower/staticviews.rs`, `Shader::static_view_handle` in `emit/shader.rs`,
+`crates/larp-gpu/src/staticviews.rs`, `crates/larp-gpu/src/draw/staticbind.rs` and the CPU copy of the heap's own
+slots in `crates/larp-gpu/src/descriptor/host.rs`; taking each view from the word the stage's list holds, which
+entries qualify, and the refusals are ours.
+Branch `rework/wave64-lean`, from the same read of larp-more-better v0.8.1 (its authors, the larp-more-better
+maintainers; GPL-3.0-or-later), off by default: `LARP_WAVE64_LEAN`, after its Wave C passes (`LARP_WAVEC_BARRIERS`,
+`crates/larp-shader/src/emit/bitcode/opt/wavec_barriers.rs`): the ideas that LDS accesses made by a single thread
+(a test of the thread's number against a constant) need no group-shared memory ordering among themselves
+(`eliminate_redundant_tgsm_barriers`, its single-thread regions), and that a first-lane read whose lanes are such a
+thread alone needs no exchange (`elide_single_thread_first_reads`). No code of theirs: here the fences our lane
+pairs put before LDS accesses are left out by a lane-alone analysis of the console program's EXEC guards, and the
+read takes the lone lane, or lane 0 with no lane in EXEC (`crates/larp-shader/src/emit/lower/lean.rs`).
+Branch `rework/lmb-small`, from the same read of larp-more-better v0.8.1 (its authors, the larp-more-better
+maintainers; GPL-3.0-or-later), on by default since 1.5 RC11: `LARP_LMB_BUDGET_AT_CLOSE`, its `LARP_BUDGET_ZERO_AT_CLOSE`: the
+indirect budget in card memory zeroed at a list's close and not before the next recording's first clamp
+(`bubbles.rs`, `card_budget_out` and `budget` of its `crates/larp-gpu/src/host.rs`), here in `HostList::budget`,
+`card_budget_out` and `card_budget_sent` of `crates/larp-gpu/src/host.rs`.
 The plain twin and the live arm (`LARP_LMB_PASSES_LIVE`, `crates/larp-gpu/src/lmbpasses.rs`) are ours. larp-more-better's
 own README credits upstream larp, Marvisak/VIctory, larpcity/larp, cuddlyblanket/larp-frontier, LarpCeption, sov87,
 dasidk/bandaid, RicerBoy/DropItLikeItsHot and fxceless/bbc-mods.
@@ -1415,3 +1439,18 @@ allocator's C++ shim.
 For #442 and #444, `LARP_GLC_COHERENT` (`crates/larp-shader/src/emit/lower/coherent.rs`, written here from the GFX10
 cache bits our decoder reads): Triple-J vcrpj3v3 0def844 / vcrpj3v2 63970a2, 12a23d5 (idea: globallycoherent for
 glc/dlc views).
+
+For 1.5, from pull request #459 by IBKR-BouncyBot (RicerBoy/DropItLikeItsHot, closed, not merged): the idea of
+`LARP_LOCAL_SHADOW_RETRY`, serving the local shadow classifier's register-index retry loops in one pass on hosts of
+32-lane waves with the existing register waterfall proof (`LARP_MOVREL_WATERFALL`, Darner de329bf by cafe, credited
+above) on the classifier's whole-wave rule (larpcity/larp PR #2941 by BenjaminEmag, credited above); the retry guard
+idea that PR adapted from fixafail/Legend commit a3be0e2 by Legend[FAC] (FiXaFAiL), GPL-3.0-or-later. Written here
+from our code: the loop form check (`crates/larp-shader/src/resource.rs` `index_retry_loop`, `with_index_retries`),
+the all-proven-or-none rule, the cache key, the `acted:` line and the tests (`emit/lsretry_tests.rs`) are ours.
+
+For 1.5, from pull request #452 by IBKR-BouncyBot (RicerBoy/DropItLikeItsHot, closed, not merged): the idea of
+`LARP_LAMP_BYTE_DECODE`, that the tiled lighting's read of the lamp shadow atlas byte takes the visibility from the
+byte's six high bits, `(byte >> 2) / 63`, so the two low history bits our atlas writers store there are not read as
+light. No code of that PR is taken: the matcher of the read, the lowering, the cache key, the `acted:` line and the
+tests (`crates/larp-shader/src/emit/lower/lampbyte.rs`) are ours, checked against our own atlas writers
+(`emit/by_hash/shadow_atlas.rs`, `emit/by_hash/lamp_shadow.rs`).

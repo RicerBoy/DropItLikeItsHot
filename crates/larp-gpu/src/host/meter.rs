@@ -398,7 +398,9 @@ impl Meter {
             crate::rt::log_switches(frames5);
             crate::queue::submit_line::log(frames5);
             crate::hangguard::line(frames5);
+            crate::acted::line();
             crate::submitahead::line(frames5);
+            crate::staticviews::line(); // `LARP_STATIC_VIEWS` (off: one load; its line every 30 s)
             crate::viewpass::catch_up_line(frames5);
             {
                 let why = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / frames5);

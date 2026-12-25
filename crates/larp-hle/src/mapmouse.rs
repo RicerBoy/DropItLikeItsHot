@@ -369,8 +369,32 @@ unsafe extern "C" fn map_unbind_or_dtor_entered(regs: *mut Regs) {
     }
 }
 
+/// With a UI plane of the output's shape (`LARP_UI_PLANE=output`, #383, where the map's
+/// cursor shows off the place the map selects): where the title itself centres its cursor
+/// (`at`, the call's `[f32; 2]` before the mouse's is put there), once for each place, up to 8
+/// lines.
+///
+/// # Safety
+/// `at` is the call's cursor buffer, or 0.
+pub(crate) unsafe fn log_title_centre(at: u64) {
+    static SEEN: Mutex<Vec<[i32; 2]>> = Mutex::new(Vec::new());
+    if larp_core::ui_plane::chosen().is_none() || !ptr_ok(at) {
+        return;
+    }
+    // SAFETY: the caller's.
+    let [x, y] = unsafe { (at as *const [f32; 2]).read_unaligned() };
+    let place = [(x * 1000.0) as i32, (y * 1000.0) as i32];
+    let mut seen = lock(&SEEN);
+    if seen.len() < 8 && !seen.contains(&place) {
+        seen.push(place);
+        tracing::info!(x, y, "ui plane: the title centres the map's cursor here (a share of the plane; the map selects at 0.5, 0.5)");
+    }
+}
+
 /// Before the title centres the map's cursor: put it where the mouse is.
 unsafe extern "C" fn map_center_cursor_before(regs: *mut Regs) {
+    // SAFETY: `callhook`'s saved volatile registers; `rdx` the call's cursor buffer.
+    unsafe { log_title_centre((*regs).rdx) };
     if crate::settings::is_open() || !CURSOR_ACTIVE.load(Ordering::Relaxed) {
         return;
     }

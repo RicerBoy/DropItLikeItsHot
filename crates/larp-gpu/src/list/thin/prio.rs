@@ -16,6 +16,9 @@
 //!   GPL-3.0-or-later), written anew for this tree's threads.
 //! - `normal`: always normal priority, never raised (an arm to compare).
 //!
+//! With `LARP_TRANSLATOR_DEMAND_PRIO` on, `demand` acts as `normal` and
+//! [`super::demand`] raises the threads instead.
+//!
 //! The raise and the return to normal are made under the slot's lock, so a
 //! thread that finishes its recording while a waiter raises it cannot be
 //! left raised: whichever comes second sees what the first did.
@@ -51,7 +54,16 @@ pub(super) fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
         let asked = dilih_core::env::var("LARP_THIN_PRIORITY").ok();
-        let mode = mode_from(asked.as_deref());
+        let mut mode = mode_from(asked.as_deref());
+        // (`LARP_TRANSLATOR_DEMAND_PRIO` raises the threads its own way (`super::demand`):
+        // with it on, `demand` keeps the threads at normal and never raises them.)
+        if mode == Mode::Demand && crate::cpuports::translator_demand_prio() {
+            tracing::info!(
+                "deferred lists: LARP_THIN_PRIORITY=demand acts as normal; LARP_TRANSLATOR_DEMAND_PRIO raises the \
+                 translating threads"
+            );
+            mode = Mode::Normal;
+        }
         // (Another word is warned of at the start by the switch registry.)
         match mode {
             Mode::Off => {}

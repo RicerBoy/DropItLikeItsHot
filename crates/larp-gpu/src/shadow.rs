@@ -1707,7 +1707,30 @@ impl Drop for Shadow {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
             }
         }
+        // (#444: a structure build still reading the copy is counted; `LARP_COPY_RETIRE=1` keeps
+        // its buffer until the submissions running now are done)
+        crate::rt::inflight::copy_released(self.gpu, self.len, self.uploaded.is_some());
+        if copy_retire() && !slab_card {
+            crate::host::retire(self.buffer.clone());
+        }
     }
+}
+
+/// `LARP_COPY_RETIRE` (off by default; issue #444): a copy of title memory that is let go keeps
+/// its card buffer until the submissions running then are done, instead of releasing it at once.
+/// Read once, said once when on.
+pub(crate) fn copy_retire() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = dilih_core::switch::on("LARP_COPY_RETIRE");
+        if on {
+            tracing::warn!(
+                "LARP_COPY_RETIRE=1: copies of title memory that are let go keep their card buffer until the submissions \
+                 running then are done (#444)"
+            );
+        }
+        on
+    })
 }
 
 /// The 64 KiB pieces, cut at multiples of 64 KiB of title memory, that

@@ -94,7 +94,7 @@ impl Module {
         }
     }
 
-    fn is_uav_handle(&self, h: V) -> bool {
+    pub(super) fn is_uav_handle(&self, h: V) -> bool {
         // Conservative: if annotation is missing, assume it could be a UAV.
         self.handle_annotation(h)
             .is_none_or(|(kind, _)| kind & 0x1000 != 0)
@@ -119,7 +119,7 @@ impl Module {
         None
     }
 
-    fn is_lds_ptr(&self, ptr: V) -> bool {
+    pub(super) fn is_lds_ptr(&self, ptr: V) -> bool {
         self.base_global(ptr).is_some_and(|g| {
             let gl = &self.globals[g as usize];
             gl.space == 3 && gl.init.is_none()
@@ -416,7 +416,7 @@ impl Module {
     }
 
     /// Conservative uniformity analysis for SSA values and basic blocks.
-    fn uniformity(&self, tree: &Tree, ctx: &OptContext) -> Uniformity {
+    pub(super) fn uniformity(&self, tree: &Tree, ctx: &OptContext) -> Uniformity {
         let n_blocks = self.blocks.len();
         let n_insts = self.insts.len();
         let reached = self.reached();
@@ -2850,10 +2850,13 @@ struct NaturalLoop {
     preheader: Option<usize>,
 }
 
-struct Uniformity {
-    val_group: Vec<bool>,
+pub(super) struct Uniformity {
+    /// Per instruction: whether every thread of the group has the same value.
+    pub(super) val_group: Vec<bool>,
     val_wave: Vec<bool>,
-    block_div_group: Vec<bool>,
+    /// Per block: whether only some threads of the group may run it (it lies in the region of
+    /// a branch the group may take apart).
+    pub(super) block_div_group: Vec<bool>,
     #[allow(dead_code)]
     block_div_wave: Vec<bool>,
     block_ever_div_group: Vec<bool>,

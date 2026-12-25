@@ -914,6 +914,30 @@ pub fn menu_or_paused() -> Option<&'static str> {
     None
 }
 
+/// The title's screen for photo mode's detection (`crate::photomode`): the map,
+/// the frontend or no player yet; the pause menu; another menu or pause screen;
+/// play. Without the look hook, play.
+pub(crate) fn photo_screen() -> crate::photomode::Screen {
+    use crate::photomode::Screen;
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return Screen::World;
+    }
+    if map_active() {
+        return Screen::Away;
+    }
+    // SAFETY: `BASE` is set only for the image of [`BUILD`].
+    unsafe {
+        if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0 || ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0 {
+            return Screen::Away;
+        }
+        if hud_table(base).is_some_and(|(entries, count)| hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)) {
+            return Screen::PauseMenu;
+        }
+    }
+    if menu_or_paused().is_some() { Screen::OtherMenu } else { Screen::World }
+}
+
 // ---- The map and the menus (Darner's map and fwui hooks) ----
 
 const MAP_MGR: usize = 0x074f_c260;
@@ -1176,6 +1200,8 @@ unsafe extern "C" fn map_unbound(regs: *mut Regs) {
 /// The map re-centres its cursor (`call MAP_SET_CURSOR_NORM` at
 /// `0x142323392`): to the mouse's, while the mouse has the map.
 unsafe extern "C" fn map_center_cursor_before(regs: *mut Regs) {
+    // SAFETY: `callhook`'s saved registers; `rdx` the call's cursor buffer.
+    unsafe { crate::mapmouse::log_title_centre((*regs).rdx) };
     if ui_mode() != UiMode::Map || !mm::map_cursor_active() {
         return;
     }

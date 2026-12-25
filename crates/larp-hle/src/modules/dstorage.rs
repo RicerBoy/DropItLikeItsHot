@@ -36,6 +36,7 @@ use larp_gpu::mips::Destination;
 
 mod destinations;
 mod inflate; // LARP_INFLATE=fast: zlib streams by libdeflate
+mod ram; // LARP_DSTORAGE_DECODE_CACHE: decoded requests kept in memory
 mod readers; // LARP_DSTORAGE_READERS: a read handle per worker
 mod reads; // LARP_DSTORAGE_FILE_READS: archive reads at once
 mod same; // LARP_DSTORAGE_SAME: a repeat into a destination that holds it completes at once
@@ -1359,6 +1360,21 @@ fn compressed(
     size: usize,
     tables: Option<&'static Tables>,
 ) -> Result<(Served, bool), HRESULT> {
+    // (`LARP_DSTORAGE_DECODE_CACHE`) Kept in memory: copied from there,
+    // through the same destination path as a decode; else kept once written.
+    let ram = ram::slot(request, file_id(request));
+    if let Some(bytes) = ram.as_ref().and_then(|slot| slot.get(size)) {
+        let n = bytes.len();
+        stats::timed(Phase::Write, || {
+            into_destination(request, into, size, |out| {
+                out[..n].copy_from_slice(&bytes);
+                Ok(n)
+            })
+        })?;
+        // (Only bytes no recovery step made are kept: see `decoded`.)
+        return Ok((Served::Cached, false));
+    }
+    let ram = ram.as_ref();
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
     let wanted = store::wanted(request, file_id(request));
@@ -1370,7 +1386,13 @@ fn compressed(
         // guards (see the plain reads in `execute`).
         if store::direct() && !store::check() && loc.decoded_len() <= size && matches!(into, Some(Destination::Buffer(_))) {
             let read = stats::timed(Phase::Store, || {
-                into_destination(request, into, size, |out| found_in.fetch_into(loc, out).ok_or(INVALID_DATA))
+                into_destination(request, into, size, |out| {
+                    let n = found_in.fetch_into(loc, out).ok_or(INVALID_DATA)?;
+                    if let Some(slot) = ram {
+                        slot.put(&out[..n]);
+                    }
+                    Ok(n)
+                })
             });
             if read.is_ok() {
                 return Ok((Served::Stored, false));
@@ -1395,15 +1417,19 @@ fn compressed(
                     Ok(n)
                 })
             })?;
+            if let Some(slot) = ram {
+                slot.put(&bytes[..n]);
+            }
             return Ok((Served::Stored, false));
         }
     }
-    decoded(request, into, bc, size, tables, wanted)
+    decoded(request, into, bc, size, tables, wanted, ram)
 }
 
 /// Inflates and/or unpacks a compressed request into its destination,
-/// handing the result to the store when it wants it (not when a zlib
-/// recovery step made it; whether one did is returned).
+/// handing the result to the store and to the cache in memory (`ram`) when
+/// they want it (neither when a zlib recovery step made it; whether one did
+/// is returned).
 fn decoded(
     request: &Request,
     into: Option<&Destination>,
@@ -1411,6 +1437,7 @@ fn decoded(
     size: usize,
     tables: Option<&'static Tables>,
     wanted: Option<store::Wanted<'_>>,
+    ram: Option<&ram::Slot<'_>>,
 ) -> Result<(Served, bool), HRESULT> {
     let options = request.options;
     let (source, mut recovered) = unpacked_source(request, bc)?;
@@ -1423,6 +1450,13 @@ fn decoded(
                 && !recovered
             {
                 kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
+            }
+            // (Bytes a recovery step made are never kept: a later request
+            // for the block reads and decodes the file again.)
+            if let Some(slot) = ram
+                && !recovered
+            {
+                slot.put(&out[..n]);
             }
             Ok(n)
         })
@@ -2318,6 +2352,80 @@ mod queue_tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// (`LARP_DSTORAGE_DECODE_CACHE`) A zlib request from a file run again is
+    /// served from memory and leaves its destination exactly as the decode
+    /// did (the stream's bytes, the rest untouched); a memory source, a file
+    /// the store cannot tell apart and a request that differs are decoded;
+    /// off, nothing is kept.
+    #[test]
+    fn a_repeat_from_memory_writes_what_the_decode_wrote() {
+        const LEN: usize = 5000;
+        const AT: usize = 24;
+        // A zlib stream of one stored block.
+        let data: Vec<u8> = (0..LEN).map(|i| (i * 13 + i / 97) as u8).collect();
+        let (a, b) = data.iter().fold((1u32, 0u32), |(a, b), &x| ((a + u32::from(x)) % 65521, (b + (a + u32::from(x)) % 65521) % 65521));
+        let mut stream = vec![0x78, 0x01, 0x01];
+        stream.extend_from_slice(&(LEN as u16).to_le_bytes());
+        stream.extend_from_slice(&(!(LEN as u16)).to_le_bytes());
+        stream.extend_from_slice(&data);
+        stream.extend_from_slice(&((b << 16) | a).to_be_bytes());
+        let path = std::env::temp_dir().join(format!("larp-dstorage-ram-{}.bin", std::process::id()));
+        let mut bytes = vec![0x55u8; AT];
+        bytes.extend_from_slice(&stream);
+        std::fs::write(&path, &bytes).unwrap();
+        let open = |known: bool| {
+            let file = std::fs::File::open(&path).unwrap();
+            let readers = readers::Readers::of(&file);
+            let id = if known { store::FileId::of("ram-test.bin", &file) } else { None };
+            assert_eq!(id.is_some(), known);
+            Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, readers, id, path: "ram-test.bin".into() })
+        };
+        let (file, unknown) = (open(true), open(false));
+        // The destination is larger than the stream's bytes: what lies past them stays.
+        let run = |request: Request| {
+            let mut out = vec![0xAAu8; LEN + 100];
+            let request = Request { destination: out.as_mut_ptr().cast(), destination_size: out.len() as u32, ..request };
+            let served = execute(&request, Some(&Destination::Title)).unwrap_or(Served::Failed);
+            (served, out)
+        };
+        let from_file = Request { source: file.cast_const(), offset: AT as u64, ..test_req(stream.len() as u32, ZLIB) };
+        let mut fresh = vec![0xAAu8; LEN + 100];
+        fresh[..LEN].copy_from_slice(&data);
+
+        // Off: decoded each time.
+        for _ in 0..2 {
+            let (served, out) = run(from_file);
+            assert!(matches!(served, Served::Decoded));
+            assert_eq!(out, fresh);
+        }
+        ram::for_test(Some(8 << 20));
+        let (served, out) = run(from_file);
+        assert!(matches!(served, Served::Decoded), "the first is decoded and kept");
+        assert_eq!(out, fresh);
+        for _ in 0..3 {
+            let (served, out) = run(from_file);
+            assert!(matches!(served, Served::Cached));
+            assert_eq!(out, fresh, "a hit leaves what the decode left");
+        }
+        assert_eq!(ram::hits_for_test(), 3);
+        // The same bytes from memory, and from a file with no identity: never from the cache.
+        let from_memory = Request { source: stream.as_ptr().cast(), ..test_req(stream.len() as u32, ZLIB | MEMORY_SOURCE) };
+        let from_unknown = Request { source: unknown.cast_const(), ..from_file };
+        for request in [from_memory, from_memory, from_unknown, from_unknown] {
+            let (served, out) = run(request);
+            assert!(matches!(served, Served::Decoded));
+            assert_eq!(out, fresh);
+        }
+        // Another source range of the same file is another request: it fails as it does decoded.
+        let (served, _) = run(Request { offset: AT as u64 + 1, ..from_file });
+        assert!(matches!(served, Served::Failed));
+        assert_eq!(ram::hits_for_test(), 3);
+        ram::for_test(None);
+        release(file.cast::<Instance<File>>());
+        release(unknown.cast::<Instance<File>>());
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// File reads from many threads through the real workers, woken one per
     /// read, with a staging buffer that holds two of them: most starts are
     /// refused for staging (and pass the head-of-line bypass), and every
@@ -2501,6 +2609,60 @@ mod queue_tests {
         assert_eq!(fresh_source(&request).as_deref(), Some(&stream[..]));
         assert!(matches!(execute(&request, Some(&Destination::Title)), Ok(Served::Decoded)));
         assert_eq!(out, raw);
+        release(file);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// (`LARP_DSTORAGE_DECODE_CACHE`) A request a zlib recovery step made
+    /// (a damaged stream, RC8's path) is never kept in memory: run again it
+    /// is read and decoded again, never served the recovered bytes; a sound
+    /// request from the same file is kept and served.
+    #[test]
+    fn recovered_bytes_are_never_kept_in_memory() {
+        let raw: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8 ^ (i / 300) as u8).collect();
+        let sound = zlib(&raw);
+        let mut damaged = sound.clone();
+        *damaged.last_mut().unwrap() ^= 4;
+        let path = std::env::temp_dir().join(format!("larp-dstorage-ram-damaged-{}.bin", std::process::id()));
+        let mut bytes = damaged.clone();
+        let at = bytes.len();
+        bytes.extend_from_slice(&sound);
+        std::fs::write(&path, &bytes).unwrap();
+        let handle = std::fs::File::open(&path).unwrap();
+        let readers = readers::Readers::of(&handle);
+        let id = store::FileId::of("ram-damaged.bin", &handle);
+        assert!(id.is_some());
+        let file: *mut Instance<File> = Instance::create(
+            Object::new("dstorage file", &FILE_VTABLE),
+            File { file: handle, readers, id, path: "ram-damaged.bin".into() },
+        )
+        .cast();
+        let run = |offset: usize, len: usize| {
+            let mut out = vec![0xAAu8; 5000];
+            let request = Request {
+                destination: out.as_mut_ptr().cast(),
+                destination_size: 5000,
+                source: file.cast_const().cast(),
+                offset: offset as u64,
+                ..test_req(len as u32, ZLIB)
+            };
+            (execute(&request, Some(&Destination::Title)).unwrap_or(Served::Failed), out)
+        };
+        ram::for_test(Some(8 << 20));
+        for _ in 0..3 {
+            let (served, out) = run(0, damaged.len());
+            assert!(matches!(served, Served::Decoded), "recovered, decoded each time");
+            assert_eq!(out, raw);
+        }
+        assert_eq!(ram::hits_for_test(), 0, "nothing a recovery made is served from memory");
+        let (served, out) = run(at, sound.len());
+        assert!(matches!(served, Served::Decoded));
+        assert_eq!(out, raw);
+        let (served, out) = run(at, sound.len());
+        assert!(matches!(served, Served::Cached), "a sound request is kept");
+        assert_eq!(out, raw);
+        assert_eq!(ram::hits_for_test(), 1);
+        ram::for_test(None);
         release(file);
         let _ = std::fs::remove_file(&path);
     }

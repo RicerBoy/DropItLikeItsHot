@@ -19,6 +19,19 @@
 //! says 0 rows to skip and 4096 to read. A row at or past the readable rows reads 0, as the raw
 //! view the program reads otherwise reads 0 past its bytes, and the row the card loads is held
 //! to the last readable one, so no load reaches past memory the host said is there.
+//!
+//! `LARP_CONST_ROOT_HOST_BOUNDS` ([`crate::emit::const_root_host_bounds`]) moves that bound to
+//! the host: the row is read at the rows to skip plus its own, with no clamp, compare or select.
+//! The host binds this form only where the view's readable rows cover every row the program
+//! reads (`ConstRoot::max_bytes`), so each row it reads is one the bounded form reads unclamped
+//! and keeps; elsewhere it runs the bounded form (`larp-gpu` `constroots.rs`).
+//!
+//! `LARP_COMPOSITE_LEAN` (on by default since 1.5 RC11) does the same for the title's final composite pixel
+//! programs (`by_hash::composite_lean`, the full-screen pass that tone maps and grades the
+//! picture), up to [`COMPOSITE_ROOTS_MAX`] views, within a graphics stage's 32 root dwords:
+//! their constant view's loads become constant buffer loads in place of raw loads through the
+//! heap view with an address clamp each. Always in the bounded form above (a draw has no bounded
+//! twin to fall back to), so each dword is the one the raw view gives, 0 past the view's rows.
 
 #[allow(clippy::wildcard_imports)]
 use super::*;
@@ -29,6 +42,61 @@ thread_local! {
     /// How many views [`select`] may take, set by [`lower_with_roots`] (whose retry under the
     /// root signature's budget lowers it); `None`: none (a lowering outside it).
     pub(super) static CONST_ROOTS_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// `LARP_COMPOSITE_LEAN`: whether the program lowered is one of the title's final composite
+    /// pixel programs the switch takes (`by_hash::composite_lean`, set by [`with_composite`]).
+    static COMPOSITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The most constant views a composite pixel program reads through root constant buffers
+/// (`LARP_COMPOSITE_LEAN`; the composites read one).
+pub(super) const COMPOSITE_ROOTS_MAX: usize = 4;
+
+/// Runs `f` with the program lowered taken as a final composite (`on`) for `LARP_COMPOSITE_LEAN`
+/// ([`stage_cap`]): a pixel program then reads its constant views through root constant buffers
+/// as a compute program does, in the bounded form ([`unbounded`]).
+pub(crate) fn with_composite<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let was = COMPOSITE.replace(on);
+    let r = f();
+    COMPOSITE.set(was);
+    r
+}
+
+/// `LARP_COMPOSITE_LEAN`: this process's composite translations that read constant views through
+/// root constant buffers, and those views.
+static COMPOSITE_MADE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// [`COMPOSITE_MADE`], as `[programs, views]`.
+pub(crate) fn composite_counts() -> [u64; 2] {
+    COMPOSITE_MADE.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Counts one composite translation that reads `views` constant views through root constant
+/// buffers (none: not counted).
+pub(crate) fn count_composite(views: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if views > 0 {
+        COMPOSITE_MADE[0].fetch_add(1, Relaxed);
+        COMPOSITE_MADE[1].fetch_add(views as u64, Relaxed);
+    }
+}
+
+/// The most views a program of `stage` may read through root constant buffers: compute
+/// [`CONST_ROOTS_MAX`] with `LARP_CS_CONST_ROOTS` on; a pixel program [`COMPOSITE_ROOTS_MAX`]
+/// where it is a composite `LARP_COMPOSITE_LEAN` takes ([`with_composite`]); else none.
+pub(super) fn stage_cap(stage: HwStage) -> usize {
+    match stage {
+        HwStage::Cs if crate::emit::cs_const_roots() => CONST_ROOTS_MAX,
+        HwStage::Ps if COMPOSITE.get() => COMPOSITE_ROOTS_MAX,
+        _ => 0,
+    }
+}
+
+/// Whether a program of `stage` reads its root constant buffers with no bound of its own
+/// (`LARP_CONST_ROOT_HOST_BOUNDS`): compute only. The host checks the view at each dispatch and
+/// runs a compute program's bounded twin for a short one; a draw has no such twin, so a pixel
+/// program always keeps its bound (a row past the view reads 0, as its raw view does).
+fn unbounded(stage: HwStage) -> bool {
+    stage == HwStage::Cs && crate::emit::const_root_host_bounds()
 }
 
 /// The table entry (root parameter of the table, entry) a descriptor `src` is loaded from, when
@@ -63,12 +131,14 @@ pub(super) fn fixed_entry(x: &Parts, scalar: &HashMap<Site, Address>, src: &Sour
     Some((rp.slot, total / 32))
 }
 
-/// The constant views of a compute program read through root constant buffers: at most `cap`,
+/// The constant views of a compute program (or a composite pixel program, `LARP_COMPOSITE_LEAN`)
+/// read through root constant buffers: at most `cap` and the stage's own cap ([`stage_cap`]),
 /// those with the most scalar loads first (then the most dwords, then by place), each with the
-/// end of the bytes its loads at fixed offsets reach. None but in compute, and none with the
-/// switch off.
+/// end of the bytes its loads at fixed offsets reach. None in other programs, and none with the
+/// stage's switch off.
 pub(super) fn select(x: &Parts, cap: usize) -> Vec<ConstRoot> {
-    if x.native.stage != HwStage::Cs || cap == 0 || !crate::emit::cs_const_roots() {
+    let cap = cap.min(stage_cap(x.native.stage));
+    if cap == 0 {
         return Vec::new();
     }
     let scalar: HashMap<Site, Address> = x.res.scalar.iter().copied().collect();
@@ -126,7 +196,7 @@ pub(super) fn select(x: &Parts, cap: usize) -> Vec<ConstRoot> {
     ranked.sort_by(|a, b| b.1.sites.cmp(&a.1.sites).then(b.1.dwords.cmp(&a.1.dwords)).then(a.0.cmp(&b.0)));
     ranked
         .into_iter()
-        .take(cap.min(CONST_ROOTS_MAX))
+        .take(cap)
         .enumerate()
         .map(|(reg, ((table, entry), s))| ConstRoot { table, entry, reg: reg as u8, max_bytes: s.end })
         .collect()
@@ -148,6 +218,12 @@ impl Lower<'_> {
         let e = self.s.entry;
         let (k15, k4, k_rows, k1) = (self.s.m.i32(15), self.s.m.i32(4), self.s.m.i32(0x1fff), self.s.m.i32(1));
         let skip = self.s.m.bin(e, Bin::And, word, k15);
+        if unbounded(self.x.native.stage) {
+            // (no bound in the program: the rows to skip are all it reads of the dword)
+            let found = (h, skip, skip, skip);
+            self.const_root_vals.insert(reg, found);
+            return found;
+        }
         let rows = self.s.m.bin(e, Bin::LShr, word, k4);
         let rows = self.s.m.bin(e, Bin::And, rows, k_rows);
         let end = self.s.m.bin(e, Bin::Add, skip, rows);
@@ -176,6 +252,7 @@ impl Lower<'_> {
         }
         self.note_constants(src, Some(base + 4 * count));
         let (h, skip, last, rows) = self.const_root(root.reg);
+        let unbounded = unbounded(self.x.native.stage);
         let c = self.cur;
         let i32t = self.s.t.i32;
         let zero = self.s.m.i32(0);
@@ -188,15 +265,28 @@ impl Lower<'_> {
                 None => {
                     let n = self.s.m.i32(row);
                     let at = self.s.m.bin(c, Bin::Add, skip, n);
-                    let at = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[at, last]);
+                    let (at, ok) = if unbounded {
+                        // `LARP_CONST_ROOT_HOST_BOUNDS`: the host binds this form only where
+                        // the view's readable rows cover `max_bytes`, so `row < rows` and
+                        // `skip + row <= last` hold: the clamp and the compare give `at` and true.
+                        self.changed[2] += 1;
+                        (at, zero)
+                    } else {
+                        let at = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[at, last]);
+                        (at, self.s.m.cmp(c, pred::IULT, n, rows))
+                    };
                     let r = self.s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[h, at]);
-                    let ok = self.s.m.cmp(c, pred::IULT, n, rows);
                     loaded.insert(row, (r, ok));
                     (r, ok)
                 }
             };
             let x = self.s.m.extract(c, r, (byte >> 2) & 3);
-            let x = self.s.m.select(c, ok, x, zero);
+            let x = if unbounded {
+                self.changed[3] += 1;
+                x
+            } else {
+                self.s.m.select(c, ok, x, zero)
+            };
             self.write(inst, Reg::S(code + k as u8), x, None);
         }
         true
@@ -210,32 +300,61 @@ impl Lower<'_> {
     }
 }
 
+/// `LARP_F16_ALU_NATIVE`'s and `LARP_CONST_ROOT_HOST_BOUNDS`' counts of the lowering that stands
+/// ([`Lowered::changed`], [`super::lower`]) added to the process's ([`crate::emit::F16_ALU_MADE`],
+/// [`crate::emit::CONST_ROOT_BOUNDS_MADE`]).
+pub(super) fn count_changed(changed: &[u32; 4]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [native, left, rows, dwords] = changed.map(u64::from);
+    if native > 0 {
+        crate::emit::F16_ALU_MADE[0].fetch_add(1, Relaxed);
+    }
+    crate::emit::F16_ALU_MADE[1].fetch_add(native, Relaxed);
+    crate::emit::F16_ALU_MADE[2].fetch_add(left, Relaxed);
+    if rows > 0 {
+        crate::emit::CONST_ROOT_BOUNDS_MADE[0].fetch_add(1, Relaxed);
+    }
+    crate::emit::CONST_ROOT_BOUNDS_MADE[1].fetch_add(rows, Relaxed);
+    crate::emit::CONST_ROOT_BOUNDS_MADE[2].fetch_add(dwords, Relaxed);
+}
+
 /// [`lower_planned`] with the views [`select`] takes and the tables
 /// [`super::tableroots::select`] takes, as many as the root signature has room for beside what
 /// the program asks of it otherwise (two dwords each; the user-data dwords counted already):
 /// within 56 dwords for a compute program, which has the root signature to itself, 32 for a
 /// stage of a graphics pipeline, whose other stage takes 31 at most without them (all of the
-/// bench route's 27k translations). Tables give way first, then views.
+/// bench route's 27k translations). With `LARP_STATIC_VIEWS` the program's own descriptor table
+/// takes one dword more. Tables give way first, then views, then the program's own table.
 pub(super) fn lower_with_roots(parts: &Parts, plan: &dilih_abi::binding::BindingPlan) -> Result<Lowered, ShaderError> {
+    use super::staticviews::STATIC_VIEWS_ALLOWED;
     use super::tableroots::TABLE_ROOTS_CAP;
     use dilih_abi::binding::RootLayout;
     let budget = if parts.native.stage == HwStage::Cs { RootLayout::MAX_DWORDS - RootLayout::RESERVE_DWORDS } else { 32 };
-    let (mut views, mut tables) = (CONST_ROOTS_MAX, super::super::shader::TABLE_ROOTS_MAX);
+    let (mut views, mut tables, mut statics) = (CONST_ROOTS_MAX, super::super::shader::TABLE_ROOTS_MAX, true);
     loop {
         CONST_ROOTS_CAP.set(Some(views));
         TABLE_ROOTS_CAP.set(Some(tables));
+        STATIC_VIEWS_ALLOWED.set(statics);
         let lowered = lower_planned(parts, plan);
         CONST_ROOTS_CAP.set(None);
         TABLE_ROOTS_CAP.set(None);
+        STATIC_VIEWS_ALLOWED.set(false);
         let l = lowered?;
-        let (v, t) = (l.const_roots.len(), l.table_roots.len());
-        if v + t == 0 || words::root_layout(&l).cost() + 2 * (v + t) as u32 <= budget {
+        let (v, t, s) = (l.const_roots.len(), l.table_roots.len(), u32::from(!l.static_views.is_empty()));
+        if (v + t == 0 && s == 0) || words::root_layout(&l).cost() + 2 * (v + t) as u32 + s <= budget {
+            if s != 0 {
+                use std::sync::atomic::Ordering::Relaxed;
+                crate::emit::STATIC_VIEWS_MADE[0].fetch_add(1, Relaxed);
+                crate::emit::STATIC_VIEWS_MADE[1].fetch_add(l.static_views.len() as u64, Relaxed);
+            }
             return Ok(l);
         }
         if t > 0 {
             tables = t - 1;
-        } else {
+        } else if v > 0 {
             views = v - 1;
+        } else {
+            statics = false;
         }
     }
 }

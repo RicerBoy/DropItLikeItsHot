@@ -559,6 +559,11 @@ impl FileId {
             time: meta.last_write_time(),
         })
     }
+
+    /// Its path (lower case).
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
 }
 
 fn fnv(bytes: &[u8]) -> u64 {
@@ -585,7 +590,7 @@ impl Key {
         Key(key)
     }
 
-    fn hash(&self) -> u64 {
+    pub(crate) fn hash(&self) -> u64 {
         fnv(&self.0)
     }
 

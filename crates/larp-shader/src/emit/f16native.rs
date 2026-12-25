@@ -136,6 +136,81 @@ pub(crate) mod model {
         let r = if is_nan { nan } else { r };
         r | sign
     }
+
+    /// The half `h` as an f64 (exact).
+    pub fn half_to_f64(h: u16) -> f64 {
+        let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+        let (e, m) = (i32::from(h >> 10 & 0x1F), f64::from(h & 0x3FF));
+        sign * match e {
+            0 => m * 2f64.powi(-24),
+            31 if m == 0.0 => f64::INFINITY,
+            31 => f64::NAN,
+            _ => (1024.0 + m) * 2f64.powi(e - 25),
+        }
+    }
+
+    /// `x` rounded to a half as IEEE 754 does (to nearest even, half denormals kept, past the
+    /// largest half an infinity); a NaN gives 0x7E00 (with the sign).
+    pub fn f64_to_half(x: f64) -> u16 {
+        let sign = if x.is_sign_negative() { 0x8000 } else { 0 };
+        let a = x.abs();
+        if a.is_nan() {
+            return 0x7E00 | sign;
+        }
+        if a == f64::INFINITY {
+            return 0x7C00 | sign;
+        }
+        if a == 0.0 {
+            return sign;
+        }
+        // 2^e <= a < 2^(e + 1); the half's unit in the last place there is 2^q.
+        let e = ((a.to_bits() >> 52) as i32) - 1023;
+        let q = e.max(-14) - 10;
+        let r = (a * 2f64.powi(-q)).round_ties_even();
+        if r * 2f64.powi(q) >= 65536.0 {
+            return 0x7C00 | sign;
+        }
+        let r = r as u32;
+        if q == -24 {
+            // below the smallest normal half: the bits are the multiple of 2^-24 (1024 is 0x400)
+            return sign | r as u16;
+        }
+        let (r, e) = if r == 2048 { (1024, e + 1) } else { (r, e) };
+        if e > 15 {
+            return 0x7C00 | sign;
+        }
+        sign | ((e + 15) as u16) << 10 | (r - 1024) as u16
+    }
+
+    /// IEEE's half sum (`op` 0), difference (1) or product (2) of halves `a` and `b`: what a
+    /// native half operation gives (`LARP_F16_ALU_NATIVE`), from the exact result in f64 (two
+    /// halves' sum or product has at most 41 bits).
+    pub fn half_ieee(op: u8, a: u16, b: u16) -> u16 {
+        let (x, y) = (half_to_f64(a), half_to_f64(b));
+        f64_to_half(match op {
+            0 => x + y,
+            1 => x - y,
+            _ => x * y,
+        })
+    }
+
+    /// The emulation's result of the same operation: the halves widened to f32, the operation
+    /// in f32, the result narrowed to nearest even ([`emulated`]): the console's result, and
+    /// the translation's with `LARP_FAST_FP=0`.
+    pub fn half_emulated(op: u8, a: u16, b: u16) -> u16 {
+        let (x, y) = (half_to_f64(a) as f32, half_to_f64(b) as f32);
+        let r = match op {
+            0 => x + y,
+            1 => x - y,
+            _ => x * y,
+        };
+        emulated(r.to_bits(), false) as u16
+    }
+
+    /// Whether half `h` is a NaN.
+    pub fn half_nan(h: u16) -> bool {
+        h & 0x7C00 == 0x7C00 && h & 0x3FF != 0
+    }
 }
 
 #[cfg(test)]
@@ -343,5 +418,86 @@ mod tests {
                 assert_eq!(short(x, rtz, false), emulated(x, rtz), "x={x:#010x} rtz={rtz}");
             }
         }
+    }
+
+    /// `LARP_F16_ALU_NATIVE`'s claim, on the CPU: IEEE's half sum, difference and product (what
+    /// a native half operation gives) equal the emulation's (the operation in f32, narrowed to
+    /// nearest even) for every pair of halves that gives no NaN. Here every half against a
+    /// spread of others (the edges, denormals, ties); every pair behind `--ignored`.
+    #[test]
+    fn native_half_sums_differences_and_products_equal_the_emulation() {
+        let mut others: Vec<u16> = vec![
+            0, 0x8000, 1, 0x8001, 2, 0x3FF, 0x400, 0x401, 0x7FF, 0x3C00, 0xBC00, 0x3C01, 0x3BFF, 0x7BFF, 0xFBFF, 0x7C00,
+            0xFC00, 0x7E00, 0x0200, 0x1000, 0x2000, 0x5640, 0x6400, 0x7800, 0x7A00, 0x0001, 0x8200, 0x3555, 0xC248,
+        ];
+        let mut r = 0x9E37_79B9u32;
+        while others.len() < 96 {
+            r ^= r << 13;
+            r ^= r >> 17;
+            r ^= r << 5;
+            others.push(r as u16);
+        }
+        for a in 0..=u16::MAX {
+            for &b in &others {
+                for op in 0..3 {
+                    for (a, b) in [(a, b), (b, a)] {
+                        let want = super::model::half_ieee(op, a, b);
+                        if super::model::half_nan(want) {
+                            continue;
+                        }
+                        let got = super::model::half_emulated(op, a, b);
+                        assert_eq!(got, want, "op {op} of {a:#06x} and {b:#06x}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// [`native_half_sums_differences_and_products_equal_the_emulation`] for every pair.
+    /// `cargo test -p larp-shader --release every_pair_of_halves -- --ignored`
+    #[test]
+    #[ignore = "every pair of halves (2^32, three operations): minutes"]
+    fn every_pair_of_halves_sums_and_multiplies_as_the_emulation() {
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()) as u32;
+        let wrong = std::sync::atomic::AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for t in 0..threads {
+                let wrong = &wrong;
+                s.spawn(move || {
+                    let mut a = t;
+                    while a <= 0xFFFF {
+                        for b in 0..=u16::MAX {
+                            for op in 0..3 {
+                                let want = super::model::half_ieee(op, a as u16, b);
+                                if !super::model::half_nan(want) && super::model::half_emulated(op, a as u16, b) != want {
+                                    wrong.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        a += threads;
+                    }
+                });
+            }
+        });
+        assert_eq!(wrong.into_inner(), 0);
+    }
+
+    #[test]
+    fn the_half_reference_rounds_as_ieee() {
+        use super::model::{f64_to_half, half_to_f64};
+        for h in 0..=u16::MAX {
+            if !super::model::half_nan(h) {
+                assert_eq!(f64_to_half(half_to_f64(h)), h, "{h:#06x}");
+            }
+        }
+        // ties to even, the smallest denormal's half rounds to 0, the largest half's half-ulp
+        // rounds to infinity
+        assert_eq!(f64_to_half(1.0 + 2f64.powi(-11)), 0x3C00);
+        assert_eq!(f64_to_half(1.0 + 3.0 * 2f64.powi(-11)), 0x3C02);
+        assert_eq!(f64_to_half(2f64.powi(-25)), 0);
+        assert_eq!(f64_to_half(3.0 * 2f64.powi(-26)), 1);
+        assert_eq!(f64_to_half(65520.0), 0x7C00);
+        assert_eq!(f64_to_half(65519.0), 0x7BFF);
+        assert_eq!(f64_to_half(-0.0), 0x8000);
     }
 }

@@ -62,7 +62,44 @@ pub(crate) fn zeros() -> Option<(u64, u32)> {
         };
         Some((buffer, gpu))
     });
-    made.as_ref().map(|(_, gpu)| (*gpu, (WINDOW_ROWS as u32) << 4))
+    made.as_ref().map(|(_, gpu)| (*gpu, zeros_dword()))
+}
+
+/// The user-data dword of the zeros ([`zeros`]): no rows to skip, every row readable.
+fn zeros_dword() -> u32 {
+    (WINDOW_ROWS as u32) << 4
+}
+
+/// `LARP_CONST_ROOT_HOST_BOUNDS` (`larp_shader::emit::const_root_host_bounds`): whether a view
+/// bound with user-data dword `dword` ([`place`], [`zeros`]) is short of what a program whose
+/// reads of it end at byte `max_bytes` reads: the rows it may be read at do not reach the
+/// program's last row. Such a program, translated with no bound of its own, would read past
+/// them (the root constant buffer has no size), where its bounded form reads 0: the dispatch
+/// runs that form instead (`crate::draw`, `State::bind`).
+pub(crate) fn short(dword: u32, max_bytes: u32) -> bool {
+    let rows = dword >> 4 & 0x1fff;
+    rows < max_bytes.div_ceil(16)
+}
+
+/// `LARP_CONST_ROOT_HOST_BOUNDS`: dispatches whose root constant buffers were checked, those
+/// with a view short of what the program reads (run with its bounded form), and those refused
+/// (no bounded form could be made: the dispatch is dropped, said once), since the start.
+static BOUNDS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+/// One more dispatch checked ([`BOUNDS`]): `short`, and if so whether it was `refused`.
+pub(crate) fn count_bounds(short: bool, refused: bool) {
+    BOUNDS[0].fetch_add(1, Relaxed);
+    if short {
+        BOUNDS[1].fetch_add(1, Relaxed);
+    }
+    if refused {
+        BOUNDS[2].fetch_add(1, Relaxed);
+    }
+}
+
+/// [`BOUNDS`] since the start: checked, short, refused.
+pub(crate) fn bounds_counts() -> [u64; 3] {
+    BOUNDS.each_ref().map(|c| c.load(Relaxed))
 }
 
 /// Views bound at their bytes and at zeros since the start.
@@ -82,6 +119,20 @@ pub(crate) fn count(at_bytes: bool) {
     }
 }
 
+/// `LARP_COMPOSITE_LEAN`: a draw's views (a composite pixel program's) bound at their bytes and
+/// at zeros since the start.
+static DRAW_BOUND: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// One more view of a draw bound ([`DRAW_BOUND`]; `at_bytes`: at its bytes, else at zeros).
+pub(crate) fn count_draw(at_bytes: bool) {
+    DRAW_BOUND[usize::from(!at_bytes)].fetch_add(1, Relaxed);
+}
+
+/// [`DRAW_BOUND`] since the start: at their bytes, at zeros.
+pub(crate) fn draw_counts() -> [u64; 2] {
+    DRAW_BOUND.each_ref().map(|c| c.load(Relaxed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::place;
@@ -98,6 +149,25 @@ mod tests {
         assert_eq!(place(0x1_0004, 512, 512), None);
         assert_eq!(place(0, 512, 512), None);
         assert_eq!(place(0x1_0000, 8, 4096), None);
+    }
+
+    #[test]
+    fn a_view_is_short_where_its_rows_end_before_the_programs_last_row() {
+        use super::{short, zeros_dword};
+        // 32 readable rows: 512 bytes are covered, 513 are not
+        let (_, dword) = place(0x1_0000, 512, 4096).expect("placed");
+        assert!(!short(dword, 512));
+        assert!(!short(dword, 4));
+        assert!(short(dword, 513));
+        // 3 rows skipped, 10 readable: the program's rows count from the view's first byte
+        let (_, dword) = place(0x1_0030, 4096, 160).expect("placed");
+        assert!(!short(dword, 160));
+        assert!(short(dword, 161));
+        // the zeros cover every row a program reads through one (CONST_ROOT_REACH)
+        assert!(!short(zeros_dword(), larp_shader::emit::CONST_ROOT_REACH));
+        // a view as large as the window less its skipped rows covers the reach too
+        let (_, dword) = place(0x1_00f0, 1 << 20, 1 << 20).expect("placed");
+        assert!(!short(dword, larp_shader::emit::CONST_ROOT_REACH));
     }
 
     #[test]

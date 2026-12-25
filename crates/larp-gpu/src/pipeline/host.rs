@@ -475,6 +475,11 @@ pub(crate) struct Stage {
     /// reads through root constant buffers, each with its root parameter and the user-data
     /// dword the bind sets for it (`larp_shader::emit::USER_TABLE_ROOT`).
     pub(crate) table_roots: Vec<(u8, u32, u32)>,
+    /// `LARP_STATIC_VIEWS`: the views the program reads through a descriptor table of its own
+    /// (`larp_shader::emit::StaticView`, by register, SRVs first), and the table's root
+    /// parameter, which a bind sets to a table of their descriptors (`crate::staticviews`).
+    pub(crate) static_views: Vec<larp_shader::emit::StaticView>,
+    pub(crate) static_param: Option<u32>,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Plan,
 }
@@ -719,6 +724,9 @@ pub(crate) struct HostPipeline {
     pub(crate) lmb_arm: Option<bool>,
     /// Its root signature's serialized bytes, hashed: a pair's two are checked to be the same.
     root_id: u64,
+    /// `LARP_CONST_ROOT_HOST_BOUNDS`: the compute pipeline of its program's bounded form, made
+    /// at the first dispatch with a view short of what the program reads ([`Self::bounded`]).
+    bounded: std::sync::OnceLock<Option<ID3D12PipelineState>>,
 }
 
 /// What the stages of a host pipeline run of their programs.
@@ -850,6 +858,65 @@ fn retry_conservative(
         Err(e) => {
             host.log_messages();
             give_up(&format!("the conservative translation was refused too ({e})"))
+        }
+    }
+}
+
+impl HostPipeline {
+    /// `LARP_CONST_ROOT_HOST_BOUNDS`: the pipeline of compute stage `stage`'s program in its
+    /// bounded form (`crate::shader_cache::host_shader_bounded`), with this pipeline's root
+    /// signature, made on first use; None where it cannot be made (said once a program), which
+    /// drops the dispatch (`crate::draw`, counted in the switch's `acted:` line).
+    pub(crate) fn bounded(&self, stage: &Stage) -> Option<&ID3D12PipelineState> {
+        self.bounded.get_or_init(|| bounded_pipeline(stage, &self.root)).as_ref()
+    }
+}
+
+/// [`HostPipeline::bounded`]'s pipeline: the program translated with
+/// `LARP_CONST_ROOT_HOST_BOUNDS` read as off, which must bind as the translation the pipeline
+/// was made with does (the same root signature and user data).
+fn bounded_pipeline(stage: &Stage, root: &ID3D12RootSignature) -> Option<ID3D12PipelineState> {
+    let cs = &stage.shader;
+    let give_up = |why: &str| {
+        tracing::warn!(
+            hash = %cs.hash,
+            "root constant bounds (LARP_CONST_ROOT_HOST_BOUNDS): no bounded form for a dispatch whose root constant \
+             buffer's view is shorter than the program reads ({why}); such dispatches are dropped and counted"
+        );
+        None
+    };
+    let t = stage.translated();
+    if t.replaced || t.host.const_roots.is_empty() {
+        return give_up("its code is no translation with root constant buffers");
+    }
+    let host = host()?;
+    let again = match crate::shader_cache::host_shader_bounded(&cs.container) {
+        Ok(again) => again,
+        Err(e) => return give_up(&format!("its translation failed ({e})")),
+    };
+    if (larp_shader::emit::HostShader { dxil: t.host.dxil.clone(), ..again.clone() }) != t.host {
+        return give_up("its bounded translation binds otherwise");
+    }
+    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        // SAFETY: a borrowed pointer the description never releases.
+        pRootSignature: unsafe { std::mem::transmute_copy(root) },
+        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: again.dxil.as_ptr().cast(), BytecodeLength: again.dxil.len() },
+        ..Default::default()
+    };
+    // SAFETY: the description points at live data.
+    match unsafe { host.device.CreateComputePipelineState::<ID3D12PipelineState>(&desc) } {
+        Ok(pso) => {
+            tracing::info!(
+                hash = %cs.hash,
+                "root constant bounds (LARP_CONST_ROOT_HOST_BOUNDS): a view shorter than the program reads, its bounded \
+                 form made for such dispatches"
+            );
+            crate::host::name(&pso, || format!("{} (bounded root constants)", cs.hash));
+            Some(pso)
+        }
+        Err(e) => {
+            host.log_messages();
+            give_up(&format!("the host refused it ({e})"))
         }
     }
 }
@@ -1227,6 +1294,8 @@ impl HostPipeline {
         // The ranges table parameters point at, alive until the root
         // signature is made.
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
+        // (`LARP_STATIC_VIEWS`: a table's ranges together, alive likewise)
+        let mut range_sets: Vec<Box<[D3D12_DESCRIPTOR_RANGE1]>> = Vec::new();
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
         // Where the driver keeps the static samplers (`super::samplers`).
@@ -1269,6 +1338,8 @@ impl HostPipeline {
                 layer_constants: None,
                 const_roots: Vec::new(),
                 table_roots: Vec::new(),
+                static_views: Vec::new(),
+                static_param: None,
                 plan: Plan::of(translated),
             };
             if asks && crate::shader_replace::layer_constants(&shader.hash) {
@@ -1435,6 +1506,24 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
+            // `LARP_STATIC_VIEWS`: the table of the views the program reads through its own.
+            if !t.static_views.is_empty() {
+                range_sets.push(crate::staticviews::ranges(&t.static_views).into_boxed_slice());
+                let set = range_sets.last()?;
+                stage.static_views = t.static_views.clone();
+                stage.static_param = Some(params.len() as u32);
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: set.len() as u32,
+                            pDescriptorRanges: set.as_ptr(),
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
+                crate::staticviews::add(crate::staticviews::STAGES, 1);
+            }
             let static_samplers = crate::aniso16::static_samplers(&t.static_samplers);
             places.extend(super::samplers::places(&host.device, &static_samplers));
             for (n, s) in static_samplers.iter().enumerate() {
@@ -1563,6 +1652,7 @@ impl HostPipeline {
                 local_arm: None,
                 lmb_arm: None,
                 root_id,
+                bounded: std::sync::OnceLock::new(),
             });
         }
         let Some(g) = g else {
@@ -1652,6 +1742,7 @@ impl HostPipeline {
                 local_arm: None,
                 lmb_arm: None,
                 root_id,
+                bounded: std::sync::OnceLock::new(),
             });
         }
 
@@ -1806,6 +1897,7 @@ impl HostPipeline {
             local_arm: None,
             lmb_arm: None,
             root_id,
+            bounded: std::sync::OnceLock::new(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

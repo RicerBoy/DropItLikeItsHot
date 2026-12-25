@@ -57,6 +57,12 @@ pub const USER_CONST_ROOT: u32 = 0x10d;
 pub const TABLE_ROOT_SPACE: u32 = 3;
 /// The most view tables one program reads through root constant buffers.
 pub const TABLE_ROOTS_MAX: usize = 3;
+/// `LARP_STATIC_VIEWS`: where a program reads the views of its own descriptor table,
+/// `t<reg>` and `u<reg>` in this space (`super::HostShader::static_views`).
+pub const STATIC_VIEW_SPACE: u32 = 4;
+/// The most SRVs and UAVs of one program's own descriptor table.
+pub const STATIC_SRVS_MAX: usize = 64;
+pub const STATIC_UAVS_MAX: usize = 16;
 /// `RootType::Other` code of a user-data dword the host sets for each view table read through
 /// a root constant buffer (`slot`: the table's root parameter): bits 0..4 the rows of 16 bytes
 /// from the bound address to the list's first word, bits 4..17 the list's rows from there (at
@@ -288,6 +294,8 @@ pub const USER_ZERO: u32 = 0x10a;
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
+    /// More than 8 UAVs bound (`SFI0`: 64 UAVs).
+    pub const UAVS_64: u64 = 1 << 15;
     pub const DOUBLES: u64 = 1 << 2;
     /// ForceEarlyDepthStencil (no `SFI0` bit).
     pub const EARLY_DEPTH: u64 = 1 << 3;
@@ -405,6 +413,8 @@ pub(crate) struct Shader {
     pub const_roots: Vec<(u8, V)>,
     /// Root constant buffers of [`TABLE_ROOT_SPACE`] read, by table, with their handles.
     pub table_roots: Vec<(u8, V)>,
+    /// `LARP_STATIC_VIEWS`: the views of the program's own descriptor table, with their handles.
+    pub static_views: Vec<(super::StaticView, V)>,
     /// Root SRVs (raw buffers) read, likewise.
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
@@ -508,6 +518,7 @@ impl Shader {
             root_cbvs: Vec::new(),
             const_roots: Vec::new(),
             table_roots: Vec::new(),
+            static_views: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             coherent_uavs: Vec::new(),
@@ -732,6 +743,50 @@ impl Shader {
         let h = self.annotate(block, h, 13, 65536);
         self.table_roots.push((table, h));
         h
+    }
+
+    /// `LARP_STATIC_VIEWS`: the handle of view `sv` of the program's own descriptor table,
+    /// `t<reg>` or `u<reg>` in [`STATIC_VIEW_SPACE`], annotated with `props`, made once in the
+    /// entry block.
+    pub fn static_view_handle(&mut self, sv: super::StaticView, props: (u32, u32)) -> V {
+        if let Some(&(_, h)) = self.static_views.iter().find(|(v, _)| v.uav == sv.uav && v.reg == sv.reg) {
+            return h;
+        }
+        let r = self.m.i32(u32::from(sv.reg));
+        let class = self.m.i8(u8::from(sv.uav));
+        let bind = [r, r, self.m.i32(STATIC_VIEW_SPACE), class];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, r, f]);
+        let h = self.annotate(block, h, props.0, props.1);
+        self.static_views.push((sv, h));
+        h
+    }
+
+    /// The type a view of the program's own descriptor table is declared with: its HLSL
+    /// class by name, of its element's scalar type.
+    fn static_view_type(&mut self, sv: super::StaticView) -> Ty {
+        let (scalar, scalar_name) = match sv.component {
+            4 => (self.t.i32, "int"),
+            5 => (self.t.i32, "uint"),
+            _ => (self.t.f32, "float"),
+        };
+        let class = match sv.shape {
+            1 => "Texture1D",
+            4 => "Texture3D",
+            5 => "TextureCube",
+            6 => "Texture1DArray",
+            7 => "Texture2DArray",
+            10 => "Buffer",
+            _ => "Texture2D",
+        };
+        let rw = if sv.uav { "RW" } else { "" };
+        let element = match sv.count {
+            1 => scalar_name.to_owned(),
+            n => format!("vector<{scalar_name}, {n}>"),
+        };
+        self.m.named_struct(&format!("class.{rw}{class}<{element}>"), vec![scalar])
     }
 
     /// The handle of the root SRV (a raw buffer) of root parameter `slot`.
@@ -1114,8 +1169,9 @@ impl Shader {
             self.m.set_pixel(self.pixel);
             // (`SCAN` asks for a compute program that requires waves of 32.)
             let wave32 = self.threads.is_some() && self.mesh.is_none() && self.wave_size == Some(32);
-            // What the shader is, for the D2 passes (`LARP_SHADER_D2`; with it off not read).
-            let ctx = if sel.d2 {
+            // What the shader is, for the D2 passes (`LARP_SHADER_D2`) and the spread of serial
+            // work (`LARP_SPREAD_SERIAL`); with both off not read.
+            let ctx = if sel.d2 || sel.mask & super::bitcode::opt::SPREAD != 0 {
                 super::bitcode::opt::OptContext {
                     is_compute: self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none(),
                     is_mesh: self.mesh.is_some(),
@@ -1171,6 +1227,7 @@ impl Shader {
             || !self.table_roots.is_empty()
             || !self.root_srvs.is_empty()
             || !self.root_uavs.is_empty()
+            || !self.static_views.is_empty()
         {
             let empty = self.m.md_str("");
             let mut cbvs = None;
@@ -1232,8 +1289,39 @@ impl Shader {
             if !cbv_list.is_empty() {
                 cbvs = Some(self.m.md_node(cbv_list));
             }
+            // `LARP_STATIC_VIEWS`: the views of the program's own table, by register.
+            let mut statics: Vec<super::StaticView> = self.static_views.iter().map(|&(v, _)| v).collect();
+            statics.sort_unstable_by_key(|v| (v.uav, v.reg));
+            // A typed view's entry: id, variable, name, space, register, one, shape, then for
+            // an SRV the sample count and for a UAV the coherent, counter and ordered bits, and
+            // its element type (tag 0).
+            let static_entry = |s: &mut Self, id: u32, v: super::StaticView, empty| {
+                let ty = s.static_view_type(v);
+                let p = s.m.ptr(ty);
+                let u = s.m.undef(p);
+                let extra = vec![Some(i32c(s, 0)), Some(i32c(s, u32::from(v.component)))];
+                let extra = Some(s.m.md_node(extra));
+                let mut ops = vec![
+                    Some(i32c(s, id)),
+                    Some(s.m.md_value(u)),
+                    Some(empty),
+                    Some(i32c(s, STATIC_VIEW_SPACE)),
+                    Some(i32c(s, u32::from(v.reg))),
+                    Some(i32c(s, 1)),
+                    Some(i32c(s, u32::from(v.shape))),
+                ];
+                if v.uav {
+                    let no = s.m.bool(false);
+                    let no = s.m.md_value(no);
+                    ops.extend([Some(no), Some(no), Some(no)]);
+                } else {
+                    ops.push(Some(i32c(s, 0)));
+                }
+                ops.push(extra);
+                s.m.md_node(ops)
+            };
             let mut srvs = None;
-            if !self.root_srvs.is_empty() {
+            if !self.root_srvs.is_empty() || statics.iter().any(|v| !v.uav) {
                 let ty = self
                     .m
                     .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
@@ -1271,10 +1359,16 @@ impl Shader {
                         dxil_kind: shape,
                     });
                 }
+                for &v in statics.iter().filter(|v| !v.uav) {
+                    let node = static_entry(&mut self, list.len() as u32, v, empty);
+                    list.push(Some(node));
+                    // (PSV kind 3: a typed SRV)
+                    bindings.push(Binding { kind: 3, space: STATIC_VIEW_SPACE, register: u32::from(v.reg), dxil_kind: u32::from(v.shape) });
+                }
                 srvs = Some(self.m.md_node(list));
             }
             let mut uavs = None;
-            if !self.root_uavs.is_empty() {
+            if !self.root_uavs.is_empty() || statics.iter().any(|v| v.uav) {
                 let ty = self
                     .m
                     .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
@@ -1317,6 +1411,12 @@ impl Shader {
                         dxil_kind: 11,
                     });
                 }
+                for &v in statics.iter().filter(|v| v.uav) {
+                    let node = static_entry(&mut self, list.len() as u32, v, empty);
+                    list.push(Some(node));
+                    // (PSV kind 6: a typed UAV)
+                    bindings.push(Binding { kind: 6, space: STATIC_VIEW_SPACE, register: u32::from(v.reg), dxil_kind: u32::from(v.shape) });
+                }
                 uavs = Some(self.m.md_node(list));
             }
             let mut samplers = None;
@@ -1353,12 +1453,18 @@ impl Shader {
             bindings.sort_by_key(|b| match b.kind {
                 2 => 0,
                 1 => 1,
-                7 => 3,
+                6 | 7 => 3,
                 _ => 2,
             });
         }
         if let Some(r) = resources {
             self.m.named_md("dx.resources", vec![r]);
+        }
+        // (`LARP_STATIC_VIEWS`: more than 8 UAVs bound to the program; never without its views)
+        if self.static_views.iter().any(|(v, _)| v.uav)
+            && self.root_uavs.len() + self.static_views.iter().filter(|(v, _)| v.uav).count() > 8
+        {
+            self.flags |= flags::UAVS_64;
         }
 
         let graphics = self.threads.is_none() || self.mesh.is_some();
@@ -1522,6 +1628,9 @@ impl Shader {
         }
         if self.flags & flags::TYPED_UAV_LOADS != 0 {
             features |= 0x800;
+        }
+        if self.flags & flags::UAVS_64 != 0 {
+            features |= 0x8;
         }
         if self.flags & flags::ROVS != 0 {
             features |= 0x1000;

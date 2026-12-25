@@ -36,6 +36,8 @@ pub(super) enum Served {
     Stored,
     /// Its destination held them already (`LARP_DSTORAGE_SAME`).
     Same,
+    /// Its decoded bytes came from memory (`LARP_DSTORAGE_DECODE_CACHE`).
+    Cached,
     Failed,
 }
 
@@ -247,8 +249,8 @@ mod on {
             Served::Plain => 0,
             Served::Decoded => 1,
             Served::Stored => 2,
-            // Counted by its own line (`same`).
-            Served::Same => return,
+            // Counted by their own lines (`same`, `ram`).
+            Served::Same | Served::Cached => return,
             Served::Failed => {
                 FAILED.fetch_add(1, Relaxed);
                 return;

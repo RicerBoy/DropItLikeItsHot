@@ -136,6 +136,10 @@ pub const SELECT_TREES: u32 = 1 << 21;
 /// From vodka: a barrier right after one that covers it, with no memory access between, is
 /// left out. Off by default.
 pub const BARRIERS: u32 = 1 << 22;
+/// Serial work of one thread between two group barriers (a clear of group memory, integer sums
+/// of it) spread over the group's threads ([`spread`]). Off by default (`LARP_SPREAD_SERIAL=1`,
+/// or a program's speed rule in `by_hash/speed.rs`).
+pub const SPREAD: u32 = 1 << 23;
 /// The passes ported from vodka (`LARP_VODKA_PASSES`, on since 1.4.1 unless `0`, adds them all).
 pub const VODKA: u32 = WATERFALL
     | WIDE
@@ -166,7 +170,7 @@ pub const MEMFENCE: u32 = 1 << 28;
 pub const D2_TEST: u32 = BARRIER | LDSRANGE | WAVESPLIT | DESCHOIST | MEMFENCE;
 /// The passes over the module.
 pub const MODULE: u32 =
-    DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | DXIL_OPT | EXACT | APART | VODKA;
+    DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | DXIL_OPT | EXACT | APART | VODKA | SPREAD;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 /// `LARP_MERGE_TABLE_LOADS=1` ([`table_loads`]): reads of one read-only raw buffer view a few
@@ -180,12 +184,20 @@ pub const TABLE_LOADS: u32 = 1 << 30;
 /// alone. Only with `opt::lmb::FLM3` in the program. Not a bit of `LARP_SHADER_OPT` (outside
 /// [`ALL`]): the switch adds it to the selection, a test by this bit.
 pub const LEGACY_SWEEP: u32 = 1 << 29;
-/// The passes when `LARP_SHADER_OPT` is unset: all but [`DXIL_OPT`]'s, [`EXACT`], [`APART`]
-/// and [`VODKA`]'s.
-pub const DEFAULT: u32 = ALL & !DXIL_OPT & !EXACT & !APART & !VODKA;
+/// `LARP_LIST_WORDS_EARLY` (on unless `=0`; [`Module::hoist_list_words`], [`list_words`]): the
+/// reads of
+/// the stage's table lists (`t<SLOT_TABLES>`) whose places the entry block knows are made
+/// there, not in the blocks that use their views. Not a bit of `LARP_SHADER_OPT` (outside
+/// [`ALL`]): the switch adds it to the selection, a test by this bit.
+pub const LIST_WORDS: u32 = 1 << 7;
+/// The passes when `LARP_SHADER_OPT` is unset: all but [`DXIL_OPT`]'s, [`EXACT`], [`APART`],
+/// [`VODKA`]'s and [`SPREAD`].
+pub const DEFAULT: u32 = ALL & !DXIL_OPT & !EXACT & !APART & !VODKA & !SPREAD;
 
 pub(crate) mod mesh_fold;
 pub(crate) mod lmb;
+pub(crate) mod spread;
+pub(crate) mod list_words;
 mod table_loads;
 mod vodka;
 #[cfg(test)]

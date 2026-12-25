@@ -31,9 +31,14 @@ fn dxc() -> Option<PathBuf> {
 }
 
 fn compile(denorm: Option<&str>) -> Vec<u8> {
+    compile_file("f16host_prove.hlsl", denorm)
+}
+
+/// `src/emit/<file>` compiled for `cs_6_6` with 16-bit types, in f32 denormal mode `denorm`.
+fn compile_file(file: &str, denorm: Option<&str>) -> Vec<u8> {
     let dxc = dxc().expect("no dxc that signs (Windows SDK, or LARP_DXC)");
-    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/emit/f16host_prove.hlsl");
-    let out = std::env::temp_dir().join(format!("larp-f16host-{}-{}.cso", std::process::id(), denorm.unwrap_or("any")));
+    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/emit").join(file);
+    let out = std::env::temp_dir().join(format!("larp-{file}-{}-{}.cso", std::process::id(), denorm.unwrap_or("any")));
     let mut cmd = std::process::Command::new(dxc);
     cmd.args(["-T", "cs_6_6", "-E", "main", "-enable-16bit-types"]);
     if let Some(d) = denorm {
@@ -248,5 +253,45 @@ fn f16host_round_matches_the_emulation_for_every_f32() {
         assert!(out[3] > 16_000_000, "the bare conversion matched on NaNs: the comparison did not run");
         assert_eq!(out[1], 0, "the host's conversion differs from the emulation on a number");
         assert_eq!(misses, 0, "the host's conversion with the NaN select differs from the emulation");
+    }
+}
+
+/// `LARP_F16_ALU_NATIVE`'s proof on the card: for every pair of halves, the card's native half
+/// sum, difference and product (`f16alu_prove.hlsl`) equal the emulation's result (the
+/// operation in f32, narrowed to nearest even: the console's) wherever the native result is no
+/// NaN, in each f32 denormal mode. Also says how many differ from the form the translation
+/// makes without the switch under `LARP_FAST_FP` (narrowed by the card's own `f32tof16`), which
+/// is the picture the switch changes on this card.
+/// `cargo test -p larp-shader --release f16alu -- --ignored --nocapture`
+#[test]
+#[ignore = "runs every pair of halves on the GPU (seconds); needs a dxc that signs"]
+fn f16alu_native_halves_equal_the_emulation_for_every_pair() {
+    let _one = super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let g = gpu();
+    for denorm in [None, Some("preserve"), Some("ftz")] {
+        let cso = compile_file("f16alu_prove.hlsl", denorm);
+        for (op, name) in [(0u32, "sum"), (1, "difference"), (2, "product")] {
+            // 2^32 pairs: 64 per thread, 1,024 threads a group, 16,384 groups a dispatch, 4 dispatches.
+            let dispatches: Vec<(u32, u32)> = (0..4u32).map(|k| (k << 30, op)).collect();
+            let out = run(&g, &cso, &dispatches, 16_384, 8 + 3 * 1000);
+            let wrong = out[0];
+            let shown: Vec<String> = out[8..8 + 3 * (wrong.min(16) as usize)]
+                .chunks(3)
+                .map(|p| format!("{:#06x} {name} {:#06x}: native {:#06x}, emulation {:#06x}", p[0] >> 16, p[0] & 0xFFFF, p[1], p[2]))
+                .collect();
+            println!(
+                "{} (f32 denormals {}): half {name}: {} groups ran; {wrong} of 2^32 differ from the emulation \
+                 ({} NaN results left out, {} half denormal results); {} differ from the f32tof16 form (LARP_FAST_FP without the switch) {shown:#?}",
+                g.name,
+                denorm.unwrap_or("any"),
+                out[2],
+                out[3],
+                out[4],
+                out[1],
+            );
+            assert_eq!(out[2], 4 * 16_384, "not every thread group ran");
+            assert!(out[4] > 1_000_000, "no half denormal results: the comparison did not reach them");
+            assert_eq!(wrong, 0, "the card's native half {name} differs from the emulation");
+        }
     }
 }

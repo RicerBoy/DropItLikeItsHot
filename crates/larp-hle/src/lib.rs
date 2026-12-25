@@ -47,6 +47,8 @@ pub mod mouselook;
 pub mod native;
 /// Native keyboard and mouse (Night6767's native-truekeys, MIT, as larp-frontier carries it).
 pub mod native_input;
+/// Whether the title's photo mode is up, for its mouse and keyboard defaults (#460).
+pub mod photomode;
 /// The crowd and traffic density options (vodka by skuza-oss, 225e47f).
 pub mod population;
 mod registry;

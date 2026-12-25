@@ -16,6 +16,9 @@
 //! `present` (swap chain).
 
 mod submitahead;
+/// What a switch under test did, a line each in every log (`LARP_SPREAD_SERIAL`,
+/// `LARP_LIST_WORDS_EARLY`).
+mod acted;
 pub mod hooks;
 mod submitzones;
 mod hitch;
@@ -44,6 +47,7 @@ mod gametaa;
 mod askwhy;
 mod texheap;
 mod barriers;
+mod budgetclose;
 mod byteviews;
 pub mod nvprofile;
 mod pix;
@@ -230,6 +234,8 @@ mod titleviews;
 mod vrs;
 pub mod planes;
 mod stall;
+// `LARP_STATIC_VIEWS`: views read through a descriptor table of the program's own.
+mod staticviews;
 pub mod streamed;
 pub mod tablefill;
 mod vmcalls;
@@ -317,3 +323,5 @@ pub use watch::{
 };
 
 pub mod hud_layout;
+/// `LARP_UI_PLANE_LOG=1`: the kinds of draw into a UI plane of the output's shape (#383).
+mod ui_plane_log;

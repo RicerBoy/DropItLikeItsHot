@@ -134,6 +134,65 @@ pub(crate) struct HostHeap {
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
     #[cfg(feature = "diagnostics")]
     null_why: Vec<std::sync::atomic::AtomicU8>,
+    /// `LARP_STATIC_VIEWS`: the CPU copy of the heap's own slots ([`Shadow`]); none with the
+    /// switch off and in sampler heaps.
+    shadow: Option<Shadow>,
+}
+
+/// `LARP_STATIC_VIEWS` (`crate::staticviews`): a CPU-only copy of a view heap's own slots, from
+/// the null slot that ends the title's ([`HostHeap::title_null`]) through the single slots and
+/// the staged views, and one null slot past them that stands for every null slot to the heap's
+/// end. Every write of such a slot is made here first and then copied to the slot
+/// ([`HostHeap::publish`]), so the copy always holds what the slot holds, and a bind copies a
+/// slot's descriptor from here into a table of its own ([`HostHeap::kept_cpu`]): a copy from a
+/// shader-visible heap is not allowed.
+pub(crate) struct Shadow {
+    _heap: ID3D12DescriptorHeap,
+    cpu: usize,
+    step: usize,
+    /// The heap's slot of the copy's first, and the copy's slots past it (the null slot after).
+    first: u32,
+    len: u32,
+    /// The heap's size in slots.
+    size: u32,
+}
+
+impl Shadow {
+    /// The copy of slots `first..end` of a view heap of `size` slots, every slot null; none if
+    /// the heap could not be made.
+    fn new(first: u32, end: u32, size: u32, step: u32) -> Option<Self> {
+        let host = host()?;
+        let len = end.checked_sub(first)?;
+        // SAFETY: plain heap creation, and copies inside it of slots it has.
+        unsafe {
+            let heap: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: len + 1,
+                    ..Default::default()
+                })
+                .map_err(|e| tracing::warn!(error = %e, "static views: the CPU copy of the view heap's own slots is not made"))
+                .ok()?;
+            let cpu = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            let at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + i as usize * step as usize };
+            // The heap's own null view (`fill_null`), doubled by copies.
+            null_view(at(0));
+            let mut filled = 1;
+            while filled < len + 1 {
+                let n = filled.min(len + 1 - filled);
+                host.device.CopyDescriptorsSimple(n, at(filled), at(0), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                filled += n;
+            }
+            tracing::info!(slots = len + 1, "static views (LARP_STATIC_VIEWS): a CPU copy of the view heap's own slots");
+            Some(Shadow { _heap: heap, cpu, step: step as usize, first, len, size })
+        }
+    }
+
+    fn at(&self, index: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        let k = index.checked_sub(self.first).filter(|&k| k < self.len)?;
+        Some(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu + k as usize * self.step })
+    }
 }
 
 /// The key in `made` of a slot that shows a view made from its record while
@@ -532,6 +591,8 @@ impl HostHeap {
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
         let mode = dilih_core::switch::num::<u8>("LARP_DESCRIPTOR_STRIPES").unwrap_or(0);
         let stripes = Stripes::new(count as usize, mode);
+        // `LARP_STATIC_VIEWS`: the CPU copy of the heap's own slots, from its title null slot.
+        let shadow = (!sampler && crate::staticviews::on()).then(|| Shadow::new(dynamic_base - 1, slots_end, size, step)).flatten();
         let h = HostHeap {
             heap,
             cpu,
@@ -582,6 +643,7 @@ impl HostHeap {
             null_why: (0..if sampler { 0 } else { slots_end })
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
                 .collect(),
+            shadow,
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -594,7 +656,8 @@ impl HostHeap {
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
             let shifts = h.shifts.as_ref().map(|s| s.1.clone());
-            super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
+            let copy = h.shadow.as_ref().and_then(|s| s.at(dynamic_base + SINGLES)).map_or(0, |at| at.ptr);
+            super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts, copy);
             #[cfg(feature = "diagnostics")]
             crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
             #[cfg(feature = "diagnostics")]
@@ -1498,7 +1561,8 @@ impl HostHeap {
         if self.sampler {
             self.null_sampler(index);
         } else {
-            null_view(self.cpu(index));
+            null_view(self.at(index));
+            self.publish(index);
         }
         self.set_shift(index, 0);
         #[cfg(feature = "diagnostics")]
@@ -1525,11 +1589,12 @@ impl HostHeap {
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
         // A sampler's record in a view heap is never made (`sampler_in_views`): the null view below.
-        let kept = if !self.sampler && sampler_in_views(view, "a slot made for a list") { None } else { make(view, self.cpu(index)) };
+        let kept = if !self.sampler && sampler_in_views(view, "a slot made for a list") { None } else { make(view, self.at(index)) };
         if kept.is_none() {
             // Plain 2D: `Host`'s `'static` grey texture, which lists need not hold.
-            let _ = neutral_for(view, self.cpu(index));
+            let _ = neutral_for(view, self.at(index));
         }
+        self.publish(index);
         self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
         let kept = kept.map(|k| k.0);
         #[cfg(feature = "diagnostics")]
@@ -1544,7 +1609,8 @@ impl HostHeap {
     /// Makes slot `index` (as [`HostHeap::make_held`]) a null view of the
     /// kind `view` is.
     pub(crate) fn make_null_for(&self, index: u32, view: &View) {
-        null_for(view, self.cpu(index));
+        null_for(view, self.at(index));
+        self.publish(index);
         self.set_shift(index, 0);
     }
 
@@ -1607,7 +1673,8 @@ impl HostHeap {
                 },
             },
         };
-        crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
+        crate::byteviews::srv(&host.device, buffer, &desc, 4, self.at(index));
+        self.publish(index);
         self.set_shift(index, 0);
         self.keep_shown(index, buffer);
         if let Some(raw) = self.raw_record(index) {
@@ -1623,7 +1690,8 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
     /// zeros.
     pub(crate) fn null_raw_at(&self, index: u32) {
-        null_buffer_view(self.cpu(index));
+        null_buffer_view(self.at(index));
+        self.publish(index);
         self.set_shift(index, 0);
         self.keep(index, None);
         if let Some(raw) = self.raw_record(index) {
@@ -1684,10 +1752,11 @@ impl HostHeap {
                 buffer,
                 None::<&ID3D12Resource>,
                 Some(&desc),
-                self.cpu(index),
+                self.at(index),
             );
             crate::shows::wrote(self.cpu(index), Some(buffer), "as a root view's raw buffer view")
         };
+        self.publish(index);
         self.set_shift(index, 0);
         self.keep_shown(index, buffer);
     }
@@ -1715,9 +1784,10 @@ impl HostHeap {
                 None::<&ID3D12Resource>,
                 None::<&ID3D12Resource>,
                 Some(&desc),
-                self.cpu(index),
+                self.at(index),
             )
         };
+        self.publish(index);
         crate::shows::wrote(self.cpu(index), None, "null");
     }
 
@@ -1732,6 +1802,40 @@ impl HostHeap {
         D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: self.cpu + index as usize * self.step as usize,
         }
+    }
+
+    /// Where a write of slot `index` goes: its place in the CPU copy of the heap's own slots
+    /// ([`Shadow`], `LARP_STATIC_VIEWS`), else the slot. [`HostHeap::publish`] after it.
+    fn at(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        self.shadow.as_ref().and_then(|s| s.at(index)).unwrap_or_else(|| self.cpu(index))
+    }
+
+    /// After a write of slot `index` through [`HostHeap::at`]: the slot made what its place in
+    /// the CPU copy holds (nothing to do without the copy, or for a slot it does not keep).
+    fn publish(&self, index: u32) {
+        if let Some(from) = self.shadow.as_ref().and_then(|s| s.at(index))
+            && let Some(host) = host()
+        {
+            // SAFETY: a slot of the CPU-only copy and the shader-visible slot it stands for.
+            unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(index), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        }
+    }
+
+    /// `LARP_STATIC_VIEWS`: a CPU-only handle that holds what slot `index` holds, to copy from:
+    /// its place in the CPU copy of the heap's own slots, or the copy's null slot for a slot
+    /// past them (null to the heap's end). None without the copy, for a title slot, and past the
+    /// heap.
+    pub(crate) fn kept_cpu(&self, index: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        let s = self.shadow.as_ref()?;
+        if let Some(at) = s.at(index) {
+            return Some(at);
+        }
+        (index >= s.first + s.len && index < s.size).then(|| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: s.cpu + s.len as usize * s.step })
+    }
+
+    /// `LARP_STATIC_VIEWS`: whether the heap keeps the CPU copy of its own slots.
+    pub(crate) fn has_copy(&self) -> bool {
+        self.shadow.is_some()
     }
 
     /// Makes host slot `index` from the record the title has at `handle`
@@ -5040,9 +5144,13 @@ mod give_back_tests {
 
 
 /// Whether a translation switch asks the binds where raw views lie on the card
-/// (`LARP_CS_CONST_ROOTS`, `LARP_CS_TABLE_ROOTS`, `LARP_GFX_TABLE_ROOTS`: [`HostHeap::raw_place`]).
+/// (`LARP_CS_CONST_ROOTS`, `LARP_COMPOSITE_LEAN`, `LARP_CS_TABLE_ROOTS`, `LARP_GFX_TABLE_ROOTS`:
+/// [`HostHeap::raw_place`]).
 fn root_places_asked() -> bool {
-    larp_shader::emit::cs_const_roots() || larp_shader::emit::cs_table_roots() || larp_shader::emit::gfx_table_roots()
+    larp_shader::emit::cs_const_roots()
+        || larp_shader::emit::composite_lean()
+        || larp_shader::emit::cs_table_roots()
+        || larp_shader::emit::gfx_table_roots()
 }
 
 #[cfg(test)]

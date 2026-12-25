@@ -215,6 +215,7 @@ fn compute_programs_get_words_after_the_layouts_dwords() {
             slot_views: Vec::new(),
             const_roots: Vec::new(),
             table_roots: Vec::new(),
+            static_views: Vec::new(),
         };
         let host = with(false, Some(read), || kept.binding_plan());
         assert!(host.accesses.is_empty());
@@ -474,6 +475,48 @@ fn a_constant_view_read_at_fixed_places_is_read_through_a_root_constant_buffer()
     assert!(again.dxil == off.dxil);
 }
 
+/// `LARP_CONST_ROOT_HOST_BOUNDS`: `f` with the switch as given.
+fn with_host_bounds<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    super::super::TEST_CONST_ROOT_HOST_BOUNDS.set(Some(on));
+    let r = f();
+    super::super::TEST_CONST_ROOT_HOST_BOUNDS.set(None);
+    r
+}
+
+/// With `LARP_CONST_ROOT_HOST_BOUNDS` the root constant buffers are read with no clamp, compare
+/// or select, and the program binds as its bounded form does (the host's twin for a short view
+/// runs with the same root signature and user data); `with_const_root_guards` gives that form,
+/// byte for byte.
+#[test]
+fn host_bounds_drop_the_programs_bound_and_bind_as_the_bounded_form() {
+    // two rows of view 0 (one dwordx4 at 16, one dword at 4), one row of view 1 (dwordx2 at 40)
+    let native = const_reader(&[(0, 10, 16, 125), (0, 8, 4, 125), (1, 9, 40, 125)], ResourceType::Cbv);
+    let umins = |ops: &[String]| ops.iter().filter(|op| op.starts_with("binary.i32")).count();
+    let ((bounded, bounded_ops), (free, free_ops)) = with_const_roots(true, || {
+        (
+            with_host_bounds(false, || crate::emit::shader::recording(|| lower_native(&native, Vec::new()))),
+            with_host_bounds(true, || crate::emit::shader::recording(|| lower_native(&native, Vec::new()))),
+        )
+    });
+    validated(&free);
+    assert_eq!(free.const_roots, bounded.const_roots);
+    assert_eq!(free.const_roots.len(), 2);
+    assert_eq!(free.user_data, bounded.user_data);
+    assert_eq!((&free.root_cbvs, &free.root_srvs, &free.root_uavs), (&bounded.root_cbvs, &bounded.root_srvs, &bounded.root_uavs));
+    assert!(free.dxil != bounded.dxil);
+    // one clamp a row gone (rows 1 and 0 of view 0, row 2 of view 1)
+    assert_eq!(umins(&bounded_ops) - umins(&free_ops), 3);
+    assert_eq!(free.changed, [0, 0, 3, 7]);
+    assert_eq!(bounded.changed, [0, 0, 0, 0]);
+    // the bounded form inside `with_const_root_guards` is the switch-off form, byte for byte
+    let twin = with_const_roots(true, || with_host_bounds(true, || super::super::with_const_root_guards(|| lower_native(&native, Vec::new()))));
+    assert!(twin.dxil == bounded.dxil);
+    // without root constant buffers the switch changes nothing
+    let off = with_const_roots(false, || with_host_bounds(false, || lower_native(&native, Vec::new())));
+    let off_on = with_const_roots(false, || with_host_bounds(true, || lower_native(&native, Vec::new())));
+    assert!(off.dxil == off_on.dxil);
+}
+
 #[test]
 fn only_constant_views_read_at_fixed_offsets_take_a_root_constant_buffer() {
     // a raw (shader resource) view: none
@@ -607,4 +650,86 @@ fn a_word_packs_its_shift_only_where_it_names_a_slot() {
     assert_eq!(pack_shift(5, SHIFT_STRUCTURE), 5);
     assert_eq!(pack_shift(1 << 29, 4), 1 << 29);
     assert_eq!(pack_shift(5, 6), 5);
+}
+
+/// `LARP_STATIC_VIEWS`: `f` with the switch as given and the gates (instructions, views) at
+/// least `gates` (none: the switch's own).
+fn with_static_views<R>(on: bool, gates: Option<(usize, usize)>, f: impl FnOnce() -> R) -> R {
+    super::super::TEST_STATIC_VIEWS.set(Some(on));
+    super::TEST_STATIC_GATES.set(gates);
+    let r = f();
+    super::super::TEST_STATIC_VIEWS.set(None);
+    super::TEST_STATIC_GATES.set(None);
+    r
+}
+
+/// MUBUF `op vdata, vaddr, s[srsrc:srsrc+3], 0 idxen` (soffset the inline constant 0).
+const fn mubuf_idxen(op: u32, vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
+    [0x38 << 26 | (op & 0x7F) << 18 | 1 << 13, 0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32]
+}
+
+/// A compute program that loads four channels from element 0 of the typed buffer at each of
+/// `typed` of its table (root parameter 1) and stores them back there, then stores its first
+/// root constant through the raw buffer at each of `raw`.
+fn typed_cs(typed: &[u32], raw: &[u32]) -> NativeProgram {
+    let mut words = vec![s_mov_b32(5, 0x80), vop1(0x001, 1, 0), vop1(0x001, 5, 128)];
+    for &entry in typed {
+        words.extend_from_slice(&s_load_dwordx4_at(8, 4, 32 * entry));
+        // buffer_load_format_xyzw v[0:3], v5; buffer_store_format_xyzw v[0:3], v5
+        words.extend_from_slice(&mubuf_idxen(0x03, 0, 5, 8));
+        words.extend_from_slice(&mubuf_idxen(0x07, 0, 5, 8));
+    }
+    for &entry in raw {
+        words.extend_from_slice(&s_load_dwordx4_at(12, 4, 32 * entry));
+        words.extend_from_slice(&buffer_store_dword(1, 12, 0));
+    }
+    words.push(S_ENDPGM);
+    let mut entries: Vec<u32> = typed.iter().chain(raw).copied().collect();
+    entries.sort_unstable();
+    entries.dedup();
+    program(&words, &entries, &[])
+}
+
+#[test]
+fn a_heavy_programs_typed_views_at_fixed_entries_are_read_through_its_own_table() {
+    let native = typed_cs(&[0, 2, 5], &[]);
+    let off = with_static_views(false, Some((0, 1)), || lower_native(&native, Vec::new()));
+    assert!(off.static_views.is_empty());
+    let on = with_static_views(true, Some((0, 1)), || lower_native(&native, Vec::new()));
+    validated(&on);
+    let made: Vec<_> = on.static_views.iter().map(|v| (v.reg, v.table, v.entry, v.uav, v.shape, v.component, v.count)).collect();
+    assert_eq!(made, vec![(0, 1, 0, true, 10, 9, 4), (1, 1, 2, true, 10, 9, 4), (2, 1, 5, true, 10, 9, 4)]);
+    // the stage still declares its lists (the host makes them and copies the entries' slots from
+    // their words), and each entry's word names a view's slot
+    assert!(on.root_srvs.contains(&SLOT_TABLES));
+    assert!([0, 2, 5].iter().all(|&e| on.slot_views.contains(&(1, e))), "{:?}", on.slot_views);
+    assert!(on.dxil != off.dxil);
+    // under the switch's own gates a program this small keeps the lists' form, byte for byte
+    let gated = with_static_views(true, None, || lower_native(&native, Vec::new()));
+    assert!(gated.static_views.is_empty());
+    assert!(gated.dxil == off.dxil);
+    // and so does one with fewer views than the gate asks for
+    let few = with_static_views(true, Some((0, 4)), || lower_native(&native, Vec::new()));
+    assert!(few.static_views.is_empty());
+    assert!(few.dxil == off.dxil);
+}
+
+#[test]
+fn an_entry_also_read_raw_keeps_the_lists_form() {
+    let native = typed_cs(&[0, 1, 3], &[1]);
+    let on = with_static_views(true, Some((0, 1)), || lower_native(&native, Vec::new()));
+    validated(&on);
+    let entries: Vec<u32> = on.static_views.iter().map(|v| v.entry).collect();
+    assert_eq!(entries, vec![0, 3], "entry 1 is read raw too");
+    assert!(on.static_views.iter().enumerate().all(|(k, v)| usize::from(v.reg) == k));
+}
+
+#[test]
+fn the_programs_own_table_fits_the_root_budget() {
+    // within the budget: the table takes one dword beside the program's own
+    let native = typed_cs(&[0, 2], &[]);
+    let on = with_static_views(true, Some((0, 1)), || lower_native(&native, Vec::new()));
+    assert_eq!(on.static_views.len(), 2);
+    let cost = super::words::root_layout(&on).cost() + 1;
+    assert!(cost + dilih_abi::binding::RootLayout::RESERVE_DWORDS <= 64);
 }

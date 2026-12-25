@@ -50,6 +50,11 @@ pub(super) mod meshexact;
 #[allow(clippy::wildcard_imports)]
 use lanes::*;
 pub(super) use lanes::wave_local;
+/// `LARP_WAVE64_LEAN`: lane pairs' fences and first-lane reads where one lane is alone, a child
+/// module likewise.
+#[path = "lower/lean.rs"]
+mod lean;
+pub(super) use lean::take_lean_counts;
 /// `v_perm_b32` and `v_movrels_b32` lowering, a child module likewise.
 #[path = "lower/perm.rs"]
 mod perm;
@@ -83,16 +88,26 @@ mod words;
 /// `LARP_CS_CONST_ROOTS`: constant views read through root constant buffers, a child module
 /// likewise.
 #[path = "lower/roots.rs"]
-mod roots;
+pub(super) mod roots;
 /// `LARP_CS_TABLE_ROOTS`, `LARP_GFX_TABLE_ROOTS`: view tables' words read through root constant
 /// buffers, a child module likewise.
 #[path = "lower/tableroots.rs"]
 mod tableroots;
 pub(super) use tableroots::without_table_roots;
+/// `LARP_STATIC_VIEWS`: views read through a descriptor table of the program's own, a child
+/// module likewise.
+#[path = "lower/staticviews.rs"]
+mod staticviews;
+#[cfg(test)]
+pub(super) use staticviews::TEST_GATES as TEST_STATIC_GATES;
 /// `LARP_GLC_COHERENT`: views reached with `glc` or `dlc` declared globally coherent, a child
 /// module likewise.
 #[path = "lower/coherent.rs"]
 pub(super) mod coherent;
+/// `LARP_LAMP_BYTE_DECODE`: the tiled lighting's lamp shadow atlas byte read decoded, a child
+/// module likewise.
+#[path = "lower/lampbyte.rs"]
+pub(super) mod lampbyte;
 #[cfg(test)]
 #[path = "binding_tests.rs"]
 mod binding_tests;
@@ -141,12 +156,21 @@ pub(crate) struct Lowered {
     pub const_roots: Vec<super::ConstRoot>,
     /// See [`super::HostShader::table_roots`].
     pub table_roots: Vec<u8>,
+    /// See [`super::HostShader::static_views`].
+    pub static_views: Vec<super::StaticView>,
     /// See [`super::HostShader::lds_meetings`].
     pub lds_meetings: [u32; 2],
     /// Group-shared memory fences put before LDS accesses (`by_hash::LDS_WAVE_FENCE`). For
     /// tests: nothing else reads it.
     #[cfg_attr(not(test), allow(dead_code))]
     pub lds_fences: u32,
+    /// `LARP_F16_ALU_NATIVE`: the 16-bit float operations made native, and those left in f32
+    /// (a toward-zero rounding mode, an output multiplier); `LARP_CONST_ROOT_HOST_BOUNDS`: the
+    /// root constant buffer rows read with no clamp or compare, and the dwords with no select.
+    /// Counted where the lowering stands (`lower/roots.rs`).
+    pub changed: [u32; 4],
+    /// `LARP_LAMP_BYTE_DECODE`: the atlas byte reads decoded ([`lampbyte`]).
+    pub lamp_bytes: u32,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
@@ -186,6 +210,13 @@ enum Stop {
 }
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
+    let lowered = lower_counted(parts)?;
+    roots::count_changed(&lowered.changed);
+    Ok(lowered)
+}
+
+/// [`lower`] before its counts.
+fn lower_counted(parts: &Parts) -> Result<Lowered, ShaderError> {
     let _zone = larp_tracy::zone!("shader: lower");
     // The binding plan (`super::binding`), made before the code is lowered.
     let zero_row = user_zero_wanted(parts.native.stage);
@@ -500,6 +531,10 @@ struct Lower<'a> {
     /// for each.
     table_roots: std::collections::BTreeSet<u8>,
     table_root_vals: HashMap<u8, (V, V, V, V)>,
+    /// `LARP_STATIC_VIEWS`: the table entries whose views are read through the program's own
+    /// table ([`staticviews::select`]), and the register each view of them took.
+    static_keys: std::collections::BTreeSet<(u8, u32)>,
+    static_regs: HashMap<super::StaticView, u8>,
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
@@ -556,6 +591,18 @@ struct Lower<'a> {
     lds_counts: [u32; 2],
     /// The fences of `by_hash::LDS_WAVE_FENCE` put in, for [`Lowered::lds_fences`].
     lds_fences: u32,
+    /// For [`Lowered::changed`]: `LARP_F16_ALU_NATIVE`'s operations made native and those left
+    /// in f32; `LARP_CONST_ROOT_HOST_BOUNDS`' rows and dwords read with no bound.
+    changed: [u32; 4],
+    /// `LARP_WAVE64_LEAN` with lane pairs: the lane-alone analysis ([`lean::lean`]), and the
+    /// fences it left out and the first-lane reads it made one lane's.
+    lean: Option<lean::Lean>,
+    lean_fences: u32,
+    lean_reads: u32,
+    /// `LARP_LAMP_BYTE_DECODE`: the atlas byte reads to decode ([`lampbyte::select`]), by the
+    /// value the multiply writes, and those decoded, for [`Lowered::lamp_bytes`].
+    lamp_bytes: HashMap<Value, Value>,
+    lamp_byte_reads: u32,
     /// With `split_lds` and [`super::lds_one_half`]: the compares of the console thread with a
     /// constant that only lanes of the lower half of a console wave pass, and those of the
     /// upper half ([`half_atoms_in`]).
@@ -1504,6 +1551,10 @@ mod lds_fence_tests;
 mod lane_pairs_lds_tests;
 
 #[cfg(test)]
+#[path = "lean_tests.rs"]
+mod lean_tests;
+
+#[cfg(test)]
 #[path = "passes_golden_tests.rs"]
 mod passes_golden_tests;
 
@@ -2276,6 +2327,10 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        let lean = match x.native.io {
+            StageIo::Cs(cs) if LANE_PAIRS.get() && super::wave64_lean() => Some(lean::lean(p, x.st, cs.threads, &no_barrier)),
+            _ => None,
+        };
         let own_bits: super::own_bits::OwnBits = match &exchange {
             Some((_, false, _)) if !LOCAL_WAVES.get() => {
                 super::own_bits::find(p, x.st)
@@ -2342,6 +2397,8 @@ impl<'a> Lower<'a> {
             const_root_vals: HashMap::new(),
             table_roots: tableroots::select(x, tableroots::TABLE_ROOTS_CAP.get().unwrap_or(0)),
             table_root_vals: HashMap::new(),
+            static_keys: staticviews::select(x),
+            static_regs: HashMap::new(),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
             interps: {
                 let mut m: HashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
@@ -2377,6 +2434,12 @@ impl<'a> Lower<'a> {
             lds_left,
             lds_counts: [0; 2],
             lds_fences: 0,
+            changed: [0; 4],
+            lean,
+            lean_fences: 0,
+            lean_reads: 0,
+            lamp_bytes: lampbyte::select(p, x.native.stage),
+            lamp_byte_reads: 0,
             lds_halves,
             lds_run: None,
             lds_memo: HashMap::new(),
@@ -3293,6 +3356,7 @@ impl<'a> Lower<'a> {
         }
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
+            self.lean_done();
         }
         if super::exchange_opt() {
             self.s.sync_lds_size();
@@ -3303,6 +3367,7 @@ impl<'a> Lower<'a> {
         let user_data = self.user_reads.values().copied().collect();
         let const_roots = self.const_roots_made();
         let table_roots = self.table_roots_made();
+        let static_views = self.static_views_made();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
@@ -3334,10 +3399,13 @@ impl<'a> Lower<'a> {
             half_accesses: self.half_accesses,
             lds_meetings: self.lds_counts,
             lds_fences: self.lds_fences,
+            changed: self.changed,
+            lamp_bytes: self.lamp_byte_reads,
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
             const_roots,
             table_roots,
+            static_views,
             dxil,
             user_data,
             samplers: self.samplers,
@@ -7383,7 +7451,8 @@ impl<'a> Lower<'a> {
             && self.s.lds_dwords > 0
             && matches!(inst.fields, Fields::Ds { .. })
             && !(name.starts_with("ds_swizzle") || name.contains("permute"))
-            && (super::by_hash::current_lds_wave_fence() || LANE_PAIRS.get() && super::lane_pairs_lds());
+            && (super::by_hash::current_lds_wave_fence() || LANE_PAIRS.get() && super::lane_pairs_lds())
+            && !self.lean_left(b, i);
         if live.is_none() || lds_barrier || lds_wave_fence {
             self.close_span();
         }
@@ -9318,6 +9387,11 @@ impl<'a> Lower<'a> {
             Source::Loaded { load, first } => {
                 let key = (self.cur, *load, *first, sampler, props);
                 if let Some(&h) = self.handles.get(&key) {
+                    return Ok(h);
+                }
+                // (`LARP_STATIC_VIEWS`: from the program's own table)
+                if !sampler && let Some(h) = self.static_view(src, *load, *first, props) {
+                    self.handles.insert(key, h);
                     return Ok(h);
                 }
                 let index = self.heap_index(*load, *first, sampler)?;

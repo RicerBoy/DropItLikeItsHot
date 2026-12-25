@@ -62,6 +62,112 @@ fn movrel_waterfall_on() -> bool {
     *ON.get_or_init(|| dilih_core::switch::on("LARP_MOVREL_WATERFALL"))
 }
 
+thread_local! {
+    /// Inside [`with_index_retries`]: the register-index retry loops of exactly the compiler's
+    /// form ([`index_retry_loop`]) the last [`track`] on this thread found, and how many of them
+    /// it proved.
+    static INDEX_RETRIES: std::cell::Cell<Option<IndexRetries>> = const { std::cell::Cell::new(None) };
+}
+
+/// What [`track`] did with the register-index retry loops inside [`with_index_retries`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IndexRetries {
+    /// Loops of exactly the compiler's form ([`index_retry_loop`]).
+    pub loops: u32,
+    /// Those whose compares and retry the waterfall proof holds for: one pass serves every lane.
+    pub proven: u32,
+}
+
+impl IndexRetries {
+    /// Every such loop proven, and at least one.
+    pub fn all_proven(self) -> bool {
+        self.loops > 0 && self.proven == self.loops
+    }
+}
+
+/// Runs `f` with [`track`] proving the register-index retry loops of exactly the compiler's form
+/// ([`index_retry_loop`]) as `LARP_MOVREL_WATERFALL` proves every such loop, whatever that switch
+/// says; with what the last [`track`] inside `f` found. A loop of any other form, or one the
+/// proof does not hold for, is lowered as it stands.
+pub fn with_index_retries<R>(f: impl FnOnce() -> R) -> (R, IndexRetries) {
+    let was = INDEX_RETRIES.replace(Some(IndexRetries::default()));
+    let r = f();
+    let found = INDEX_RETRIES.replace(was).unwrap_or_default();
+    (r, found)
+}
+
+/// Whether block `b` of `p` is a register-index retry loop of exactly the form the console
+/// compiler gives a VGPR array indexed per lane, nothing more in it:
+///
+/// ```text
+/// loop: v_readfirstlane_b32 sX, vI          ; the first waiting lane's index
+///       v_cmp_eq_u32        vcc, sX, vI     ; the lanes with that index
+///       s_and_saveexec_b64  s[k:k+1], vcc   ; run those
+///       s_mov_b32           m0, sX
+///       v_movreld_b32 / v_movrels_b32 ...   ; one kind, every one through that M0
+///       s_xor_b64           exec, exec, s[k:k+1]  ; the others wait
+///       s_cbranch_execnz    loop
+/// ```
+///
+/// Only the register moves run per pass, so no work in the loop adds up over the passes a lane
+/// waits through, and the loop holds no barrier, memory access or other cross-lane code the two
+/// halves of a console wave would have to meet at an equal number of times. Whether the compare
+/// selects the moved lanes and the retry keeps exactly the others is the waterfall proof's
+/// (`Tracer::waterfall`); this is the form only.
+pub(crate) fn index_retry_loop(p: &Program, b: usize) -> bool {
+    let block = &p.blocks[b];
+    let insts = &block.insts;
+    let n = insts.len();
+    if !matches!(block.exit, Exit::Branch { taken, not_taken } if taken == b && not_taken != b) || n < 7 {
+        return false;
+    }
+    let (saveexec, xor) = if p.wave64 { ("s_and_saveexec_b64", "s_xor_b64") } else { ("s_and_saveexec_b32", "s_xor_b32") };
+    let [read, cmp, save, m0] = [&insts[0], &insts[1], &insts[2], &insts[3]];
+    let (moves, [retry, branch]) = (&insts[4..n - 2], [&insts[n - 2], &insts[n - 1]]);
+    let kind = moves[0].name();
+    if read.name() != "v_readfirstlane_b32"
+        || cmp.name() != "v_cmp_eq_u32"
+        || save.name() != saveexec
+        || m0.name() != "s_mov_b32"
+        || !matches!(kind, "v_movreld_b32" | "v_movrels_b32")
+        || moves.iter().any(|i| i.name() != kind)
+        || retry.name() != xor
+        || branch.name() != "s_cbranch_execnz"
+    {
+        return false;
+    }
+    let scalars = |i: &Inst| -> Vec<(u8, Value)> {
+        i.writes
+            .iter()
+            .filter_map(|&(r, v)| match r {
+                Reg::S(code) => Some((code, v)),
+                _ => None,
+            })
+            .collect()
+    };
+    let reads = |i: &Inst, v: Value| i.reads.iter().any(|r| r.1 == v);
+    // M0 is the first lane's index, and every move goes through it.
+    let Some(&(_, first)) = scalars(read).first() else {
+        return false;
+    };
+    let Some(index) = m0.write(Reg::S(crate::ir::M0)) else {
+        return false;
+    };
+    if !reads(m0, first) || moves.iter().any(|i| i.read(Reg::S(crate::ir::M0)) != Some(index)) {
+        return false;
+    }
+    // The compare's mask is what the lanes run with; the mask saved beside it is what the retry
+    // takes the served lanes out of.
+    let matched = scalars(cmp);
+    let saved: Vec<Value> = scalars(save).into_iter().filter(|&(code, _)| code != EXEC && code != EXEC + 1).map(|w| w.1).collect();
+    !matched.is_empty()
+        && matched.iter().all(|&(_, v)| reads(save, v))
+        && !saved.is_empty()
+        && saved.iter().all(|&v| reads(retry, v))
+        && retry.write(Reg::S(EXEC)).is_some()
+        && retry.read(Reg::S(EXEC)).is_some()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
     /// Dwords `first..` of what the scalar load at `load` reads (see
@@ -377,9 +483,19 @@ pub fn track(
     // descriptor's loop, one pass serves every lane instead of one pass per distinct index,
     // each a select over the whole register range (CS_ShadowTileBalanceRTCost: 7 such loops
     // over 87 registers). Unproven, the loop is lowered as it stands.
-    if movrel_waterfall_on() {
+    // Inside [`with_index_retries`] (`LARP_LOCAL_SHADOW_RETRY`, one program's rule): the same
+    // proof, for the loops of exactly the compiler's form ([`index_retry_loop`]) only.
+    let index_retries = INDEX_RETRIES.get();
+    if movrel_waterfall_on() || index_retries.is_some() {
+        let every = movrel_waterfall_on();
+        let mut found = IndexRetries::default();
         let mut movrel_at = std::collections::BTreeMap::<usize, (Vec<usize>, Vec<Value>)>::new();
         for (b, block) in p.blocks.iter().enumerate() {
+            let shaped = index_retries.is_some() && index_retry_loop(p, b);
+            found.loops += u32::from(shaped);
+            if !every && !shaped {
+                continue;
+            }
             for (i, inst) in block.insts.iter().enumerate() {
                 if !inst.name().starts_with("v_movrel") {
                     continue;
@@ -403,9 +519,13 @@ pub fn track(
         for (block, (accesses, mut reads)) in movrel_at {
             reads.sort_unstable();
             if let Ok(proof) = t.waterfall(block, &accesses, &reads) {
+                found.proven += u32::from(index_retries.is_some() && index_retry_loop(p, block));
                 out.waterfall.compares.extend(proof.compares);
                 out.waterfall.reads.extend(proof.reads);
             }
+        }
+        if index_retries.is_some() {
+            INDEX_RETRIES.set(Some(found));
         }
     }
     out.lane_copied = t.lane_copied.take();

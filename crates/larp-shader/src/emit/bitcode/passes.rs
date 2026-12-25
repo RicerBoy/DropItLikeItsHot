@@ -27,8 +27,8 @@
 use super::Module;
 use super::opt::lmb;
 use super::opt::{
-    BARRIERS, CFG, DEAD, DIAMONDS, FACTS, FIXED, FOLD, HEAP_HOIST, LEGACY_SWEEP, LICM, LINEAR, LOADS, NARROW, OptContext, REUSE, SCAN,
-    SELECT_TREES, TABLE_LOADS, VODKA, WATERFALL, WAVE_UNIFORM, WIDE,
+    BARRIERS, CFG, DEAD, DIAMONDS, FACTS, FIXED, FOLD, HEAP_HOIST, LEGACY_SWEEP, LICM, LINEAR, LIST_WORDS, LOADS, NARROW, OptContext, REUSE, SCAN,
+    SELECT_TREES, SPREAD, TABLE_LOADS, VODKA, WATERFALL, WAVE_UNIFORM, WIDE,
 };
 
 #[path = "passes/stats.rs"]
@@ -154,6 +154,11 @@ pub(crate) static LINEAR_BLOCKS: Pass = pass("linear", "blocks reached by one ju
 pub(crate) static D2_WAVESPLIT: Pass = pass("d2-wavesplit", "wave operations on wave-uniform values folded", |m, cx| m.pass_wavesplit(cx.ctx));
 pub(crate) static D2_LDSRANGE: Pass = pass("d2-ldsrange", "LDS bounds checks a proven index range makes true left out", |m, cx| m.pass_ldsrange(cx.ctx));
 pub(crate) static D2_DESCHOIST: Pass = pass("d2-deschoist", "descriptor and address work hoisted, adjacent scalar SRV loads merged", |m, cx| m.pass_deschoist(cx.ctx));
+/// `LARP_LIST_WORDS_EARLY` (`opt::LIST_WORDS`, `opt/list_words.rs`): before the table reads,
+/// which then find the moved reads one above the other; the rounds after it make reads of one
+/// dword one.
+pub(crate) static LIST_WORDS_PASS: Pass =
+    pass("list-words", "reads of the table lists made in the entry block where their places are known there", |m, _| m.hoist_list_words() > 0);
 pub(crate) static TABLE_READS: Pass =
     pass("table-loads", "reads of one table a few bytes apart, one above the other, as one", |m, _| m.merge_table_loads(false).any());
 /// `LARP_LEGACY_SWEEP` (`opt::LEGACY_SWEEP`): with `opt::lmb`'s [`lmb::FLM3`] in the program.
@@ -167,6 +172,10 @@ pub(crate) static LEGACY_SWEEP_PASS: Pass =
     });
 pub(crate) static D2_BARRIER: Pass = pass("d2-barrier", "group barriers a shader does not need left out or narrowed", |m, cx| m.pass_barrier(cx.ctx));
 pub(crate) static D2_MEMFENCE: Pass = pass("d2-memfence", "adjacent memory fences coalesced", |m, cx| m.pass_memfence(cx.ctx));
+/// Only in a compute program whose group size is known (`Cx::ctx`); after the others, so the
+/// branches it reads are folded, and before dead code, which takes what it leaves.
+pub(crate) static SPREAD_SERIAL: Pass =
+    pass("spread", "one thread's group memory clear and integer sums spread over the group", |m, cx| m.spread_serial(cx.ctx));
 pub(crate) static DEAD_CODE: Pass = Pass {
     gives: Facts::ALL,
     ..pass("dead", "instructions without an effect that nothing reads, unused declarations and tables", |m, _| {
@@ -268,7 +277,7 @@ static ROUND: [Slot; 10] = [
 static ROUND_AFTER_D2: [Slot; 2] = [slot(&MERGE, MERGED), slot(&PRUNE, FOLD)];
 
 /// The order of the clean-up: what `Module::optimise_full` did in code before the manager.
-pub(crate) static ORDER: [Stage; 23] = [
+pub(crate) static ORDER: [Stage; 25] = [
     Stage::Rounds { max: 4, when: ROUNDS, body: &ROUND, after: &[] },
     Stage::Once(slot(&LOOP_INVARIANTS, LICM)),
     Stage::Once(lmb_slot(&LMB_LOOP_READS, lmb::LOOP_READS)),
@@ -287,6 +296,7 @@ pub(crate) static ORDER: [Stage; 23] = [
     Stage::Once(slot(&D2_DESCHOIST, D2)),
     Stage::Once(slot(&D2_BARRIER, D2)),
     Stage::Once(slot(&D2_MEMFENCE, D2)),
+    Stage::Once(slot(&LIST_WORDS_PASS, LIST_WORDS)),
     Stage::Once(slot(&TABLE_READS, TABLE_LOADS)),
     // (after everything that can make a factor a read or a constant late; the rounds fold
     // what a guard that went leaves, dead code takes the unread tests)
@@ -295,8 +305,9 @@ pub(crate) static ORDER: [Stage; 23] = [
         max: 4,
         when: MERGED as u64,
         body: &ROUND_AFTER_D2,
-        after: &[&D2_WAVESPLIT, &D2_LDSRANGE, &D2_DESCHOIST, &D2_BARRIER, &D2_MEMFENCE, &TABLE_READS, &LEGACY_SWEEP_PASS],
+        after: &[&D2_WAVESPLIT, &D2_LDSRANGE, &D2_DESCHOIST, &D2_BARRIER, &D2_MEMFENCE, &LIST_WORDS_PASS, &TABLE_READS, &LEGACY_SWEEP_PASS],
     },
+    Stage::Once(slot(&SPREAD_SERIAL, SPREAD)),
     Stage::Once(slot(&DEAD_CODE, DEAD)),
     Stage::Once(slot(&NARROW_LOADS, NARROW)),
     Stage::Once(slot(&BARRIER_RUNS, BARRIERS)),
@@ -333,7 +344,7 @@ impl Selection {
             let _the_switch = crate::emit::shader_d2;
             all & super::opt::D2_TEST != 0
         };
-        Self { mask: all & (super::opt::MODULE | TABLE_LOADS | LEGACY_SWEEP), d2, lmb: lmb::passes() }
+        Self { mask: all & (super::opt::MODULE | TABLE_LOADS | LEGACY_SWEEP | LIST_WORDS), d2, lmb: lmb::passes() }
     }
 
     /// The selection of pass bits as a test gives them (`opt::D2_TEST`'s for D2), with a
@@ -569,6 +580,27 @@ mod tests {
         assert_eq!(Pipeline::build(&Selection { mask: DEFAULT | VODKA | LEGACY_SWEEP, d2: true, lmb: lmb::ALL }).gaps(), Vec::<String>::new());
     }
 
+    /// `LARP_LIST_WORDS_EARLY`: after the D2 passes, before the table reads, the rounds after
+    /// it when it changed something; not a bit of `LARP_SHADER_OPT`.
+    #[test]
+    fn the_list_words_come_before_the_table_reads() {
+        let with = names(&Selection { mask: DEFAULT | VODKA | TABLE_LOADS | LIST_WORDS, d2: true, lmb: 0 });
+        let without = names(&Selection { mask: DEFAULT | VODKA | TABLE_LOADS, d2: true, lmb: 0 });
+        let at = with.iter().position(|n| n == "list-words").expect("the pass");
+        assert_eq!(with[at - 1], "d2-memfence");
+        assert_eq!(with[at + 1], "table-loads");
+        let mut left = with.clone();
+        left.remove(at);
+        assert_eq!(left, without);
+        let alone = names(&Selection { mask: DEFAULT | LIST_WORDS, d2: false, lmb: 0 });
+        let at = alone.iter().position(|n| n == "list-words").expect("the pass without D2");
+        assert_eq!(alone[at + 1], "if changed: 4x[merge prune]");
+        assert_eq!(ALL & LIST_WORDS, 0);
+        assert_eq!(super::super::opt::D2_TEST & LIST_WORDS, 0);
+        assert_eq!((D2 | TABLE_LOADS | LEGACY_SWEEP) & LIST_WORDS, 0);
+        assert_eq!(Pipeline::build(&Selection { mask: DEFAULT | VODKA | LIST_WORDS, d2: true, lmb: lmb::ALL }).gaps(), Vec::<String>::new());
+    }
+
     #[test]
     fn pass_names_are_their_own_and_every_pass_has_a_place() {
         let all = Pipeline::build(&Selection { mask: ALL, d2: true, lmb: 0 }).passes();
@@ -578,7 +610,7 @@ mod tests {
         let before = names.len();
         names.dedup();
         // `merge` and `prune` have three places each, vodka's of the rounds two, the others one.
-        assert_eq!((before, names.len()), (9 + 1 + 9 + 2 + 5 + 2 + 3 + 1, 21));
+        assert_eq!((before, names.len()), (9 + 1 + 9 + 2 + 5 + 2 + 1 + 3 + 1, 22));
         assert!(all.iter().all(|p| !p.about.is_empty()));
     }
 

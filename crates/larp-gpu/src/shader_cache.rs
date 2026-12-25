@@ -118,6 +118,14 @@ fn build_unworded() -> &'static [u8; 32] {
     BUILD.get_or_init(|| build_key(&["LARP_TABLE_WORDS"]))
 }
 
+/// [`build`] of the same run without `LARP_CONST_ROOT_HOST_BOUNDS`: the key of a program's
+/// bounded form ([`host_shader_bounded`]), whose cache entries are those of a run with the
+/// switch unset.
+fn build_bounded() -> &'static [u8; 32] {
+    static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
+    BUILD.get_or_init(|| build_key(&["LARP_CONST_ROOT_HOST_BOUNDS"]))
+}
+
 /// [`build`]'s key, with the switches of `unset` taken as unset.
 fn build_key(unset: &[&str]) -> [u8; 32] {
     let limit = larp_shader::emit::loop_limit();
@@ -164,6 +172,11 @@ fn build_key(unset: &[&str]) -> [u8; 32] {
     // And whether its waves are all of one size, where the conservative translation
     // leaves the wave-size pin out (`host_shader_conservative`).
     hash.update(&[u8::from(larp_shader::emit::pin_droppable(32)), u8::from(larp_shader::emit::pin_droppable(64))]);
+    // `LARP_F16_ALU_NATIVE` acts only on a card with native 16-bit operations: with it asked,
+    // whether this one has them (without it, nothing: the key of every other run is as it was).
+    if larp_shader::emit::f16_alu_native_asked() {
+        hash.update(&[0xF1, u8::from(larp_shader::emit::host_native16())]);
+    }
     // So are the switches a translation reads: without them here a
     // run with a translator switch set is served the translations an
     // earlier run of the same executable cached with the switch unset.
@@ -203,6 +216,12 @@ fn key_value(
     } else if KEYED_IN_FORCE.contains(&name) {
         let on = dilih_core::switch::find(name).is_some_and(|s| s.on_for(value(name).as_deref()));
         on.then(|| "1".into())
+    } else if name == "LARP_LAMP_BYTE_DECODE" {
+        // (in force only with the shadow atlas layout, `larp_shader::emit::lamp_byte_decode`, a
+        // switch of the key of the atlas programs alone: so a run with the layout off is never
+        // served the decoded lighting)
+        let on = |n: &str| dilih_core::switch::find(n).is_some_and(|s| s.on_for(value(n).as_deref()));
+        (on(name) && on("LARP_SHADOW_ATLAS_LAYOUT")).then(|| "1".into())
     } else if name == "LARP_FMA_SPLIT_ONLY" {
         match value(name) {
             // (a value that is not text names no program and is no off word: kept as it is)
@@ -216,7 +235,7 @@ fn key_value(
 
 /// The on/off switches of the key that are on by default and keyed by whether they are on
 /// ([`key_value`]), not by the environment's text.
-const KEYED_IN_FORCE: [&str; 7] = [
+const KEYED_IN_FORCE: [&str; 8] = [
     "LARP_TILED_CB_LOCAL",
     "LARP_LMB_FLM3",
     "LARP_LMB_FLM3_CLASS",
@@ -224,6 +243,9 @@ const KEYED_IN_FORCE: [&str; 7] = [
     "LARP_SHIFTED_RAW",
     "LARP_CS_CONST_ROOTS",
     "LARP_LANE_PAIRS_LDS",
+    // (on by default since 1.5 RC11: its bounded form's key, `build_bounded`, leaves it out,
+    // which must not be the key of a run with it unset)
+    "LARP_CONST_ROOT_HOST_BOUNDS",
 ];
 
 /// The part of [`build`]'s key for the switches a translation reads: each of `names`, in
@@ -374,6 +396,14 @@ pub(crate) fn host_shader_unlmb(container: &[u8]) -> Result<HostShader, String> 
     translation(container, "shader.dxil", build_unlmb(), translate)
 }
 
+/// [`host_shader`] as a run without `LARP_CONST_ROOT_HOST_BOUNDS` makes and keys it: a
+/// program's bounded form, which a dispatch with a root constant buffer's view shorter than the
+/// program reads runs (`crate::pipeline::host::HostPipeline::bounded`).
+pub(crate) fn host_shader_bounded(container: &[u8]) -> Result<HostShader, String> {
+    use larp_shader::emit::with_const_root_guards as bounded;
+    bounded(|| translation(container, "shader.dxil", build_bounded(), |c: &[u8]| bounded(|| translate_said(c))))
+}
+
 fn translate_said(c: &[u8]) -> Result<HostShader, String> {
     let r = larp_shader::emit::translate(c).map_err(|e| e.to_string());
     // (logged when translated, not on a cache hit: a translator change translates again)
@@ -384,7 +414,27 @@ fn translate_said(c: &[u8]) -> Result<HostShader, String> {
     if let Ok(host) = &r {
         note_coherent(c, host.stage);
     }
+    if let Some(served) = larp_shader::emit::last_local_shadow_retry() {
+        note_local_shadow_retry(served);
+    }
     r
+}
+
+/// `LARP_LOCAL_SHADOW_RETRY`: the translations of the local shadows' classifier this run whose
+/// retry loops were served in one pass, and those refused (the rule's form as without the switch).
+static LOCAL_SHADOW_RETRY: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// `LARP_LOCAL_SHADOW_RETRY`: an `acted:` line for each translation of the classifier (on a cache
+/// miss only: a few a run), kept in the minimal log after the world starts (`larp_gpu::acted`).
+fn note_local_shadow_retry(served: bool) {
+    LOCAL_SHADOW_RETRY[usize::from(!served)].fetch_add(1, Ordering::Relaxed);
+    let [served, refused] = [0, 1].map(|k| LOCAL_SHADOW_RETRY[k].load(Ordering::Relaxed));
+    tracing::info!(target: "larp_gpu::acted", "{}", local_shadow_retry_line(served, refused));
+}
+
+/// [`note_local_shadow_retry`]'s line.
+fn local_shadow_retry_line(served: u64, refused: u64) -> String {
+    format!("LARP_LOCAL_SHADOW_RETRY acted: programs served in one pass {served}, refused {refused}")
 }
 
 /// `LARP_GLC_COHERENT`: programs translated with views declared globally coherent, those views,
@@ -661,6 +711,16 @@ fn encode(s: &HostShader) -> Vec<u8> {
     }
     word(&mut out, s.table_roots.len() as u32);
     out.extend(&s.table_roots);
+    // (`LARP_STATIC_VIEWS`: only where there are any, so every other entry reads as before)
+    if !s.static_views.is_empty() {
+        word(&mut out, s.static_views.len() as u32);
+        for v in &s.static_views {
+            let values = [v.reg, v.table, u8::from(v.uav), v.shape, v.component, v.count].map(u32::from);
+            for value in values.into_iter().chain([v.entry]) {
+                word(&mut out, value);
+            }
+        }
+    }
     out
 }
 
@@ -757,6 +817,16 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         });
     }
     let table_roots = r.list()?;
+    let mut static_views = Vec::new();
+    if !r.0.is_empty() {
+        let n = r.word()? as usize;
+        static_views.reserve(n.min(larp_shader::emit::STATIC_SRVS_MAX + larp_shader::emit::STATIC_UAVS_MAX));
+        for _ in 0..n {
+            let mut small = || u8::try_from(r.word()?).ok();
+            let (reg, table, uav, shape, component, count) = (small()?, small()?, small()?, small()?, small()?, small()?);
+            static_views.push(larp_shader::emit::StaticView { reg, table, entry: r.word()?, uav: uav != 0, shape, component, count });
+        }
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -774,6 +844,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         slot_views,
         const_roots,
         table_roots,
+        static_views,
     })
 }
 
@@ -957,6 +1028,14 @@ fn the_registry_keys_the_cache_as_the_hand_kept_list_did() {
         "LARP_GLC_COHERENT",
         "LARP_PACKED_SHIFT",
         "LARP_FLM3_FAST",
+        "LARP_SPREAD_SERIAL",
+        "LARP_LIST_WORDS_EARLY",
+        "LARP_STATIC_VIEWS",
+        "LARP_WAVE64_LEAN",
+        "LARP_CONST_ROOT_HOST_BOUNDS",
+        "LARP_F16_ALU_NATIVE",
+        "LARP_LAMP_BYTE_DECODE",
+        "LARP_COMPOSITE_LEAN",
     ];
     // (the switches a plain twin's key leaves out are all among them)
     assert_eq!(&ADDED_SINCE_1_4_1[5..11], &larp_shader::emit::LMB_SWITCHES[..6]);
@@ -988,6 +1067,22 @@ fn the_registry_keys_the_cache_as_the_hand_kept_list_did() {
     }
 }
 
+/// `LARP_LAMP_BYTE_DECODE` keys `1` only where it is in force: set on, with the shadow atlas
+/// layout on (its default).
+#[cfg(test)]
+#[test]
+fn the_lamp_byte_decode_keys_what_is_in_force() {
+    const NAME: &str = "LARP_LAMP_BYTE_DECODE";
+    let key = |environment: &[(&str, &str)]| {
+        key_value(NAME, None, |n| environment.iter().find(|(m, _)| *m == n).map(|(_, v)| std::ffi::OsString::from(v)))
+    };
+    assert_eq!(key(&[]), None);
+    assert_eq!(key(&[(NAME, "0")]), None);
+    assert_eq!(key(&[(NAME, "1")]), Some("1".into()));
+    assert_eq!(key(&[(NAME, " 1 "), ("LARP_SHADOW_ATLAS_LAYOUT", "1")]), Some("1".into()));
+    assert_eq!(key(&[(NAME, "1"), ("LARP_SHADOW_ATLAS_LAYOUT", "0")]), None);
+}
+
 /// A plain twin's key (`LARP_TABLE_WORDS_LIVE`, `LARP_MESH_FOLD_LIVE`, `LARP_TILED_CB_LOCAL_LIVE`,
 /// `LARP_LMB_PASSES_LIVE`) is the key of the same run without its switches, and not the run's own.
 #[cfg(test)]
@@ -1002,7 +1097,8 @@ fn a_twins_key_is_the_key_without_its_switches() {
     let lmb: &[&str] = &larp_shader::emit::LMB_SWITCHES;
     // The switches on by default, turned off: the environment every twin's key is compared in
     // but for its own switches.
-    const OFF: [(&str, &str); 8] = [
+    const OFF: [(&str, &str); 9] = [
+        ("LARP_CONST_ROOT_HOST_BOUNDS", "0"),
         ("LARP_LANE_PAIRS_LDS", "0"),
         ("LARP_CS_CONST_ROOTS", "0"),
         ("LARP_TILED_CB_LOCAL", "0"),
@@ -1017,6 +1113,9 @@ fn a_twins_key_is_the_key_without_its_switches() {
     // not the run's own, where its switches are on by default.
     assert_eq!(key(&[], &["LARP_TILED_CB_LOCAL"]), key(&[("LARP_TILED_CB_LOCAL", "0")], &[]));
     assert_ne!(key(&[], &["LARP_TILED_CB_LOCAL"]), key(&[], &[]));
+    // (and a program's bounded form, `build_bounded`, is not the default run's unbounded one)
+    assert_eq!(key(&[], &["LARP_CONST_ROOT_HOST_BOUNDS"]), key(&[("LARP_CONST_ROOT_HOST_BOUNDS", "0")], &[]));
+    assert_ne!(key(&[], &["LARP_CONST_ROOT_HOST_BOUNDS"]), key(&[], &[]));
     let lmb_off: &[(&str, &str)] = &[("LARP_LMB_FLM3", "off"), ("LARP_LMB_FLM3_CLASS", "0"), ("LARP_LMB_GUARD_SELECTS", "0")];
     assert_eq!(key(&[], lmb), key(lmb_off, &[]));
     assert_ne!(key(&[], lmb), key(&[], &[]));
@@ -1079,4 +1178,43 @@ fn the_fold_in_force_keys_the_cache() {
     }
     assert_ne!(key(Some("v1"), nvidia, &[]), folded);
     assert_ne!(key(Some("v1"), nvidia, &[]), plain);
+}
+
+/// `LARP_STATIC_VIEWS`: a translation with views of its own table reads back as it was written,
+/// and one without them is written as before the switch (no more bytes).
+#[cfg(test)]
+#[test]
+fn static_views_read_back_and_leave_other_entries_as_they_were() {
+    use larp_shader::emit::{HostShader, StaticView};
+    let mut s = HostShader {
+        stage: larp_shader::HwStage::Cs,
+        dxil: vec![1, 2, 3],
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: vec![larp_shader::emit::SLOT_TABLES],
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0; 2],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+        const_roots: Vec::new(),
+        table_roots: vec![1],
+        static_views: Vec::new(),
+    };
+    let plain = encode(&s);
+    assert_eq!(decode(&plain).as_ref(), Some(&s));
+    s.static_views = vec![
+        StaticView { reg: 0, table: 1, entry: 3, uav: false, shape: 2, component: 9, count: 4 },
+        StaticView { reg: 1, table: 2, entry: 700, uav: false, shape: 10, component: 5, count: 1 },
+        StaticView { reg: 0, table: 1, entry: 9, uav: true, shape: 7, component: 4, count: 2 },
+    ];
+    let with = encode(&s);
+    assert_eq!(&with[..plain.len()], &plain[..]);
+    assert_eq!(decode(&with).as_ref(), Some(&s));
+    // a cut entry reads as none
+    assert!(decode(&with[..with.len() - 4]).is_none());
 }

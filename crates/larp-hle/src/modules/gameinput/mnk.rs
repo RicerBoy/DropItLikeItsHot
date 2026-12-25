@@ -226,6 +226,55 @@ struct Bindings {
     /// mouse's trigger keys the shoulders; flying, the look keys pitch and
     /// roll and the side keys yaw ([`seat_pad`]).
     vehicle_keys: bool,
+    /// Photo mode's keys (#460, `crate::photomode`): `PhotoLT`, `PhotoRT` (held, the
+    /// triggers: the zoom) and `PhotoAngle` (held, the mouse is the right stick); `None`:
+    /// the default ([`photo_keys`]), `none`: no key.
+    photo: [Option<Vec<u8>>; 3],
+}
+
+/// The names of the photo mode lines, in [`Bindings::photo`]'s order.
+const PHOTO_LINES: [&str; 3] = ["PhotoLT", "PhotoRT", "PhotoAngle"];
+
+/// Photo mode's keys: LT, RT, the angle's. Where the file has no line for one: the left
+/// mouse button for LT, the right for RT (on the title's menus they press nothing
+/// else), and Mouse4 for the angle unless another line binds it (a player's own
+/// binding wins).
+fn photo_keys(b: &Bindings) -> [Vec<u8>; 3] {
+    const MOUSE4: u8 = 5;
+    let bound = |vk: u8| {
+        b.buttons.iter().any(|(k, _)| *k == vk)
+            || b.axes.iter().flatten().any(|k| *k == vk)
+            || b.stick_mouse.contains(&vk)
+            || b.sprint.contains(&vk)
+            || b.shoulders.iter().any(|(k, _)| *k == vk)
+            || b.photo.iter().flatten().flatten().any(|k| *k == vk)
+    };
+    let mut keys = [vec![1], vec![2], if bound(MOUSE4) { Vec::new() } else { vec![MOUSE4] }];
+    for (key, line) in keys.iter_mut().zip(&b.photo) {
+        if let Some(line) = line {
+            key.clone_from(line);
+        }
+    }
+    keys
+}
+
+/// The triggers photo mode's keys hold now (left, right; 0 or 1), from [`sample`].
+static PHOTO_TRIGGERS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
+/// [`PHOTO_TRIGGERS`]: what the stand-in pad's triggers carry under native input too.
+pub(super) fn photo_triggers() -> [f32; 2] {
+    [0, 1].map(|i| f32::from_bits(PHOTO_TRIGGERS[i].load(Relaxed)))
+}
+
+/// In photo mode, the stand-in pad's buttons the menus' mouse makes (`menumouse`), without
+/// those of the mouse buttons photo mode's keys took (left A, right B, the side buttons the
+/// shoulders).
+fn photo_masked(buttons: u32, keys: &[Vec<u8>; 3]) -> u32 {
+    let taken = |vk: u8| keys.iter().flatten().any(|k| *k == vk);
+    [(1u8, A), (2, B), (5, LEFT_SHOULDER), (6, RIGHT_SHOULDER)]
+        .into_iter()
+        .filter(|(vk, _)| taken(*vk))
+        .fold(buttons, |v, (_, bit)| v & !bit)
 }
 
 fn key(name: &str) -> Option<u8> {
@@ -378,6 +427,16 @@ fn bind_line(b: &mut Bindings, look_scale: &mut f32, n: usize, line: &str) -> Re
         b.aim.invert_y = flag(input).ok_or_else(err)?;
         return Ok(());
     }
+    if let Some(i) = PHOTO_LINES.iter().position(|name| name.eq_ignore_ascii_case(out)) {
+        // `none`: no key for it; else keys, as any line's.
+        let keys = if input.trim().eq_ignore_ascii_case("none") {
+            Vec::new()
+        } else {
+            input.split(',').map(|k| key(k).ok_or_else(err)).collect::<Result<Vec<_>, _>>()?
+        };
+        b.photo[i].get_or_insert_with(Vec::new).extend(keys);
+        return Ok(());
+    }
     let keys = input.split(',').map(|k| key(k).ok_or_else(err)).collect::<Result<Vec<_>, _>>()?;
     if !out.eq_ignore_ascii_case("StickMouse") {
         b.alt_bound |= keys.iter().copied().any(is_alt);
@@ -415,6 +474,7 @@ fn parse(file: &str) -> Result<Bindings, String> {
         aim: AimSettings::default(),
         vehicle_keys: true,
         skipped: Vec::new(),
+        photo: Default::default(),
     };
     // A byte-order mark (Notepad, PowerShell 5's `Set-Content -Encoding utf8`) is no binding
     // (from iceboerg00's 4.5.1).
@@ -818,6 +878,9 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
         *wheel() = Wheel::default();
         MENU_STICK.store(false, Relaxed);
         MENU_SHOULDERS.store(0, Relaxed);
+        for slot in &PHOTO_TRIGGERS {
+            slot.store(0, Relaxed);
+        }
         crate::native::set_menu_stick([0.0; 2]);
         return Some(PadState::default());
     }
@@ -839,8 +902,27 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     // In the game's menus and map too, while the window has the focus (`LARP_MOUSE_CONFINE`).
     crate::mouselook::confine(hwnd, !free);
     let ui = crate::mouselook::ui_mode();
-    // `LARP_MENU_STICK_MOUSE`: its key held on a menu, the mouse is the right stick.
-    let menu_stick = menu_stick_mouse() && {
+    // Photo mode (#460): its keys, the mouse buttons the triggers (the zoom) and the angle
+    // key making the mouse the right stick.
+    let photo = (ui == UiMode::Menu && !free && crate::photomode::active()).then(|| photo_keys(b));
+    let photo_held = |vks: &[u8]| {
+        vks.iter().copied().any(|vk| {
+            if is_mouse_button(vk) {
+                // SAFETY: a plain Win32 query.
+                unsafe { GetAsyncKeyState(vk.into()) < 0 }
+            } else {
+                key_held(keys, vk)
+            }
+        })
+    };
+    let photo_angle = photo.as_ref().is_some_and(|p| photo_held(&p[2]));
+    let photo_triggers = photo.as_ref().map_or([0.0; 2], |p| [&p[0], &p[1]].map(|vks| f32::from(u8::from(photo_held(vks)))));
+    for (slot, v) in PHOTO_TRIGGERS.iter().zip(photo_triggers) {
+        slot.store(v.to_bits(), Relaxed);
+    }
+    // `LARP_MENU_STICK_MOUSE`: its key held on a menu, the mouse is the right stick; and
+    // photo mode's angle key held.
+    let menu_stick = photo_angle || (menu_stick_mouse() && {
         static ALT: Mutex<AltGuard> = Mutex::new(AltGuard { system: false });
         let keys_for = menu_stick_keys(b);
         let alt_only = !keys_for.is_empty() && keys_for.iter().copied().all(is_alt);
@@ -859,9 +941,9 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
             down
         };
         menu_stick_wanted(true, ui, down, free)
-    };
+    });
     if MENU_STICK.swap(menu_stick, Relaxed) != menu_stick {
-        tracing::info!(on = menu_stick, "mouse: the menus' stick (LARP_MENU_STICK_MOUSE)");
+        tracing::info!(on = menu_stick, "mouse: the menus' stick (LARP_MENU_STICK_MOUSE, or photo mode's angle key)");
     }
     if !menu_stick {
         m.anchor = None;
@@ -936,7 +1018,11 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
         forget_buttons();
     }
     let swallowed = SWALLOWED.fetch_and(physical, Relaxed) & physical;
-    let ui_pad = super::menumouse::pad(ui, physical);
+    let mut ui_pad = super::menumouse::pad(ui, physical);
+    if let Some(keys) = &photo {
+        // Photo mode: the mouse buttons its keys took press only those (no A, B or shoulder).
+        ui_pad.buttons = photo_masked(ui_pad.buttons, keys);
+    }
     static START: OnceLock<Instant> = OnceLock::new();
     let ms = now.duration_since(*START.get_or_init(|| now)).as_millis() as u64;
     let wheel_key = wheel().poll(ms);
@@ -957,8 +1043,8 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     let buttons = b.buttons.iter().filter(|(vk, _)| held(*vk)).fold(ui_pad.buttons, |v, (_, bit)| v | bit) | sprint_buttons;
     let pad = PadState {
         buttons,
-        left_trigger: axes[0].max(ui_pad.left_trigger),
-        right_trigger: axes[1].max(ui_pad.right_trigger),
+        left_trigger: axes[0].max(ui_pad.left_trigger).max(photo_triggers[0]),
+        right_trigger: axes[1].max(ui_pad.right_trigger).max(photo_triggers[1]),
         left_x: axes[3] - axes[2],
         left_y: axes[5] - axes[4],
         // The look keys over the mouse while one is held.
@@ -1373,5 +1459,46 @@ mod menu_stick_and_move_keys_tests {
         assert!(!g.step(true, false), "Tab let go, Alt still down from Alt+Tab");
         assert!(!g.step(false, false), "Alt let go");
         assert!(g.step(true, false), "Alt pressed again");
+    }
+}
+
+#[cfg(test)]
+mod photo_keys_tests {
+    use super::{A, B, LEFT_SHOULDER, RIGHT_SHOULDER, X, parse, photo_keys, photo_masked};
+
+    const DEFAULT: &str = include_str!("bindings.txt");
+    const CLASSIC: &str = include_str!("bindings-classic.txt");
+
+    #[test]
+    fn photo_mode_zooms_on_the_mouse_buttons_and_turns_the_angle_on_mouse4() {
+        for file in [DEFAULT, CLASSIC] {
+            let b = parse(file).unwrap();
+            assert!(b.skipped.is_empty());
+            assert_eq!(photo_keys(&b), [vec![1], vec![2], vec![5]]);
+        }
+    }
+
+    #[test]
+    fn the_players_own_lines_win() {
+        // Their own photo lines, and `none`.
+        let b = parse("A = Space\nPhotoLT = Q\nPhotoRT = E, Mouse2\nPhotoAngle = none").unwrap();
+        assert!(b.skipped.is_empty(), "{:?}", b.skipped);
+        assert_eq!(photo_keys(&b), [vec![b'Q'], vec![b'E', 2], vec![]]);
+        // Mouse4 bound to something else: no angle key unless one is named.
+        let b = parse("A = Space\nLB = Mouse4").unwrap();
+        assert_eq!(photo_keys(&b)[2], Vec::<u8>::new());
+        let b = parse("A = Space\nLB = Mouse4\nPhotoAngle = Mouse5").unwrap();
+        assert_eq!(photo_keys(&b)[2], vec![6]);
+        // A key that does not read is left out as any line's.
+        assert_eq!(parse("A = Space\nPhotoLT = Shft").unwrap().skipped, ["line 2: PhotoLT = Shft"]);
+    }
+
+    #[test]
+    fn the_buttons_photo_mode_takes_press_nothing_else_there() {
+        let keys = [vec![1], vec![2], vec![5]];
+        assert_eq!(photo_masked(A | B | LEFT_SHOULDER | RIGHT_SHOULDER | X, &keys), RIGHT_SHOULDER | X);
+        // Keys, not the mouse buttons: the menus' mouse keeps them.
+        let keys = [vec![b'Q'], vec![b'E'], vec![]];
+        assert_eq!(photo_masked(A | B | LEFT_SHOULDER, &keys), A | B | LEFT_SHOULDER);
     }
 }

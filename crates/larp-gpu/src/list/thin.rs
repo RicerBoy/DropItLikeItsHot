@@ -144,6 +144,7 @@ pub(crate) fn active() -> bool {
 }
 
 mod adapt;
+mod demand;
 mod prio;
 
 /// `LARP_DEFER_LISTS=auto` ([`adapt`]).
@@ -531,6 +532,9 @@ pub(crate) struct Recording {
     /// Chunks handed over, and translated.
     handed: AtomicU64,
     translated: AtomicU64,
+    /// `LARP_TRANSLATOR_DEMAND_PRIO`: who is blocked on it and which thread of
+    /// ours runs it ([`demand`]).
+    demand: demand::Demand,
 }
 
 #[derive(Default)]
@@ -561,6 +565,7 @@ impl Recording {
             abandoned: AtomicBool::new(false),
             handed: AtomicU64::new(0),
             translated: AtomicU64::new(0),
+            demand: demand::Demand::new(),
         }
     }
 
@@ -595,6 +600,8 @@ impl Recording {
     /// has taken it.
     fn wait(self: &Arc<Self>, whole: bool) {
         let target = self.handed.load(Acquire);
+        // (`LARP_TRANSLATOR_DEMAND_PRIO`: from the first sleep on, a thread of ours running it is raised.)
+        let mut demanding: Option<demand::Waiting> = None;
         loop {
             let finished = if whole { self.done() } else { self.translated.load(Acquire) >= target };
             if finished {
@@ -607,10 +614,19 @@ impl Recording {
             // (`LARP_THIN_PRIORITY=demand`: a thread of ours has it; raised while this waits.
             // Before the lock below, which that thread takes to note what it translated.)
             prio::waiting_for(Arc::as_ptr(self) as usize);
-            let inner = held(&self.inner);
+            let mut inner = held(&self.inner);
             let finished = if whole { self.done() } else { self.translated.load(Acquire) >= target };
             if finished {
                 return;
+            }
+            if demanding.is_none() && crate::cpuports::translator_demand_prio() {
+                drop(inner);
+                demanding = demand::waits(self);
+                inner = held(&self.inner);
+                let finished = if whole { self.done() } else { self.translated.load(Acquire) >= target };
+                if finished {
+                    return;
+                }
             }
             self.waiters.fetch_add(1, AcqRel);
             // (Timed: a chunk handed after the check is told too, but a
@@ -793,8 +809,11 @@ fn start() {
                     }
                 };
                 {
-                    // (`LARP_THIN_PRIORITY=demand`: raised while a thread waits for it.)
+                    // (`LARP_THIN_PRIORITY=demand`: raised while a thread waits for it.
+                    // `LARP_TRANSLATOR_DEMAND_PRIO`: above normal while a title thread is
+                    // blocked on it; with it on, the first never raises.)
                     let _running = prio::running(i, Arc::as_ptr(&recording) as usize);
+                    let _working = demand::working(&recording);
                     recording.run_guarded();
                 }
                 prio::report();
@@ -889,6 +908,9 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
     }
     if !pending.is_empty() {
+        // (`LARP_TRANSLATOR_DEMAND_PRIO`: threads of ours that run, or take, a
+        // recording of this submission are raised until it has them all.)
+        let _demanding: Vec<demand::Waiting> = pending.iter().filter_map(demand::waits).collect();
         // Promote every queued recording in this blocking submission to the
         // front of `READY` (preserving batch order) and immediately claim one
         // for this thread if available.

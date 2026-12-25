@@ -518,6 +518,9 @@ pub(crate) struct State {
     entry_cache: entrycache::EntryCache,
     /// `LARP_RECORD_PACK`: the input buffer views last set on the host list.
     ia: iacache::IaCache,
+    /// `LARP_STATIC_VIEWS`: the tables of stages' own views the list's binds made
+    /// ([`staticbind::StaticTables`]).
+    static_tables: staticbind::StaticTables,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -939,6 +942,7 @@ impl State {
         for (heap, first, n) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, first, n);
         }
+        self.static_tables.forget();
         self.held.clear();
         self.root_uav_slots.clear();
         // The lists name the slots given back: built again at their next
@@ -2218,6 +2222,9 @@ macro_rules! once {
     }};
 }
 
+/// `LARP_STATIC_VIEWS`: a stage's own table of views at a bind (after `once!`, which it uses).
+mod staticbind;
+
 /// Whether the vertex range `[first, first + count)` fits a buffer of `size` bytes at `stride`
 /// bytes a vertex, summed in u64: in u32 `first + count` wraps, and a wrapped range passed the
 /// guard with a tiny span for a huge draw (larpcity/larp #3546; GPL-3.0-or-later).
@@ -2345,6 +2352,7 @@ impl State {
             input_copies,
             entry_cache,
             ia,
+            static_tables,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2414,6 +2422,7 @@ impl State {
         input_copies.clear();
         entry_cache.invalidate();
         ia.forget();
+        static_tables.forget();
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -3621,6 +3630,16 @@ impl State {
                 );
                 return false;
             }
+            // `LARP_STATIC_VIEWS`: the stage's own table of views, from the lists just made.
+            if let Some(param) = stage.static_param {
+                let Some(gpu) = list_view.and_then(|_| self.static_table(stage, compute)) else {
+                    self.scratch.made = made;
+                    return false;
+                };
+                // SAFETY: an open list; the table lies in dynamic slots of the bound view heap
+                // that the list holds.
+                unsafe { self.sent.set(list, compute, param, Arg::Table, gpu) };
+            }
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
             let writes = t.stores;
@@ -3667,10 +3686,34 @@ impl State {
                     self.table_words(t, plan, compute, list_view.is_some(), &mut values);
                 }
                 // `LARP_CS_CONST_ROOTS`: the root constant buffers and their dwords.
-                if !stage.const_roots.is_empty() && !self.const_roots(list, stage, compute, list_view.is_some(), &mut values) {
-                    self.scratch.values = values;
-                    once!("draw: dropped, no memory to bind a root constant buffer at (LARP_CS_CONST_ROOTS)");
-                    return false;
+                if !stage.const_roots.is_empty() {
+                    let Some(short) = self.const_roots(list, stage, compute, list_view.is_some(), &mut values) else {
+                        self.scratch.values = values;
+                        once!("draw: dropped, no memory to bind a root constant buffer at (LARP_CS_CONST_ROOTS)");
+                        return false;
+                    };
+                    // `LARP_CONST_ROOT_HOST_BOUNDS`: a view short of the rows the program reads with
+                    // no bound runs the program's bounded form (made on first use), whose rows past
+                    // the view read 0; the same root signature and arguments.
+                    if larp_shader::emit::const_root_host_bounds_asked() && compute {
+                        let bounded = if short { p.bounded(stage) } else { None };
+                        crate::constroots::count_bounds(short, short && bounded.is_none());
+                        if short {
+                            let Some(pso) = bounded else {
+                                self.scratch.values = values;
+                                once!(
+                                    "draw: dropped (counted), a root constant buffer's view is shorter than the program \
+                                     reads and its bounded form could not be made (LARP_CONST_ROOT_HOST_BOUNDS)"
+                                );
+                                return false;
+                            };
+                            // SAFETY: an open list and a live pipeline with this root signature.
+                            unsafe { l.SetPipelineState(pso) };
+                            list.keep(pso);
+                            // (the next bind sets its own pipeline again)
+                            self.host_pipeline = pso.as_raw() as usize;
+                        }
+                    }
                 }
                 // `LARP_CS_TABLE_ROOTS`, `LARP_GFX_TABLE_ROOTS`: the tables' root constant buffers.
                 if !stage.table_roots.is_empty() && !self.table_roots(list, stage, compute, list_view.is_some(), &mut values) {
@@ -6472,7 +6515,9 @@ impl State {
     /// `LARP_CS_CONST_ROOTS`: binds the root constant buffer of each constant view `stage`'s
     /// program reads through one (`crate::constroots`), where the list word of its table entry
     /// says its constants lie (`listed`: the stage's lists were made), else at zeros; and puts
-    /// the view's dword in `values`. False if not even the zeros could be bound.
+    /// the view's dword in `values`. None if not even the zeros could be bound; else whether a
+    /// view is short of the rows the program reads (`LARP_CONST_ROOT_HOST_BOUNDS`, whose
+    /// programs read with no bound: [`crate::constroots::short`]).
     fn const_roots(
         &mut self,
         list: &HostList,
@@ -6480,15 +6525,19 @@ impl State {
         compute: bool,
         listed: bool,
         values: &mut [u32],
-    ) -> bool {
+    ) -> Option<bool> {
         let heap = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten();
+        let unbounded = larp_shader::emit::const_root_host_bounds_asked();
+        let mut short = false;
         for &(root, param, user) in &stage.const_roots {
             let word = if listed { self.list_word(compute, root.table, root.entry) } else { None };
             let placed = word.zip(heap).and_then(|(w, h)| crate::constroots::of_word(h, w));
             crate::constroots::count(placed.is_some());
-            let Some((gpu, dword)) = placed.or_else(crate::constroots::zeros) else {
-                return false;
-            };
+            if !compute {
+                crate::constroots::count_draw(placed.is_some());
+            }
+            let (gpu, dword) = placed.or_else(crate::constroots::zeros)?;
+            short |= unbounded && crate::constroots::short(dword, root.max_bytes);
             if let Some(v) = values.get_mut(user as usize) {
                 *v = dword;
             }
@@ -6496,7 +6545,7 @@ impl State {
             // the list holds, or the zeros (made for good).
             unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
         }
-        true
+        Some(short)
     }
 
     /// `LARP_CS_TABLE_ROOTS`, `LARP_GFX_TABLE_ROOTS`: binds the root constant buffer of each
@@ -7133,6 +7182,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
+            self.ui_plane_log();
             let hud = self.hud_viewport();
             let frontend = hud.or_else(|| if count == 3 && instances == 1 { self.native_frontend_viewport() } else { None });
             if let Some(viewport) = hud { self.set_hud_scissors(list, viewport); }
@@ -7323,6 +7373,40 @@ impl State {
         Some((read(constant(*table)?)?, "first-table"))
     }
 
+    /// `LARP_UI_PLANE_LOG=1` with a UI plane of the output's shape (`LARP_UI_PLANE=output`,
+    /// #383): one line for each kind of draw into the plane (its shaders, the first texture its
+    /// pixel stage reads, its viewport and the 2D transform of its vertex constants), up to
+    /// [`crate::ui_plane_log::LINES`]: what a loading screen's picture and the map's cursor are
+    /// drawn with, for fitting the one and moving the other.
+    fn ui_plane_log(&self) {
+        if !crate::ui_plane_log::on() {
+            return;
+        }
+        let Some(plane) = larp_core::ui_plane::chosen() else { return };
+        let &[target] = self.targets.as_slice() else { return };
+        let Some(resource) = crate::resource::host_copy_made(target as This) else { return };
+        // SAFETY: the shared host copy remains live for this query.
+        let desc = unsafe { resource.texture.GetDesc() };
+        if (desc.Width, desc.Height) != (u64::from(plane.0), plane.1) {
+            return;
+        }
+        let Some(pipeline) = self.host_pipeline() else { return };
+        let roots = self.roots_ref(false);
+        let texture = pipeline.stages.get(1).filter(|_| !pipeline.compute).and_then(|pixel| {
+            let used = pixel.plan.table_used.iter().filter(|u| u.kind == ResourceType::Srv).min_by_key(|u| u.lower_bound)?;
+            let &Root::Table(table) = roots.get(usize::from(used.slot))? else { return None };
+            let View::Shader(source, _) = crate::descriptor::view(table + u64::from(used.table_offset_dwords) * 4)? else { return None };
+            let source = crate::resource::host_copy_made(source as This)?;
+            // SAFETY: the shared host copy remains live for this query.
+            let d = unsafe { source.texture.GetDesc() };
+            Some((d.Width, d.Height, d.Format.0))
+        });
+        let shaders: Vec<&str> = pipeline.stages.iter().map(|s| s.shader.hash.as_str()).collect();
+        let viewport = self.viewports.first().map(|v| (v.TopLeftX, v.TopLeftY, v.Width, v.Height));
+        let placement = self.hud_placement(pipeline);
+        crate::ui_plane_log::draw(&shaders.join("+"), texture, viewport, placement.map(|(p, source)| (p.sx, p.tx, p.sy, p.ty, source)));
+    }
+
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
         let &(width, height) = larp_core::NATIVE_OUTPUT.get()?;
         if self.depth != 0 {
@@ -7499,6 +7583,7 @@ impl State {
             let recorded = self.record_before(list, false, || {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
+            self.ui_plane_log();
             let hud = self.hud_viewport();
             if let Some(viewport) = hud {
                 self.set_hud_scissors(list, viewport);

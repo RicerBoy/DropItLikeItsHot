@@ -24,7 +24,7 @@ use dilih_abi::binding::WordRead;
 
 use super::super::binding::TEST_TABLE_WORDS;
 use super::super::bitcode::opt::{
-    ALL, APART, D2_TEST, DEAD, DEFAULT, DXIL_OPT, EXACT, FOLD, OptContext, TABLE_LOADS, VODKA, every_pass_shader, random_program,
+    ALL, APART, D2_TEST, DEAD, DEFAULT, DXIL_OPT, EXACT, FOLD, OptContext, SPREAD, TABLE_LOADS, VODKA, every_pass_shader, random_program,
     tests::build_random_module,
 };
 use super::super::{TEST_CLASS_TESTS, TEST_FAST_FP, TEST_SHADER_OPT, TEST_SMEM_VEC};
@@ -81,7 +81,9 @@ fn rows() -> Vec<Row> {
         Row { class_tests: Some(true), ..row("LARP_NATIVE_CLASS_TESTS=1", UNSET) },
     ];
     // Each pass alone, and every pass but one (with and without D2): the order's every gate.
-    for bit in (0..32).map(|b| 1u32 << b).filter(|b| ALL & b != 0) {
+    // (`SPREAD`, off by default and changing no program of the corpus, is held to the rows
+    // without it by `the_spread_pass_changes_no_program_of_the_corpus`; "every pass" has it.)
+    for bit in (0..32).map(|b| 1u32 << b).filter(|b| ALL & !SPREAD & b != 0) {
         rows.push(row(&format!("pass {bit:#x} alone"), bit));
         rows.push(row(&format!("pass {bit:#x} alone, D2"), bit | D2_TEST));
         rows.push(row(&format!("every pass but {bit:#x}"), (ALL & !bit) | D2_TEST));
@@ -447,3 +449,9 @@ const GOLDEN: &[(&str, &str)] = &[
     ("every pass but 0x400000", "bb51133963500d4ba4f33ea3351e093b"),
     ("the defaults but 0x400000", "443356681c08d85fd53f5b8ca9b46813"),
 ];
+/// `LARP_SPREAD_SERIAL` (`SPREAD`) on top of the defaults changes nothing in the corpus (no
+/// program of it has one thread's work between barriers): the same digest as the defaults.
+#[test]
+fn the_spread_pass_changes_no_program_of_the_corpus() {
+    assert_eq!(digest(&row("defaults with LARP_SPREAD_SERIAL=1", UNSET | SPREAD)), digest(&row("defaults", UNSET)));
+}

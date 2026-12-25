@@ -603,6 +603,43 @@ fn rt_spatial_filter_bypass_of(h: u64) -> bool {
     matches!(h, RT_OPAQUE_SPATIAL_FILTER_STD | RT_OPAQUE_SPATIAL_FILTER) && rr_rt_blend().is_some_and(|c| c <= 0.0)
 }
 
+/// `LARP_COMPOSITE_LEAN`: the title's final composite pixel programs, the one full-screen draw a
+/// frame that tone maps, grades and vignettes the picture (`PS_Composite` and its `DM`, `NMB`,
+/// `NMBDM`, `Noise`, `NoiseDM`, `NMBNoise`, `NMBNoiseDM`, `MaskedLUTs`, `DMMaskedLUTs`,
+/// `NMBMaskedLUTs`, `NMBDMMaskedLUTs` builds, as `by_hash/no_vignette.rs` lists them). Each reads
+/// about 64 rows of one constant view per pixel, uniform across the draw; the switch reads them
+/// through a root constant buffer (`lower/roots.rs`, [`composite_lean`]).
+const COMPOSITE: [u64; 12] = [
+    0x7c64_9c42_2f62_08e4,
+    0xbfd6_18d6_a92d_6fbd,
+    0x6318_f669_e4f1_7d65,
+    0x0416_2eae_d327_d750,
+    0x21da_915f_3071_c7a5,
+    0x0d51_6ef9_c316_e80e,
+    0x5970_ee6d_bc47_ec61,
+    0xedc1_d860_ca8c_db6f,
+    0xbe9c_4e35_19c1_360a,
+    0x7e42_3c68_e634_6a24,
+    0x31d2_5b75_128c_30a0,
+    0x7a5b_7c59_1df6_8abf,
+];
+
+/// Whether the program in `c` is one of [`COMPOSITE`] and `LARP_COMPOSITE_LEAN` is on (and the
+/// program takes its rules by hash, `LARP_NATIVE_RULES`).
+pub(super) fn composite_lean(c: &Container) -> bool {
+    super::composite_lean() && composite_lean_of(hash(c))
+}
+
+fn composite_lean_of(h: u64) -> bool {
+    COMPOSITE.contains(&h) && native(h)
+}
+
+/// [`composite_lean`] by the program's hash, for tests.
+#[cfg(test)]
+pub(super) fn composite_lean_test_of(h: u64) -> bool {
+    super::composite_lean() && composite_lean_of(h)
+}
+
 /// Whether the program in `c` is one of [`IDLE_LDS_READS`].
 pub(super) fn idle_lds_reads(c: &Container) -> bool {
     idle_lds_reads_of(hash(c))
@@ -1310,6 +1347,41 @@ fn local_shadow_classifier() -> bool {
     *ON.get_or_init(|| dilih_core::switch::on("LARP_LOCAL_SHADOW_CLASSIFIER"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`local_shadow_retry_of`] for every program, whatever the hash,
+    /// the host and the environment say.
+    pub(super) static TEST_LOCAL_SHADOW_RETRY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_LOCAL_SHADOW_RETRY=1` (off by default; read once): in the [`Rule::WaveWide`] form of
+/// [`LOCAL_SHADOW_CLASSIFIER`], its register-index retry loops (six writes and two reads of a
+/// per-lane indexed VGPR array, each looping once per distinct index among the lanes, and each
+/// pass a select over the whole array) are proven as `LARP_MOVREL_WATERFALL` proves them, for
+/// the loops of exactly the compiler's form only ([`crate::resource::index_retry_loop`]), and
+/// served in one pass for every lane. Taken only where every such loop is proven; otherwise the
+/// rule's form as without the switch. Only on a host of 32-lane waves that does not run waves of
+/// 64 (where the rule's form is the one used), with the classifier's rule on. That program's
+/// cache key takes it ([`rules_for_program`]); no other program changes.
+pub(super) fn local_shadow_retry_of(h: u64) -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LOCAL_SHADOW_RETRY.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| dilih_core::switch::on("LARP_LOCAL_SHADOW_RETRY"));
+    local_shadow_retry_applies(h, on && local_shadow_classifier(), super::host_uses_wave32() && !super::lower::host_runs_wave64())
+}
+
+/// [`local_shadow_retry_of`]'s tag in [`rules_for_program`]'s digest.
+const LOCAL_SHADOW_RETRY_TAG: u64 = 0x4c53_5245_5452_5931; // "LSRETRY1"
+
+/// [`local_shadow_retry_of`]: the classifier, with the switch and its rule on (`on`), on a host
+/// of 32-lane waves only (`wave32_only`).
+fn local_shadow_retry_applies(h: u64, on: bool, wave32_only: bool) -> bool {
+    h == LOCAL_SHADOW_CLASSIFIER && on && wave32_only
+}
+
 /// The programs that get a shared-memory fence before each LDS access where their console wave
 /// runs as one host wave (`Lower`'s `lds_wave_fence`), with `LARP_LDS_WAVE_FENCE` unset or on:
 /// the lamp shadows' checkerboard mask generators (`shadowmask` `_5e982407`).
@@ -1752,6 +1824,11 @@ pub(super) fn rules_for_program(c: &Container, program: Option<&crate::native::N
         f.u64(rule_code(rule));
         any = true;
     }
+    // `LARP_LOCAL_SHADOW_RETRY`: the rule's form with its retry loops served in one pass
+    if local_shadow_retry_of(h) {
+        f.u64(LOCAL_SHADOW_RETRY_TAG);
+        any = true;
+    }
     // `LARP_DECAL_WHOLE`: the rule's form first ([`DECAL_RESOLVE`])
     if console_branches_first_of(h) {
         f.u64(0x4445_4341_4c5f_5748); // "DECAL_WH"
@@ -2113,6 +2190,18 @@ mod tests {
         let counted = fire_count_rules(&plain);
         assert_ne!(counted, plain);
         assert_ne!(counted, fire_count_rules(&fire_rules(&NO_RULES, 0)));
+    }
+
+    /// `LARP_LOCAL_SHADOW_RETRY`: the classifier only, with the switch and its rule on, on a host
+    /// of 32-lane waves only; the cache key of no other program takes it.
+    #[test]
+    fn local_shadow_retry_is_the_classifiers_alone() {
+        assert!(local_shadow_retry_applies(LOCAL_SHADOW_CLASSIFIER, true, true));
+        assert!(!local_shadow_retry_applies(LOCAL_SHADOW_CLASSIFIER, false, true), "switch or rule off");
+        assert!(!local_shadow_retry_applies(LOCAL_SHADOW_CLASSIFIER, true, false), "a host of 64-lane waves");
+        for other in [RESOLVE_VOLUMETRICS, LOCAL_SHADOW_CLASSIFIER ^ 1, 0] {
+            assert!(!local_shadow_retry_applies(other, true, true), "{other:016x}");
+        }
     }
 
     /// `LARP_NATIVE_RULES`: unset and `all` are every rule, `none` no rule, anything else a

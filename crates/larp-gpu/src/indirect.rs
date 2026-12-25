@@ -1073,6 +1073,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
         l.SetComputeRootUnorderedAccessView(3, budget);
         l.Dispatch(1, 1, 1);
     }
+    list.budget_charged();
     true
 }
 
@@ -1106,6 +1107,7 @@ fn clamp_into_at(
     }
     let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
     if recorded {
+        list.budget_charged();
         list.work.dispatch(0);
         crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
     }

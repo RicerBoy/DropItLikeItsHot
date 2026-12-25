@@ -6,6 +6,30 @@
 
 use super::*;
 
+/// What the last present showed: its picture and the planes over it, for a photo of the
+/// picture on screen when the title asks for one (`crate::capture::photo`).
+type Shown = (std::sync::Arc<crate::resource::HostTexture>, Vec<std::sync::Arc<crate::resource::HostTexture>>);
+static SHOWN_LAST: std::sync::Mutex<Option<Shown>> = std::sync::Mutex::new(None);
+
+/// The planes laid over the first, each with the format it is read in (its own as the
+/// window has it) and its size; one of a format that cannot be shown is left out.
+fn laid(over: &[std::sync::Arc<crate::resource::HostTexture>]) -> Vec<(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)> {
+    over.iter()
+        .filter_map(|plane| {
+            // SAFETY: a live resource.
+            let of = unsafe { plane.texture.GetDesc() };
+            let Some(viewed) = swap_format(of.Format) else {
+                static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !ONCE.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(format = of.Format.0, "present: a plane of this format is not shown (said once)");
+                }
+                return None;
+            };
+            Some((&**plane, viewed, of.Width as u32, of.Height))
+        })
+        .collect()
+}
+
 impl Host {
     /// Shows `shown`, a title texture's host copy, as frame `frame` (saved
     /// if captures are on), with the planes `over` laid over it in their
@@ -17,11 +41,18 @@ impl Host {
     /// diagnostics builds, whether the frame was black.
     pub(crate) fn present(
         &self,
-        shown: &crate::resource::HostTexture,
+        shown: &std::sync::Arc<crate::resource::HostTexture>,
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
+        // The picture the last present showed, kept for a photo of it (`crate::capture::photo`);
+        // this one's kept in its place.
+        let earlier = {
+            let mut last = SHOWN_LAST.lock().unwrap_or_else(|e| e.into_inner());
+            let earlier = last.replace((shown.clone(), over.to_vec()));
+            if crate::capture::photo_of_earlier(frame) { earlier } else { None }
+        };
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -29,23 +60,7 @@ impl Host {
             tracing::warn!(format = desc.Format.0, "present: a picture of this format cannot be presented");
             return None;
         };
-        // The planes laid over the first, each with the format it is read
-        // in: its own as the window has it.
-        let over: Vec<(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)> = over
-            .iter()
-            .filter_map(|plane| {
-                // SAFETY: a live resource.
-                let of = unsafe { plane.texture.GetDesc() };
-                let Some(viewed) = swap_format(of.Format) else {
-                    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-                    if !ONCE.swap(true, Ordering::Relaxed) {
-                        tracing::warn!(format = of.Format.0, "present: a plane of this format is not shown (said once)");
-                    }
-                    return None;
-                };
-                Some((&**plane, viewed, of.Width as u32, of.Height))
-            })
-            .collect();
+        let over = laid(over);
         let own = (desc.Width as u32, desc.Height);
         // A native ultrawide output (`larp_core::NATIVE_OUTPUT`) is the window's
         // size whatever the planes' (the 4K UI plane is drawn into it); else
@@ -131,9 +146,9 @@ impl Host {
         }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
-        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
-        let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
-        if crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now) {
+        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame) || earlier.is_some();
+        let generated_over: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
+        if crate::dlssfg::present(self, &p.swap_chain, shown, &generated_over, [own.0, own.1], [width, height], format, read_now) {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
@@ -168,17 +183,6 @@ impl Host {
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).
             crate::cardzones::layer(list, false, "layer: the present's copy");
-            let reads = if whole { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
-            let (mut read, mut unread) = crate::barriers::bracket(shown, reads);
-            for plane in &over {
-                let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
-                read.extend(there);
-                unread.extend(from);
-            }
-            crate::barriers::record_textures(list, &read);
-            // The picture: the first plane, then the others over it. With
-            // planes drawn, a saved frame is read from the picture.
-            let drawn = !whole || !over.is_empty();
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 if *state != next {
@@ -186,23 +190,66 @@ impl Host {
                     *state = next;
                 }
             };
-            if whole {
-                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                list.CopyResource(&back, texture);
-            }
-            if drawn {
-                to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                let size = [width, height];
-                let one = (over.len() == 1).then(|| (&over[0].0.texture, over[0].1));
-                if whole || !one.is_some_and(|p| crate::planes::fused(self, list, &back, size, format, (texture, format), p)) {
-                    if !whole {
-                        crate::planes::record(self, list, &back, size, format, texture, format, false);
-                    }
-                    for plane in &over {
-                        crate::planes::record(self, list, &back, size, format, &plane.0.texture, plane.1, true);
+            // The picture: the first plane, then the others over it, into the back
+            // buffer; whether it was drawn there (else the first plane is the picture).
+            let compose = |state: &mut D3D12_RESOURCE_STATES,
+                           first: &crate::resource::HostTexture,
+                           over: &[(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)],
+                           whole: bool| {
+                let texture = &first.texture;
+                let reads = if whole { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
+                let (mut read, mut unread) = crate::barriers::bracket(first, reads);
+                for plane in over {
+                    let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
+                    read.extend(there);
+                    unread.extend(from);
+                }
+                crate::barriers::record_textures(list, &read);
+                let drawn = !whole || !over.is_empty();
+                if whole {
+                    to(&mut *state, D3D12_RESOURCE_STATE_COPY_DEST);
+                    list.CopyResource(&back, texture);
+                }
+                if drawn {
+                    to(&mut *state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    let size = [width, height];
+                    let one = (over.len() == 1).then(|| (&over[0].0.texture, over[0].1));
+                    if whole || !one.is_some_and(|p| crate::planes::fused(self, list, &back, size, format, (texture, format), p)) {
+                        if !whole {
+                            crate::planes::record(self, list, &back, size, format, texture, format, false);
+                        }
+                        for plane in over {
+                            crate::planes::record(self, list, &back, size, format, &plane.0.texture, plane.1, true);
+                        }
                     }
                 }
-            }
+                (drawn, unread)
+            };
+            // A photo is of the picture on screen when the title asked for it: the one
+            // the last present showed, composed and read back here first (#460). The
+            // frames after it (a shutter's fade) are read only if that one is black.
+            let earlier = earlier
+                .as_ref()
+                .and_then(|(first, planes)| {
+                    let of = first.texture.GetDesc();
+                    (swap_format(of.Format) == Some(format)).then(|| (first, laid(planes), (of.Width as u32, of.Height)))
+                })
+                .and_then(|(first, planes, own)| {
+                    let whole = own == (width, height)
+                        && !crate::planes::exposure_active()
+                        && crate::planes::aspect_viewport([width, height]).is_none();
+                    let (drawn, unread) = compose(&mut state, first, &planes, whole);
+                    let read = if drawn {
+                        to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        crate::capture::read_back(&self.device, list, &back)
+                    } else {
+                        crate::capture::read_back(&self.device, list, &first.texture)
+                    };
+                    crate::barriers::record_textures(list, &unread);
+                    read
+                });
+            // With planes drawn, a saved frame is read from the picture.
+            let (drawn, unread) = compose(&mut state, shown, &over, whole);
             let capture = crate::capture::wanted(frame)
                 .then(|| {
                     if drawn {
@@ -245,6 +292,9 @@ impl Host {
             if let Some(panel) = overlay {
                 // Until the list that copies from it has run.
                 retire_one(0, panel);
+            }
+            if let Some((buffer, footprint)) = earlier {
+                crate::capture::save_earlier_photo(&buffer, &footprint);
             }
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);

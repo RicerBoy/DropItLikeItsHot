@@ -271,11 +271,106 @@ const PHOTO_WAIT: u64 = 30;
 /// `<folder>/photo_<date>_<time>_<ms>.png`, whether or not a capture folder
 /// is set. For the title's own photos (photo mode's shutter), which larp
 /// cannot hand to the console's photo store. Gives the folder.
+///
+/// First, at the next present, the picture the screen shows as the title asks
+/// ([`photo_of_earlier`]): the console's screenshot is of that one, and the
+/// title may fade the screen out right after asking (#460: photos saved black).
+/// Only if that one is black, the picture two presents on, or the first after
+/// it that is not black ([`photo_take`]).
 pub fn photo() -> PathBuf {
     let folder = photo_folder();
     *PHOTO_FOLDER.lock().unwrap_or_else(|e| e.into_inner()) = Some(folder.clone());
-    PHOTO_AT.store(crate::queue::presented() + 2, std::sync::atomic::Ordering::Relaxed);
+    let now = crate::queue::presented();
+    PHOTO_AT.store(now + 2, std::sync::atomic::Ordering::Relaxed);
+    PHOTO_EARLIER_AT.store(now + 1, std::sync::atomic::Ordering::Relaxed);
     folder
+}
+
+/// The present at which the picture shown when [`photo`] was asked is read
+/// back (the next one), `u64::MAX` for none.
+static PHOTO_EARLIER_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// Whether present `n` is to read back the picture the last present showed
+/// for a photo ([`photo`]); taken once.
+pub(crate) fn photo_of_earlier(n: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let at = PHOTO_EARLIER_AT.load(Relaxed);
+    at != u64::MAX && n >= at && PHOTO_EARLIER_AT.compare_exchange(at, u64::MAX, Relaxed, Relaxed).is_ok()
+}
+
+/// What a photo does with a picture read back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Take {
+    /// Saved as the photo.
+    Save,
+    /// Black, and a later picture can still be read: that one is tried.
+    Later,
+}
+
+/// [`Take`] for the picture of present `n`, the photo due from present `at`
+/// on: a black picture waits for a later one up to [`PHOTO_WAIT`] presents past
+/// `at`, the last of which is saved even if black.
+fn photo_take(n: u64, at: u64, black: bool) -> Take {
+    if black && n.saturating_sub(at) < PHOTO_WAIT { Take::Later } else { Take::Save }
+}
+
+/// Whether a picture read back is black: every texel of a grid over it at
+/// most [`BLACK_MOST`] in each colour (a faded-out screen, dithered: 0 and 1).
+fn photo_black(width: u32, height: u32, pitch: usize, texel: Texel, rows: &[u8]) -> bool {
+    const GRID: u32 = 64;
+    let (w, h) = (width.max(1), height.max(1));
+    (0..GRID.min(h)).all(|gy| {
+        let y = (u64::from(gy) * u64::from(h) / u64::from(GRID.min(h))) as usize;
+        (0..GRID.min(w)).all(|gx| {
+            let x = (u64::from(gx) * u64::from(w) / u64::from(GRID.min(w))) as usize;
+            rows.get(y * pitch + x * 4..y * pitch + x * 4 + 4)
+                .is_none_or(|p| texel.rgb(p).iter().all(|&c| c <= BLACK_MOST))
+        })
+    })
+}
+
+/// The brightest a colour of a black picture is ([`photo_black`]).
+const BLACK_MOST: u8 = 4;
+
+/// The rows of a picture read back into `buffer` (mapped), given to `f`
+/// with its size and format; false if it could not be mapped.
+fn with_rows(buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT, f: impl FnOnce(u32, u32, usize, DXGI_FORMAT, &[u8])) -> bool {
+    let f_ = footprint.Footprint;
+    let mut data = std::ptr::null_mut();
+    // SAFETY: the copy finished (every submission is waited for); the
+    // mapping spans the footprint's rows.
+    unsafe {
+        if buffer.Map(0, None, Some(&mut data)).is_err() {
+            return false;
+        }
+        // The buffer ends with the last row's texels, not its padding.
+        let len = f_.RowPitch as usize * (f_.Height as usize).saturating_sub(1) + f_.Width as usize * 4;
+        let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
+        f(f_.Width, f_.Height, f_.RowPitch as usize, f_.Format, rows);
+        buffer.Unmap(0, None);
+    }
+    true
+}
+
+/// The picture on screen when the title asked for a photo, read back at the
+/// next present ([`photo_of_earlier`]): saved as the photo unless it is black,
+/// when the later pictures are tried ([`photo`]).
+pub(crate) fn save_earlier_photo(buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if PHOTO_AT.load(Relaxed) == u64::MAX {
+        return;
+    }
+    let mapped = with_rows(buffer, footprint, |w, h, pitch, format, rows| {
+        let black = Texel::of(format).is_some_and(|t| photo_black(w, h, pitch, t, rows));
+        if black {
+            tracing::info!("photo: the picture on screen when it was asked for is black; a later one is taken");
+        } else if PHOTO_AT.swap(u64::MAX, Relaxed) != u64::MAX {
+            save_photo(w, h, pitch, format, rows);
+        }
+    });
+    if !mapped {
+        tracing::warn!("photo: the picture on screen could not be mapped; a later one is taken");
+    }
 }
 
 /// Where screenshots go: `LARP_PHOTO_DIR`, else `larp photos` in the user's
@@ -761,23 +856,26 @@ pub(crate) fn save_read_back(
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
+    use std::sync::atomic::Ordering::Relaxed;
     let f = footprint.Footprint;
-    let photo = photo_due(frame)
-        && PHOTO_AT.swap(u64::MAX, std::sync::atomic::Ordering::Relaxed) != u64::MAX;
-    if photo {
-        let mut data = std::ptr::null_mut();
-        // SAFETY: the copy finished (every submission is waited for); the
-        // mapping spans the footprint's rows.
-        unsafe {
-            if buffer.Map(0, None, Some(&mut data)).is_err() {
-                tracing::warn!("photo: not saved, the picture read back could not be mapped");
+    if photo_due(frame) {
+        let mapped = with_rows(buffer, footprint, |w, h, pitch, format, rows| {
+            let at = PHOTO_AT.load(Relaxed);
+            let black = Texel::of(format).is_some_and(|t| photo_black(w, h, pitch, t, rows));
+            if at == u64::MAX || photo_take(frame, at, black) == Take::Later {
                 return;
             }
-            // The buffer ends with the last row's texels, not its padding.
-            let len = f.RowPitch as usize * (f.Height as usize).saturating_sub(1) + f.Width as usize * 4;
-            let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-            save_photo(f.Width, f.Height, f.RowPitch as usize, f.Format, rows);
-            buffer.Unmap(0, None);
+            if PHOTO_AT.compare_exchange(at, u64::MAX, Relaxed, Relaxed).is_ok() {
+                if black {
+                    tracing::warn!("photo: every picture in {PHOTO_WAIT} presents was black; the last is saved");
+                }
+                save_photo(w, h, pitch, format, rows);
+            }
+        });
+        if !mapped {
+            PHOTO_AT.store(u64::MAX, Relaxed);
+            tracing::warn!("photo: not saved, the picture read back could not be mapped");
+            return;
         }
         // A frame the capture folder (or a DualSense snapshot) wants as well is saved there too.
         if !folder_wants(frame) && !snapshot_due(frame) {
@@ -2016,6 +2114,48 @@ mod tests {
         let rows = [1, 2, 3, 0, 4, 5, 6, 0, 9, 9, 9, 9, 7, 8, 9, 0, 10, 11, 12, 0, 9, 9, 9, 9];
         let raw = photo_rows(2, 2, 12, Texel::Rgba8, &rows);
         assert_eq!(raw, [0, 1, 2, 3, 4, 5, 6, 0, 7, 8, 9, 10, 11, 12]);
+    }
+
+    #[test]
+    fn a_faded_out_picture_is_black_and_a_dark_scene_is_not() {
+        use super::photo_black;
+        // 100 by 50, rows 404 bytes apart; dithered black (0 and 1, #460's photo).
+        let (w, h, pitch) = (100u32, 50u32, 404usize);
+        let mut rows = vec![0u8; pitch * h as usize];
+        for (i, b) in rows.iter_mut().enumerate() {
+            *b = (i % 3 == 0) as u8;
+        }
+        assert!(photo_black(w, h, pitch, Texel::Rgba8, &rows));
+        // One lamp in a dark night scene: on the grid's texel at (50, 26).
+        let at = 26 * pitch + 50 * 4;
+        rows[at..at + 3].copy_from_slice(&[40, 30, 10]);
+        assert!(!photo_black(w, h, pitch, Texel::Rgba8, &rows));
+        // A 10-bit picture's black and its bright texel.
+        let mut ten = vec![0u8; pitch * h as usize];
+        assert!(photo_black(w, h, pitch, Texel::Rgb10, &ten));
+        ten[at..at + 4].copy_from_slice(&(1023u32 << 10).to_le_bytes());
+        assert!(!photo_black(w, h, pitch, Texel::Rgb10, &ten));
+    }
+
+    #[test]
+    fn a_black_picture_waits_for_a_later_one_until_the_last() {
+        use super::{PHOTO_WAIT, Take, photo_take};
+        assert_eq!(photo_take(10, 10, false), Take::Save);
+        assert_eq!(photo_take(10, 10, true), Take::Later);
+        assert_eq!(photo_take(10 + PHOTO_WAIT - 1, 10, true), Take::Later);
+        assert_eq!(photo_take(10 + PHOTO_WAIT, 10, true), Take::Save, "the last chance is saved even black");
+        assert_eq!(photo_take(12, 10, false), Take::Save);
+    }
+
+    #[test]
+    fn the_picture_on_screen_is_read_once_at_the_next_present() {
+        use super::{PHOTO_EARLIER_AT, photo_of_earlier};
+        use std::sync::atomic::Ordering::Relaxed;
+        PHOTO_EARLIER_AT.store(41, Relaxed);
+        assert!(!photo_of_earlier(40), "not before it");
+        assert!(photo_of_earlier(41));
+        assert!(!photo_of_earlier(41), "once");
+        assert!(!photo_of_earlier(42));
     }
 
     #[test]

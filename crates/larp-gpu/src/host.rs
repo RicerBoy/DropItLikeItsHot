@@ -2453,6 +2453,16 @@ pub(crate) struct HostList {
     /// clamp uses instead when there is one: zeroed in the list before its
     /// first clamp, its notes copied to `budget` when the list closes.
     card_budget: OnceLock<Option<ID3D12Resource>>,
+    /// `LARP_LMB_BUDGET_AT_CLOSE` (`crate::budgetclose`): this recording recorded a use of the
+    /// card's budget (its zeroing or a clamp), so the budget is in unordered access at the close.
+    /// Set from the recording's first [`HostList::budget`] on.
+    card_budget_used: std::sync::atomic::AtomicBool,
+    /// `LARP_LMB_BUDGET_AT_CLOSE`: this recording leaves the card's budget zeroed when it has
+    /// run (zeroed at its close, or untouched and zero before).
+    card_budget_closed_zero: std::sync::atomic::AtomicBool,
+    /// `LARP_LMB_BUDGET_AT_CLOSE`: the card's budget is zero when the list's next recording
+    /// runs: the last recording submitted left it zeroed ([`HostList::card_budget_closed_zero`]).
+    card_budget_primed: std::sync::atomic::AtomicBool,
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
@@ -6658,6 +6668,9 @@ impl Host {
                 pipelines: Mutex::default(),
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
+                card_budget_used: std::sync::atomic::AtomicBool::new(false),
+                card_budget_closed_zero: std::sync::atomic::AtomicBool::new(false),
+                card_budget_primed: std::sync::atomic::AtomicBool::new(false),
                 indirect_args: Mutex::default(),
                 card_constants: Mutex::default(),
                 card_reads: Mutex::default(),
@@ -10085,6 +10098,8 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
+                // (`LARP_LMB_BUDGET_AT_CLOSE`: what its next recording finds of the budget)
+                list.card_budget_sent();
                 lists.push(list.list.cast().ok());
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
@@ -12070,11 +12085,38 @@ impl HostList {
             })));
             drop(deferred);
             if let Some(card) = card {
-                self.zero_card_budget(card);
+                if crate::budgetclose::zero_at_begin(crate::budgetclose::on(), self.card_budget_primed.load(Ordering::Relaxed)) {
+                    self.zero_card_budget(card);
+                    self.card_budget_used.store(true, Ordering::Relaxed);
+                    if crate::budgetclose::on() {
+                        crate::budgetclose::count(2);
+                    }
+                } else {
+                    // (`LARP_LMB_BUDGET_AT_CLOSE`: the last run's close zeroed it and left it
+                    // common; the first clamp's use promotes it to unordered access,
+                    // [`HostList::budget_charged`]. No barrier in the middle of the list.)
+                    self.card_budget_used.store(false, Ordering::Relaxed);
+                    crate::budgetclose::count(0);
+                }
             }
         }
         // SAFETY: a live buffer.
         Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
+    }
+
+    /// A clamp (or the diagnostics' check) recorded with the budget's address
+    /// ([`HostList::budget`]): the card's copy is in unordered access from here
+    /// (promoted from common where its zeroing was not recorded).
+    pub(crate) fn budget_charged(&self) {
+        self.card_budget_used.store(true, Ordering::Relaxed);
+    }
+
+    /// The list is submitted (its recording runs): with `LARP_LMB_BUDGET_AT_CLOSE`, whether
+    /// its next recording finds the card's budget zeroed is what this one leaves.
+    fn card_budget_sent(&self) {
+        if self.deferred().budget_zeroed && self.card_budget.get().is_some_and(Option::is_some) {
+            self.card_budget_primed.store(self.card_budget_closed_zero.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
     }
 
     /// The budget's words in the card's own memory, if the list can zero
@@ -12094,10 +12136,7 @@ impl HostList {
         let list2 = &self.list7;
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
-        let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
-            Dest: at + offset,
-            Value: 0,
-        });
+        let zeros = crate::budgetclose::zeros(at);
         // SAFETY: an open list; the buffer is the list's own and in the
         // common state at the start of every recording.
         unsafe {
@@ -12118,6 +12157,11 @@ impl HostList {
     /// Before the list closes, if this recording charged the card's copy
     /// of the budget: its notes on mesh records go to the mapped words
     /// (read at the next submission), and it goes back to common.
+    ///
+    /// With `LARP_LMB_BUDGET_AT_CLOSE` the budget is zeroed there too, after the copy, so the
+    /// list's next recording records no zeroing before its first clamp (two barriers and a
+    /// write in the middle of the list); a recording that did not use it leaves it as it
+    /// found it (zero).
     fn card_budget_out(&self) {
         if !self.deferred().budget_zeroed {
             return;
@@ -12127,6 +12171,12 @@ impl HostList {
         else {
             return;
         };
+        let at_close = crate::budgetclose::on();
+        if !self.card_budget_used.load(Ordering::Relaxed) {
+            // (primed and no clamp recorded: still common, still zero; nothing to copy)
+            self.card_budget_closed_zero.store(at_close && self.card_budget_primed.load(Ordering::Relaxed), Ordering::Relaxed);
+            return;
+        }
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
@@ -12137,12 +12187,19 @@ impl HostList {
             )]);
             // The budget spent too, for the frame line (`BUDGET_SPENT`).
             self.list.CopyBufferRegion(mapped, 0, card, 0, 40);
-            self.list.ResourceBarrier(&[transition(
-                card,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                D3D12_RESOURCE_STATE_COMMON,
-            )]);
+            let mut state = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            if at_close {
+                self.list.ResourceBarrier(&[transition(card, state, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                state = D3D12_RESOURCE_STATE_COPY_DEST;
+                // SAFETY: a live buffer.
+                let at = card.GetGPUVirtualAddress();
+                let zeros = crate::budgetclose::zeros(at);
+                self.list7.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+                crate::budgetclose::count(1);
+            }
+            self.list.ResourceBarrier(&[transition(card, state, D3D12_RESOURCE_STATE_COMMON)]);
         }
+        self.card_budget_closed_zero.store(at_close, Ordering::Relaxed);
     }
 
     /// A device-local unordered-access buffer of at least `size` bytes for

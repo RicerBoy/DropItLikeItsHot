@@ -275,6 +275,61 @@ fn pipeline_boost_line() {
     }
 }
 
+// --- `LARP_TRANSLATOR_DEMAND_PRIO` -------------------------------------------
+
+/// `LARP_TRANSLATOR_DEMAND_PRIO=1`: a thread translating a deferred list
+/// (`LARP_DEFER_LISTS`) runs above normal priority while a title thread is
+/// blocked on that list's recording, and at its own priority otherwise
+/// (`list::thin::demand`).
+pub(crate) fn translator_demand_prio() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    switch(
+        &ON,
+        "LARP_TRANSLATOR_DEMAND_PRIO",
+        "a list translating thread runs above normal priority while a title thread is blocked on its recording",
+    )
+}
+
+/// [`translator_demand_prio`]'s counts: threads raised, title waits that
+/// found a thread on their recording and those that did not, and the
+/// microseconds raised (in all, and the longest).
+pub(crate) static TRANSLATOR_DEMAND: Counts<5> = Counts::new();
+pub(crate) const TD_RAISED: usize = 0;
+pub(crate) const TD_WAITS_ON_WORKER: usize = 1;
+pub(crate) const TD_WAITS_ELSE: usize = 2;
+pub(crate) const TD_RAISED_US: usize = 3;
+pub(crate) const TD_LONGEST_US: usize = 4;
+
+/// How often [`translator_demand_line`] is written: kept by the minimal log
+/// (target `acted`), so an A/B run shows the switch acted.
+const DEMAND_LINE_EVERY: Duration = Duration::from_secs(30);
+
+/// Every [`DEMAND_LINE_EVERY`] with the switch on (from [`second`]).
+fn translator_demand_line() {
+    static START: OnceLock<Instant> = OnceLock::new();
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    if !translator_demand_prio() {
+        return;
+    }
+    let s = START.get_or_init(Instant::now).elapsed().as_secs();
+    let last = LAST.load(Relaxed);
+    if s < last + DEMAND_LINE_EVERY.as_secs() || LAST.compare_exchange(last, s, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let c = TRANSLATOR_DEMAND.take();
+    tracing::info!(
+        target: "acted",
+        "acted: LARP_TRANSLATOR_DEMAND_PRIO last {} s: title waits for a recording a thread of ours was translating {}, \
+         other title waits {}; threads raised above normal {}, {:.1} ms raised in all, the longest {:.2} ms",
+        DEMAND_LINE_EVERY.as_secs(),
+        c[TD_WAITS_ON_WORKER],
+        c[TD_WAITS_ELSE],
+        c[TD_RAISED],
+        c[TD_RAISED_US] as f64 / 1e3,
+        c[TD_LONGEST_US] as f64 / 1e3,
+    );
+}
+
 // --- `LARP_DRIVERCACHE_INDEX` ------------------------------------------------
 
 /// `LARP_DRIVERCACHE_INDEX=1`: the driver cache's looks (`crate::drivercache`)
@@ -301,6 +356,8 @@ pub(crate) fn drivercache_look(queries: u64, took: Duration, views: usize) {
 /// The frame line's second (`host::meter`): every [`LINE_EVERY`], the line
 /// of each switch that is on.
 pub(crate) fn second() {
+    // (Its own 30 s line, kept by the minimal log.)
+    translator_demand_line();
     static START: OnceLock<Instant> = OnceLock::new();
     static LAST: AtomicU64 = AtomicU64::new(0);
     let s = START.get_or_init(Instant::now).elapsed().as_secs();

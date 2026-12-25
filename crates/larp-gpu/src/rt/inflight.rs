@@ -6,13 +6,17 @@
 //! instance count, its result and scratch ranges, and what else either range meets: another
 //! such build's result or scratch, a ray-tracing buffer of the layer's (a block of the title's
 //! structure memory, a prebuilt structures' slab), and the copies of title memory (the scratch is
-//! a range of the title's own buffer: any other copy meeting it is memory aliased with it).
+//! a range of the title's own buffer: any other copy meeting it is memory aliased with it). The
+//! host ranges each build reads (instance descriptions, vertices, indices, transforms) are kept
+//! too: a copy of title memory let go while such a build reads it is counted and said
+//! ([`copy_released`]), and the report says which build's ranges hold the faulting address
+//! ([`holding`]).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use windows::Win32::Graphics::Direct3D12::D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC;
+use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::host::HostList;
 
@@ -26,18 +30,50 @@ pub(crate) struct Build {
     pub(crate) size: u64,
     pub(crate) scratch: u64,
     pub(crate) scratch_bytes: u64,
+    /// The host ranges the build reads besides its source: a top level's instance descriptions,
+    /// a bottom level's vertices, indices and transforms.
+    pub(crate) inputs: Vec<(u64, u64)>,
 }
 
 impl Build {
     /// The build `desc` of level `top`, its (scratch bytes, structure bytes) `extent`.
+    /// Its description's pointers (a bottom level's geometry descriptions) must be alive.
     pub(crate) fn of(top: bool, desc: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, extent: (u64, u64)) -> Build {
+        let n = desc.Inputs.NumDescs;
+        let mut inputs = Vec::new();
+        // SAFETY: the union is the one the type names; an array of `n` geometry descriptions
+        // that live through the call (the caller's).
+        unsafe {
+            if top {
+                let at = desc.Inputs.Anonymous.InstanceDescs;
+                inputs.push((at, at.saturating_add(u64::from(n) * 64)));
+            } else if desc.Inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY && !desc.Inputs.Anonymous.pGeometryDescs.is_null() {
+                for g in std::slice::from_raw_parts(desc.Inputs.Anonymous.pGeometryDescs, n as usize) {
+                    if g.Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
+                        continue;
+                    }
+                    let t = g.Anonymous.Triangles;
+                    let vb = t.VertexBuffer.StartAddress;
+                    inputs.push((vb, vb.saturating_add(u64::from(t.VertexCount) * t.VertexBuffer.StrideInBytes)));
+                    let size = if t.IndexFormat == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_UINT { 2 } else { 4 };
+                    if t.IndexBuffer != 0 {
+                        inputs.push((t.IndexBuffer, t.IndexBuffer.saturating_add(u64::from(t.IndexCount) * size)));
+                    }
+                    if t.Transform3x4 != 0 {
+                        inputs.push((t.Transform3x4, t.Transform3x4 + 48));
+                    }
+                }
+            }
+        }
+        inputs.retain(|r| r.0 != 0 && r.0 < r.1);
         Build {
             top,
-            count: desc.Inputs.NumDescs,
+            count: n,
             dest: desc.DestAccelerationStructureData,
             size: extent.1,
             scratch: desc.ScratchAccelerationStructureData,
             scratch_bytes: extent.0,
+            inputs,
         }
     }
 
@@ -114,6 +150,83 @@ fn others(flying: &[(usize, Build)], k: usize) -> Vec<String> {
     out
 }
 
+/// Copies of title memory let go while a build of a submitted list not yet done reads them, and
+/// the first few (host range, the build's level).
+static RELEASED: AtomicU64 = AtomicU64::new(0);
+static RELEASED_FIRST: Mutex<Vec<(u64, u64, bool)>> = Mutex::new(Vec::new());
+
+/// A copy of title memory at host `[gpu, gpu + len)` is let go (`crate::shadow`, its buffer
+/// released now unless `LARP_COPY_RETIRE`): counted, and the first 8 said, when a build of a
+/// submitted list not yet done reads any of it. Only on AMD cards or with `LARP_RT_TLAS_VALIDATE`
+/// or `LARP_COPY_RETIRE` on. Takes this module's lock only when free.
+pub(crate) fn copy_released(gpu: u64, len: u64, uploaded: bool) {
+    // (on AMD cards, or with `LARP_RT_TLAS_VALIDATE` or `LARP_COPY_RETIRE` on: a look at every
+    // copy let go)
+    if !(crate::vendor::vendor() == crate::vendor::AMD || super::tlasval::on() || crate::shadow::copy_retire()) {
+        return;
+    }
+    let range = (gpu, gpu.saturating_add(len));
+    let hit = {
+        let Ok(mut c) = CALLS.try_lock() else { return };
+        while c.front().is_some_and(|f| f.token.strong_count() == 0) {
+            c.pop_front();
+        }
+        c.iter()
+            .filter(|c| c.token.strong_count() > 0 && c.sent.load(Ordering::Acquire))
+            .flat_map(|c| c.builds.iter())
+            .find(|b| b.inputs.iter().any(|&r| meet(r, range)))
+            .map(|b| b.top)
+    };
+    let Some(top) = hit else { return };
+    RELEASED.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut f = RELEASED_FIRST.lock().unwrap_or_else(|e| e.into_inner());
+        if f.len() < 8 {
+            f.push((range.0, range.1, top));
+        }
+    }
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+        tracing::warn!(
+            at = format_args!("{gpu:#x}"),
+            len,
+            uploaded,
+            level = if top { "top" } else { "bottom" },
+            retired = crate::shadow::copy_retire(),
+            "host ray tracing: a copy of title memory is let go while a submitted structure build not yet done reads it \
+             (#444; LARP_COPY_RETIRE=1 keeps it until the card is done; the first 8 said)"
+        );
+    }
+}
+
+/// For device-removed reports: which in-flight build's result, scratch or inputs hold the faulting
+/// address `va`. Takes only locks that are free.
+pub(crate) fn holding(va: u64) -> String {
+    let Ok(calls) = CALLS.try_lock() else { return String::new() };
+    let mut found = Vec::new();
+    for c in calls.iter().filter(|c| c.token.strong_count() > 0 && c.sent.load(Ordering::Acquire)) {
+        for b in &c.builds {
+            let level = if b.top { "top" } else { "bottom" };
+            let at = (va, va + 1);
+            if meet(b.result(), at) {
+                found.push(format!("the result of an in-flight {level}-level build ({} descs)", b.count));
+            }
+            if meet(b.scratch_range(), at) {
+                found.push(format!("the scratch of an in-flight {level}-level build ({} descs)", b.count));
+            }
+            if b.inputs.iter().any(|&r| meet(r, at)) {
+                found.push(format!("an input of an in-flight {level}-level build ({} descs)", b.count));
+            }
+        }
+    }
+    if found.is_empty() {
+        "; the fault is in no range an in-flight structure build reads or writes".to_owned()
+    } else {
+        found.truncate(4);
+        format!("; the fault is in {}", found.join(", "))
+    }
+}
+
 /// For device-removed reports: the top-level builds of lists submitted and not yet done, and what
 /// their ranges meet. Takes only locks that are free.
 pub(crate) fn report() -> String {
@@ -126,8 +239,14 @@ pub(crate) fn report() -> String {
         .collect();
     drop(calls);
     let tops: Vec<usize> = (0..flying.len()).filter(|&k| flying[k].1.top).collect();
+    let released = RELEASED.load(Ordering::Relaxed);
+    let first: Vec<String> = RELEASED_FIRST
+        .try_lock()
+        .map(|f| f.iter().map(|r| format!("{:#x}..{:#x} ({})", r.0, r.1, if r.2 { "top" } else { "bottom" })).collect())
+        .unwrap_or_default();
     let mut text = format!(
-        "; in-flight structure builds (submitted lists not yet done): {} ({} top levels)",
+        "; copies of title memory let go while an in-flight build read them, since the start: {released} {first:?}; \
+         in-flight structure builds (submitted lists not yet done): {} ({} top levels)",
         flying.len(),
         tops.len()
     );
@@ -184,7 +303,33 @@ mod tests {
     use super::*;
 
     fn b(top: bool, dest: u64, size: u64, scratch: u64, bytes: u64) -> Build {
-        Build { top, count: 10, dest, size, scratch, scratch_bytes: bytes }
+        Build { top, count: 10, dest, size, scratch, scratch_bytes: bytes, inputs: Vec::new() }
+    }
+
+    #[test]
+    fn a_builds_inputs_are_its_instances_or_its_geometrys_buffers() {
+        let mut desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC::default();
+        desc.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+        desc.Inputs.NumDescs = 3;
+        desc.Inputs.Anonymous.InstanceDescs = 0x1000;
+        assert_eq!(Build::of(true, &desc, (0x100, 0x200)).inputs, vec![(0x1000, 0x10C0)]);
+        let mut g = D3D12_RAYTRACING_GEOMETRY_DESC { Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES, ..Default::default() };
+        g.Anonymous.Triangles = D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+            Transform3x4: 0x9000,
+            IndexFormat: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_UINT,
+            IndexCount: 6,
+            VertexCount: 4,
+            IndexBuffer: 0x5000,
+            VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: 0x6000, StrideInBytes: 12 },
+            ..Default::default()
+        };
+        let geometries = [g];
+        let mut desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC::default();
+        desc.Inputs.NumDescs = 1;
+        desc.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+        desc.Inputs.Anonymous.pGeometryDescs = geometries.as_ptr();
+        let b = Build::of(false, &desc, (0x100, 0x200));
+        assert_eq!(b.inputs, vec![(0x6000, 0x6030), (0x5000, 0x500C), (0x9000, 0x9030)]);
     }
 
     #[test]

@@ -167,6 +167,9 @@ struct Heap {
     _heap: ID3D12DescriptorHeap,
     cpu: usize,
     step: usize,
+    /// `LARP_STATIC_VIEWS`: where staging slot 0 lies in the CPU copy of the heap's own slots
+    /// (`super::host::Shadow`; 0: no copy). A view is made there and then copied to its slot.
+    copy: usize,
     /// The heap's slot of staging slot 0 (the region's first slot in the
     /// shader-visible view heap), and how many staging slots there are.
     base: u32,
@@ -208,11 +211,13 @@ pub(crate) fn use_region(
     base: u32,
     slots: u32,
     shifts: Option<Arc<super::host::Shifts>>,
+    copy: usize,
 ) {
     let made = REGION.set(Heap {
         _heap: heap.clone(),
         cpu: cpu + base as usize * step as usize,
         step: step as usize,
+        copy,
         next: Apart(AtomicU32::new(0)),
         shifts,
         free: Apart(Mutex::new(Vec::new())),
@@ -245,6 +250,27 @@ pub(crate) fn numbered(index: u32) -> Option<usize> {
 /// Where staging slot `slot` is.
 fn cpu(heap: &Heap, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
     D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.cpu + slot as usize * heap.step }
+}
+
+/// Where a view of staging slot `slot` is made: its place in the CPU copy of the heap's own
+/// slots (`LARP_STATIC_VIEWS`), else the slot. [`publish`] after it.
+fn made_at(heap: &Heap, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+    match heap.copy {
+        0 => cpu(heap, slot),
+        copy => D3D12_CPU_DESCRIPTOR_HANDLE { ptr: copy + slot as usize * heap.step },
+    }
+}
+
+/// After a making at [`made_at`]: the slot made what its place in the CPU copy holds.
+fn publish(heap: &Heap, slot: u32) {
+    if heap.copy != 0
+        && let Some(host) = crate::host::host()
+    {
+        // SAFETY: a slot of the CPU-only copy and the shader-visible slot it stands for.
+        unsafe {
+            host.device.CopyDescriptorsSimple(1, cpu(heap, slot), made_at(heap, slot), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        };
+    }
 }
 
 /// A host view in a staging slot, with the host resource it shows. Its
@@ -1815,7 +1841,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         count(N::Direct);
         return Err(Got::Direct(view));
     };
-    let at = cpu(heap, slot);
+    let at = made_at(heap, slot);
     // Before the making: a change it does not see comes after.
     let stamp = SEQ.load(SeqCst);
     let null = of_nothing(&view);
@@ -1828,6 +1854,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     // the heap's table of shifts.
     let resource = match super::host::make(&view, at) {
         Some((resource, shift)) => {
+            publish(heap, slot);
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
             #[cfg(feature = "diagnostics")]
             if let Some(resource) = &resource {
@@ -1839,6 +1866,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         // staged like any other.
         None if null => {
             super::host::null_for(&view, at);
+            publish(heap, slot);
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, 0);
             None
         }
@@ -2083,11 +2111,12 @@ impl Mine {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
-        let Some((resource, shift)) = super::host::make(&view, cpu(heap, slot)) else {
+        let Some((resource, shift)) = super::host::make(&view, made_at(heap, slot)) else {
             self.slots.push(slot);
             count(N::Refused + refused_kind(&view));
             return Err(Got::Refused(view));
         };
+        publish(heap, slot);
         super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
         #[cfg(feature = "diagnostics")]
         if let Some(resource) = &resource {

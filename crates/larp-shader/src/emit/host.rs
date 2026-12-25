@@ -681,5 +681,6 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         slot_views: Vec::new(),
         const_roots: Vec::new(),
         table_roots: Vec::new(),
+        static_views: Vec::new(),
     }
 }

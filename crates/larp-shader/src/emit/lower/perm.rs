@@ -338,6 +338,7 @@ mod tests {
                 slot_views: l.slot_views,
                 const_roots: l.const_roots,
                 table_roots: l.table_roots,
+                static_views: l.static_views,
             }
         }
 

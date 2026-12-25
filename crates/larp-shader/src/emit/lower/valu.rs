@@ -228,6 +228,12 @@ impl<'a> Lower<'a> {
             }
             "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_mul_legacy_f32"
             | "v_max_f32" | "v_min_f32" => {
+                // (`LARP_LAMP_BYTE_DECODE`: a matched lamp shadow atlas byte read, `lampbyte.rs`)
+                if !self.lamp_bytes.is_empty()
+                    && let Some(r) = self.lamp_byte(inst)?
+                {
+                    return float(self, r);
+                }
                 let (a, bb) = (f(self, 0)?, f(self, 1)?);
                 let r = match name {
                     "v_add_f32" => {
@@ -936,6 +942,10 @@ impl<'a> Lower<'a> {
                     // is asked, so it does not matter which lanes the host runs together.
                     return int(self, a);
                 }
+                if let Some(r) = self.lean_first(a, guard) {
+                    // (`LARP_WAVE64_LEAN`: EXEC holds one lane of each console wave at most)
+                    return int(self, r);
+                }
                 let (mine, any) = self.first_lane(a, guard);
                 let halves = self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local;
                 let r = if halves && !alike {
@@ -1424,6 +1434,26 @@ impl<'a> Lower<'a> {
             return float_result(self, f, false);
         }
         if float2.contains(&name) {
+            // `LARP_F16_ALU_NATIVE`: a sum, difference or product as a native half operation.
+            let op = match name {
+                "v_add_f16" => Some((Bin::Add, false)),
+                "v_sub_f16" => Some((Bin::Sub, false)),
+                "v_subrev_f16" => Some((Bin::Sub, true)),
+                "v_mul_f16" => Some((Bin::Mul, false)),
+                _ => None,
+            };
+            if let Some((op, swap)) = op
+                && self.half_native_here(v.omod)
+            {
+                let mut x = [V::Const(0); 2];
+                for (k, x) in x.iter_mut().enumerate() {
+                    let bits = self.half_src(inst, k)?;
+                    *x = self.half_of_bits(bits, v.abs >> k & 1 != 0, v.neg >> k & 1 != 0);
+                }
+                let (a, b) = if swap { (x[1], x[0]) } else { (x[0], x[1]) };
+                let r = self.half_native_bin(op, a, b, v.clamp);
+                return self.write_half(inst, r, guard);
+            }
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let r = match name {
                 "v_add_f16" => self.s.m.bin(c, Bin::Add, a, b),
@@ -1709,6 +1739,65 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.bin(c, Bin::And, x, m))
     }
 
+    /// `LARP_F16_ALU_NATIVE` ([`crate::emit::f16_alu_native`]): whether a 16-bit float sum,
+    /// difference or product here is made as a native half operation: the switch is on and the
+    /// card has native 16-bit operations, the op has no output multiplier (`omod`: a half
+    /// rounded and then scaled is not the scaled sum rounded, below the normal halves), and the
+    /// console rounds to nearest even here (the narrowing's [`Self::f16_narrow_exact`] reads the
+    /// same mode: toward zero only where the program set it). A candidate left in f32 with the
+    /// switch on is counted ([`Lowered::changed`]).
+    pub(super) fn half_native_here(&mut self, omod: u8) -> bool {
+        if !crate::emit::f16_alu_native() {
+            if crate::emit::f16_alu_native_asked() {
+                self.changed[1] += 1;
+            }
+            return false;
+        }
+        if omod != 0 || self.mode16 == Some(3) {
+            self.changed[1] += 1;
+            return false;
+        }
+        self.changed[0] += 1;
+        true
+    }
+
+    /// The half whose bits are the low 16 of `bits` (the rest 0), with the console's source
+    /// modifiers on the bits as the console applies them (`abs` clears the sign, `neg` flips
+    /// it, `abs` first), as `half`.
+    pub(super) fn half_of_bits(&mut self, bits: V, abs: bool, neg: bool) -> V {
+        let c = self.cur;
+        let mut b = bits;
+        if abs {
+            let m = self.s.m.i32(0x7FFF);
+            b = self.s.m.bin(c, Bin::And, b, m);
+        }
+        if neg {
+            let m = self.s.m.i32(0x8000);
+            b = self.s.m.bin(c, Bin::Xor, b, m);
+        }
+        let (i16t, half) = (self.s.m.int(16), self.s.m.half());
+        let t = self.s.m.cast(c, Cast::Trunc, b, i16t);
+        self.s.m.cast(c, Cast::Bitcast, t, half)
+    }
+
+    /// The native half operation `op` (`Add`, `Sub`, `Mul`) of `a` and `b`, saturated to
+    /// [0, 1] with `clamp` (DXIL's `Saturate` of a half: a NaN gives 0, as the console's clamp
+    /// and the f32 form's give), as its 16 bits in the low bits of an i32. No `fast` flags
+    /// (`LARP_FAST_FP` gives them to f32 operations only): IEEE's rounding to nearest even,
+    /// half denormals kept (SM 6.2 16-bit floats keep them).
+    pub(super) fn half_native_bin(&mut self, op: Bin, a: V, b: V, clamp: bool) -> V {
+        let c = self.cur;
+        self.s.flags |= flags::NATIVE_16;
+        let half = self.s.m.half();
+        let mut r = self.s.m.bin(c, op, a, b);
+        if clamp {
+            r = self.s.op(c, "unary.f16", Attr::ReadNone, half, 7, &[r]);
+        }
+        let (i16t, i32t) = (self.s.m.int(16), self.s.t.i32);
+        let r = self.s.m.cast(c, Cast::Bitcast, r, i16t);
+        self.s.m.cast(c, Cast::ZExt, r, i32t)
+    }
+
     /// Packed 16-bit operations (`v_pk_*`): each half computed as the
     /// 16-bit operation does, f16 through f32 as in [`Self::valu16`].
     pub(super) fn packed16(&mut self, inst: &Inst, op: &str, guard: Option<V>) -> Result<(), Why> {
@@ -1728,8 +1817,22 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let f32t = self.s.t.f32;
+        // `LARP_F16_ALU_NATIVE`: a packed sum or product as two native half operations (VOP3P
+        // has no output multiplier here, and no abs).
+        let native = matches!(op, "add_f16" | "mul_f16") && self.half_native_here(v.omod);
         let mut halves = Vec::new();
         for high in [false, true] {
+            if native {
+                let neg = if high { v.neg_hi } else { v.neg };
+                let mut x = [V::Const(0); 2];
+                for (k, x) in x.iter_mut().enumerate() {
+                    let bits = self.packed_src(inst, k, high, true)?;
+                    *x = self.half_of_bits(bits, false, neg >> k & 1 != 0);
+                }
+                let bin = if op == "add_f16" { Bin::Add } else { Bin::Mul };
+                halves.push(self.half_native_bin(bin, x[0], x[1], v.clamp));
+                continue;
+            }
             let mut xs = Vec::new();
             for k in 0..n {
                 let h = self.packed_src(inst, k, high, float)?;

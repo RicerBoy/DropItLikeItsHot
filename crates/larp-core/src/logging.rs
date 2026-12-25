@@ -98,9 +98,13 @@ pub const KEPT_AT_WARN: &[&str] = &["larp_gpu::heartbeat", "larp_gpu::memwatch",
 /// counts (`LARP_TABLE_WORDS`), the World page's weather and time of day
 /// lines (target `weather`: a clock set or set back, a weather set), the
 /// own denoiser's (`LARP_OWN_DENOISER`, off by default; a few dozen lines a
-/// run at most: whether its passes were made and run), and the `acted:`
+/// run at most: whether its passes were made and run), the `acted:`
 /// line of `LARP_RT_TLAS_VALIDATE` (off by default; one every 5 s while it
-/// checks top levels). Warnings and errors pass from every target.
+/// checks top levels), `acted` (what an A/B candidate switch that is on did,
+/// a line every 30 s or so, with counts), and the `acted:` lines of other
+/// switches that are off by default (`larp_gpu::acted`:
+/// `LARP_LOCAL_SHADOW_RETRY`, one for each translation of its program).
+/// Warnings and errors pass from every target.
 pub const KEPT_IN_WORLD: &[&str] = &[
     "larp_core::logging",
     "larp_gpu::host::meter",
@@ -116,6 +120,11 @@ pub const KEPT_IN_WORLD: &[&str] = &[
     "weather",
     "larp_gpu::denoise",
     "larp_gpu::rt::tlasval",
+    // what a switch under test did, a line each every 30 s, only with its switch on
+    // (`LARP_SPREAD_SERIAL`, `LARP_LIST_WORDS_EARLY`, `LARP_LAMP_BYTE_DECODE`, `LARP_COMPOSITE_LEAN`): a run proves its
+    // switch acted
+    "acted",
+    "larp_gpu::acted",
 ];
 
 /// The header for a bare `warn`.
@@ -367,11 +376,14 @@ mod tests {
         assert!(kept("larp_gpu::host::present"));
         // The own denoiser's passes are made a moment after the world runs: its lines stay.
         assert!(kept("larp_gpu::denoise"));
+        assert!(kept("larp_gpu::acted"), "switches' acted: lines");
         assert!(!kept("larp_gpu::host"));
         assert!(!kept("larp_gpu::host::presentfast"));
         assert!(!kept("larp_gpu::heartbeats"));
         assert!(kept("weather"), "the World page's option lines");
         assert!(!kept("larp::weather"), "the weather fix's own lines stay out");
+        assert!(kept("acted"), "the A/B switches' lines of what they did");
+        assert!(!kept("larp_gpu::acted"));
     }
 
     /// The only test that moves [`MINIMAL`] and [`WORLD`] (the others never

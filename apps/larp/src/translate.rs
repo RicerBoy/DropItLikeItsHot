@@ -211,6 +211,11 @@ pub fn run(
     if let Some(n) = dilih_core::switch::num::<u32>("LARP_HOST_MIN_WAVE") {
         larp_shader::emit::set_host_min_wave(n);
     }
+    // `LARP_HOST_NATIVE16=1`: a host card with native 16-bit operations (`LARP_F16_ALU_NATIVE`
+    // acts only there).
+    if dilih_core::switch::on("LARP_HOST_NATIVE16") {
+        larp_shader::emit::set_host_native16(true);
+    }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
@@ -355,6 +360,14 @@ pub fn run(
         "replaced     {} programs by our own code; {refused} replacements refused, {untranslated} for programs that do not translate",
         t.replaced
     );
+    if let Some([programs, ops, left]) = emit::f16_alu_native_counts() {
+        println!("f16 native   {programs} programs, {ops} 16-bit float operations native, {left} left in f32 (LARP_F16_ALU_NATIVE)");
+    }
+    if let Some([programs, rows, dwords]) = emit::const_root_host_bounds_counts() {
+        println!(
+            "root bounds  {programs} programs, {rows} root constant rows read unclamped, {dwords} dwords with no select (LARP_CONST_ROOT_HOST_BOUNDS)"
+        );
+    }
     // `LARP_PASS_STATS=1` (development): what each clean-up pass did over these programs.
     if let Some(table) = emit::pass_stats() {
         println!("{table}");

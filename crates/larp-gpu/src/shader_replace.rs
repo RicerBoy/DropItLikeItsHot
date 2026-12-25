@@ -1358,6 +1358,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         slot_views: Vec::new(),
         const_roots: Vec::new(),
         table_roots: Vec::new(),
+        static_views: Vec::new(),
     };
     for p in &native.layout {
         match p.root {
@@ -1545,6 +1546,7 @@ mod tests {
             slot_views: Vec::new(),
             const_roots: Vec::new(),
             table_roots: Vec::new(),
+            static_views: Vec::new(),
         };
         // the translation with 21 words after the plain form's dwords, verifying on the card
         let mut with_words = plain.clone();

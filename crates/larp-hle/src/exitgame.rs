@@ -51,7 +51,8 @@ const BOUND_TO: &[u8; 15] = b"SavingAvailable";
 /// in chunks of 64 KiB.
 const LOOKED_AT: usize = 0x1_0000;
 
-/// The slot is ours: the item may be shown.
+/// The slot is ours and Exit Game wanted: the item may be shown, the event ends
+/// the title (the slot may be ours for photo mode's keys alone, `crate::photomode`).
 static ON: AtomicBool = AtomicBool::new(false);
 /// The title's enter function.
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
@@ -89,26 +90,35 @@ fn exit_game_is_on_unless_turned_off() {
 unsafe extern "system" fn entered(state: *mut u8) {
     // SAFETY: the title calls slot 8 with its state object, which holds the hash at +0x20.
     let hash = unsafe { state.add(HASH_AT).cast::<u32>().read_unaligned() };
-    if hash == EXIT_GAME {
+    if hash == EXIT_GAME && ON.load(Ordering::Relaxed) {
         tracing::info!("pause menu: Exit Game chosen; ending the title as its window's close button does");
         crate::modules::lifecycle::end_title("Exit Game in the pause menu", Box::new(|| {}));
         return;
+    }
+    if hash != EXIT_GAME {
+        // Photo Mode, Store, New Game: photo mode's keys look for photo mode's screen.
+        crate::photomode::script_event(hash);
     }
     // SAFETY: the function the slot held, called as the title would have.
     unsafe { std::mem::transmute::<usize, Enter>(ORIGINAL.load(Ordering::Acquire))(state) }
 }
 
-/// Puts [`entered`] in the slot when asked for and the image is build 1.0.2.1
-/// (`blake3_hex`, and the slot holds the expected function with its prologue).
+/// Puts [`entered`] in the slot when Exit Game or photo mode's mouse and keyboard
+/// defaults (`crate::photomode::keys_wanted`, #460) are wanted and the image is
+/// build 1.0.2.1 (`blake3_hex`, and the slot holds the expected function with its
+/// prologue). For photo mode alone the slot passes every event on to the title.
 ///
 /// # Safety
 /// `base` is the mapped, relocated title image and no title thread runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
     let (on, asked) = wanted();
-    if !on {
+    if !on && !crate::photomode::keys_wanted() {
         return;
     }
     if blake3_hex != crate::mouselook::BUILD {
+        if !on {
+            return;
+        }
         // On by default: a warning only where it was asked for.
         if asked {
             tracing::warn!("pause menu: Exit Game is for game build 1.0.2.1 only; left to the title");
@@ -141,8 +151,12 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
         slot.write_unaligned(entered as Enter as usize);
         VirtualProtect(slot.cast(), 8, old, &mut old);
     }
-    ON.store(true, Ordering::Release);
-    tracing::info!(slot = format_args!("{:#x}", PREFERRED + SLOT), "pause menu: Exit Game ends the title (exit_game)");
+    ON.store(on, Ordering::Release);
+    if on {
+        tracing::info!(slot = format_args!("{:#x}", PREFERRED + SLOT), "pause menu: Exit Game ends the title (exit_game)");
+    } else {
+        tracing::info!(slot = format_args!("{:#x}", PREFERRED + SLOT), "pause menu: its events seen for photo mode's keys; Exit Game left to the title");
+    }
 }
 
 /// Makes the Exit item bind to `SavingAvailable` when `out`, an inflated

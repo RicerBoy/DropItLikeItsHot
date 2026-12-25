@@ -1196,6 +1196,7 @@ mod tests {
             slot_views: Vec::new(),
             const_roots: Vec::new(),
             table_roots: Vec::new(),
+            static_views: Vec::new(),
         };
         (host, ops)
     }

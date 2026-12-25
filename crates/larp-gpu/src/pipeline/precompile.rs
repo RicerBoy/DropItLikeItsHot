@@ -395,6 +395,7 @@ pub fn pipelines(
     crate::meshfold::report();
     crate::tiledcb::report();
     crate::lmbpasses::report();
+    crate::acted::precompile_lines();
     let [made, loaded, passed] = counts();
     if let Err(e) = std::fs::write(dir.join(STAMP), stamp) {
         eprintln!("precompile: {STAMP} not written: {e}");
