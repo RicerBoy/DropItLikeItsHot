@@ -19,9 +19,17 @@
 //!   reads decoded.
 //! - `LARP_COMPOSITE_LEAN`: composite programs translated with root constant buffers, their
 //!   views; at the draws, the views bound at their bytes and at zeros.
+//! - `LARP_GFX_ROOTS_TARGETED`: (a) composites whose root constant buffers read with no bound and
+//!   their rows; (b) lighting programs with root constant buffers, their views, those read with
+//!   no bound; at the draws: checked, short (drawn bounded), refused.
+//! - `LARP_RQ_DEAD_LDS`: ray-query programs that lost the LDS nothing reads, the bytes a group
+//!   (summed over them), the writes removed.
+//! - `LARP_0A5E_FIX`: hair shadow mask programs translated without early list reads.
 //! - `LARP_LMB_BUDGET_AT_CLOSE`: list recordings that found their indirect budget zeroed by
 //!   the last run's close (no zeroing recorded), budgets zeroed at a close, and recordings that
 //!   zeroed it before their first clamp as before.
+//! - `LARP_FINITE_GUARDS2`: programs it let the legacy multiply analysis into, the products the
+//!   lowering made plain there, the guards the pass left out or narrowed there.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -31,7 +39,7 @@ const EVERY: u64 = 6;
 static CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// The lines' text, `None` for a switch that is off.
-fn texts() -> [Option<String>; 8] {
+fn texts() -> [Option<String>; 12] {
     [
         larp_shader::emit::f16_alu_native_counts().map(|[programs, ops, left]| {
             format!(
@@ -77,6 +85,32 @@ fn texts() -> [Option<String>; 8] {
             format!(
                 "LARP_COMPOSITE_LEAN=1: this process's translations read {views} constant views through root constant \
                  buffers in {programs} composite programs; draws bound such views at their bytes {bytes}, at zeros {zeros}"
+            )
+        }),
+        larp_shader::emit::gfx_roots_targeted_counts().map(|[composites, rows, lighting, views, unbounded]| {
+            let [checked, short, refused] = crate::constroots::draw_bounds_counts();
+            let [bytes, zeros] = crate::constroots::draw_counts();
+            format!(
+                "LARP_GFX_ROOTS_TARGETED=1: this process's translations: (a) {composites} composites read {rows} root \
+                 constant rows unclamped; (b) {lighting} lighting programs read {views} constant views through root \
+                 constant buffers ({unbounded} unclamped); draws checked {checked}, short views drawn bounded {short}, \
+                 refused {refused}; draws' views bound at their bytes {bytes}, at zeros {zeros}"
+            )
+        }),
+        larp_shader::emit::rq_dead_lds_counts().map(|[programs, bytes, writes]| {
+            format!(
+                "LARP_RQ_DEAD_LDS=1: this process's translations left out the LDS of {programs} ray-query programs \
+                 ({bytes} bytes a group in all, {writes} writes nothing read)"
+            )
+        }),
+        larp_shader::emit::hair_only_fix_counts().map(|n| {
+            format!("LARP_0A5E_FIX=1: this process's translations made {n} hair shadow mask programs without early list reads")
+        }),
+        larp_shader::emit::finite_guards2_counts().map(|[programs, plain, guards]| {
+            format!(
+                "LARP_FINITE_GUARDS2=1: this process's translations let the legacy multiply analysis into {programs} \
+                 programs a speed rule lifts the clean-up hold of: {plain} products made plain by the lowering, {guards} \
+                 guards left out or narrowed by the pass"
             )
         }),
         crate::budgetclose::counts().map(|[primed, closed, begun]| {

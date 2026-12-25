@@ -3039,4 +3039,100 @@ mod gpu {
         let (again, _) = translated_with_spread(base, 256);
         assert_eq!(again.dxil, off.dxil);
     }
+    // ---- `LARP_FINITE_GUARDS2` on the card ----
+
+    /// A program that tests a float class (`v_cmp_class_f32 vcc, v4, v3`, so the lowering asks
+    /// `LARP_LMB_FLM3`'s analysis) and makes one legacy multiply into `v0` of the kind `kind`:
+    /// 0 the constant 255 beside `v1`, 1 two saturated values (`v1`, `v2` through the VOP3
+    /// clamp), 2 `1 / v1` beside `v2`, 3 `v1` beside `v2`. Translated as CS_GenerateMaterialMasks
+    /// (its hash: held to no clean-up pass, a speed rule over the hold) with
+    /// `LARP_FINITE_GUARDS2` as `on`, `LARP_FAST_FP` on.
+    fn finite_guards2_cs(kind: u8, on: bool) -> HostShader {
+        const MUL_LEGACY: u32 = 0x07;
+        let v = |r: u32| 256 + r;
+        let mut body = vec![0x7C00_0000 | 0x88 << 17 | 3 << 9 | v(4)];
+        match kind {
+            0 => body.extend([vop2(MUL_LEGACY, 0, 255, 1), 255f32.to_bits()]),
+            1 => {
+                body.extend(vop3_16(0x103, 5, v(1), 128, 0, 0, true, 0));
+                body.extend(vop3_16(0x103, 6, v(2), 128, 0, 0, true, 0));
+                body.push(vop2(MUL_LEGACY, 0, v(5), 6));
+            }
+            2 => body.extend([vop1(0x2A, 5, vgpr(1)), vop2(MUL_LEGACY, 0, v(5), 2)]),
+            _ => body.push(vop2(MUL_LEGACY, 0, v(1), 2)),
+        }
+        let _hash = super::super::by_hash::enter_hash(0xf0c9_1b4d_2578_f5bf);
+        super::super::TEST_FINITE_GUARDS2.set(Some(on));
+        super::super::TEST_FAST_FP.set(Some(true));
+        let shader = build_valu_cs(&body);
+        super::super::TEST_FAST_FP.set(None);
+        super::super::TEST_FINITE_GUARDS2.set(None);
+        shader
+    }
+
+    /// `LARP_FINITE_GUARDS2` off and on, run on the card for every pair of a spread of factors
+    /// (zeros, denormals, the normal edges, infinities, NaNs of every kind, random bits): the
+    /// same value from both (a zero of either sign alike, any NaN alike) for every pair where
+    /// the product's factors are made from the reads by the program (the constant, the
+    /// saturated values: every pair; the reciprocal of `v1`: every `v1`, so the zeros times
+    /// infinities the program makes itself), and where the reads the analysis takes as finite
+    /// are finite (`v2` beside the reciprocal, both reads); where such a read is an infinity
+    /// or NaN beside a zero the plain product is the NaN the analysis' reading allows (counted).
+    #[test]
+    fn finite_guards2_gives_the_guarded_values_on_the_card() {
+        let mut xs: Vec<u32> = vec![
+            0, 0x8000_0000, 1, 0x8000_0001, 0x007F_FFFF, 0x807F_FFFF, 0x0080_0000, 0x8080_0000, 0x3F80_0000, 0xBF80_0000,
+            0x3F00_0000, 0x4000_0000, 0x7F7F_FFFF, 0xFF7F_FFFF, 0x7F80_0000, 0xFF80_0000, 0x7FC0_0000, 0xFFC0_0000,
+            0x7F80_0001, 0xFF80_0001, 0x7FFF_FFFF, 0xFFFF_FFFF, 0x1E80_0000, 0x2000_0000, 0x6000_0000, 0x7E80_0000,
+            0x4B00_0000, 0x3DCC_CCCD, 0xC2F6_E979,
+        ];
+        let mut r = 0x0F0C_91B4u32;
+        for _ in 0..35 {
+            r ^= r << 13;
+            r ^= r >> 17;
+            r ^= r << 5;
+            xs.push(r);
+        }
+        let cases: Vec<[u32; 4]> = xs.iter().flat_map(|&a| xs.iter().map(move |&b| [a, b, 0, 0])).collect();
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(host) = device(false) else {
+            eprintln!("no hardware SM 6.6 device: skipped");
+            return;
+        };
+        let alike = |a: u32, b: u32| {
+            let (x, y) = (f32::from_bits(a), f32::from_bits(b));
+            x == y || (x.is_nan() && y.is_nan())
+        };
+        let finite = |x: u32| f32::from_bits(x).is_finite();
+        for kind in 0..4u8 {
+            let off = finite_guards2_cs(kind, false);
+            let on = finite_guards2_cs(kind, true);
+            assert!(on.dxil.len() < off.dxil.len(), "kind {kind}: {} -> {} bytes", off.dxil.len(), on.dxil.len());
+            let got_off = run(&host, &off, &cases, None).expect("run without the switch");
+            let got_on = run(&host, &on, &cases, None).expect("run with the switch");
+            let (mut checked, mut read_nan) = (0, 0);
+            for (k, c) in cases.iter().enumerate() {
+                let (a, b) = (c[0], c[1]);
+                let in_reading = match kind {
+                    0 | 1 => true,
+                    2 => finite(b),
+                    _ => finite(a) && finite(b),
+                };
+                if in_reading {
+                    assert!(
+                        alike(got_on[k], got_off[k]),
+                        "kind {kind}: {a:#010x}, {b:#010x}: {:#010x} with, {:#010x} without",
+                        got_on[k],
+                        got_off[k]
+                    );
+                    checked += 1;
+                } else if !alike(got_on[k], got_off[k]) {
+                    // (the guard's zero, the plain product's NaN)
+                    assert!(f32::from_bits(got_off[k]) == 0.0 && f32::from_bits(got_on[k]).is_nan(), "kind {kind}: {a:#010x}, {b:#010x}");
+                    read_nan += 1;
+                }
+            }
+            println!("kind {kind}: {checked} pairs alike with and without; {read_nan} pairs of an infinite or NaN read beside a zero give NaN");
+        }
+    }
 }

@@ -25,6 +25,8 @@ fn left_out(rel: &str) -> bool {
                 | "emit/lane_pairs_lds_tests.rs"
                 | "emit/lean_tests.rs"
                 | "emit/composite_lean_tests.rs"
+                | "emit/gfx_roots_targeted_tests.rs"
+                | "emit/dead_lds_tests.rs"
                 | "emit/lsretry_tests.rs"
                 | "emit/amd_live_quads_tests.rs"
         )

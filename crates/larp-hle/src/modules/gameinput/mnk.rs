@@ -277,6 +277,12 @@ fn photo_masked(buttons: u32, keys: &[Vec<u8>; 3]) -> u32 {
         .fold(buttons, |v, (_, bit)| v & !bit)
 }
 
+/// The mouse buttons among photo mode's keys, as bits `1 << vk` (`photomode::takes_mouse`: under
+/// native input they press no action of the game's while photo mode is up).
+fn photo_mouse_mask(keys: &[Vec<u8>; 3]) -> u32 {
+    keys.iter().flatten().copied().filter(|vk| is_mouse_button(*vk)).fold(0, |m, vk| m | (1 << vk))
+}
+
 fn key(name: &str) -> Option<u8> {
     let name = name.trim().to_ascii_uppercase();
     if name.len() == 1 && name.as_bytes()[0].is_ascii_alphanumeric() {
@@ -881,6 +887,7 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
         for slot in &PHOTO_TRIGGERS {
             slot.store(0, Relaxed);
         }
+        crate::photomode::set_taken_mouse(0);
         crate::native::set_menu_stick([0.0; 2]);
         return Some(PadState::default());
     }
@@ -903,8 +910,13 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     crate::mouselook::confine(hwnd, !free);
     let ui = crate::mouselook::ui_mode();
     // Photo mode (#460): its keys, the mouse buttons the triggers (the zoom) and the angle
-    // key making the mouse the right stick.
-    let photo = (ui == UiMode::Menu && !free && crate::photomode::active()).then(|| photo_keys(b));
+    // key making the mouse the right stick. Its detection looks at every poll, play too (play
+    // after a pause menu event forgets the event, `photomode::WORLD_MS`).
+    let photo_up = crate::photomode::active();
+    let photo = (ui == UiMode::Menu && !free && photo_up).then(|| photo_keys(b));
+    // The mouse buttons it took press nothing else meanwhile (native input's menu back on the
+    // right button, `photomode::takes_mouse`); all of them again outside it.
+    crate::photomode::set_taken_mouse(photo.as_ref().map_or(0, photo_mouse_mask));
     let photo_held = |vks: &[u8]| {
         vks.iter().copied().any(|vk| {
             if is_mouse_button(vk) {
@@ -1464,7 +1476,7 @@ mod menu_stick_and_move_keys_tests {
 
 #[cfg(test)]
 mod photo_keys_tests {
-    use super::{A, B, LEFT_SHOULDER, RIGHT_SHOULDER, X, parse, photo_keys, photo_masked};
+    use super::{A, B, LEFT_SHOULDER, RIGHT_SHOULDER, X, parse, photo_keys, photo_masked, photo_mouse_mask};
 
     const DEFAULT: &str = include_str!("bindings.txt");
     const CLASSIC: &str = include_str!("bindings-classic.txt");
@@ -1500,5 +1512,28 @@ mod photo_keys_tests {
         // Keys, not the mouse buttons: the menus' mouse keeps them.
         let keys = [vec![b'Q'], vec![b'E'], vec![]];
         assert_eq!(photo_masked(A | B | LEFT_SHOULDER, &keys), A | B | LEFT_SHOULDER);
+    }
+
+    #[test]
+    fn under_native_input_the_right_button_is_no_menu_back_in_photo_mode_only() {
+        use crate::photomode::{set_taken_mouse, takes_mouse};
+        // The shipped file (`INPUT_FRONTEND_CANCEL = Mouse2`): photo mode takes the left and
+        // right buttons and Mouse4, and native input's actions do not hear them there.
+        let b = parse(DEFAULT).unwrap();
+        set_taken_mouse(photo_mouse_mask(&photo_keys(&b)));
+        assert!(takes_mouse(2), "the right button zooms, no back");
+        assert!(takes_mouse(1) && takes_mouse(5));
+        assert!(!takes_mouse(4) && !takes_mouse(6) && !takes_mouse(0x51), "the middle button, Mouse5 and keys stay");
+        // Out of photo mode (`sample` clears it at every poll): every button as before.
+        set_taken_mouse(0);
+        assert!((0..=6).all(|vk| !takes_mouse(vk)));
+        // A player's own photo lines: the right button they did not give to photo mode stays
+        // the menus' back.
+        let b = parse("A = Space\nPhotoRT = E\nPhotoAngle = none").unwrap();
+        let mask = photo_mouse_mask(&photo_keys(&b));
+        assert_eq!(mask, 1 << 1, "the left button only");
+        set_taken_mouse(mask);
+        assert!(!takes_mouse(2) && takes_mouse(1));
+        set_taken_mouse(0);
     }
 }

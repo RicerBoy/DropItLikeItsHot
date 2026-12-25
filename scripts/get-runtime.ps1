@@ -29,7 +29,7 @@
 #   pwsh -File .\scripts\get-runtime.ps1
 #
 #   -Target <folder>      where larp.exe is (default <repo>\target\release)
-#   -AgilityVersion       the NuGet version (default 1.620.2); must match agility.rs's D3D12SDKVersion
+#   -AgilityVersion       the NuGet version (default 1.621.0); must match agility.rs's D3D12SDKVersion
 #   -SdlVersion           default 3.4.22
 #   -Cache <folder>       downloads (default <LARP_CACHE_DIR>\downloads, else %LOCALAPPDATA%\larp\cache\downloads)
 #   -Force                download and copy again even when the files are there
@@ -37,7 +37,7 @@
 #   -Dlss                 also put NVIDIA DLSS in dlss\ (left out unless asked)
 param(
     [string]$Target = '',
-    [string]$AgilityVersion = '1.620.2',
+    [string]$AgilityVersion = '1.621.0',
     [string]$SdlVersion = '3.4.22',
     [string]$Cache = (Join-Path $(if ($env:LARP_CACHE_DIR) { $env:LARP_CACHE_DIR } else { Join-Path $env:LOCALAPPDATA 'larp\cache' }) 'downloads'),
     [switch]$Force,

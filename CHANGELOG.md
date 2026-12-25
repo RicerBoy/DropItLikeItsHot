@@ -2,6 +2,23 @@
 
 ## dilih-stable 1.5 (unreleased)
 
+### New in RC12
+
+Fixed:
+
+- Some AMD cards stopping with "device removed" (#444): a shader could be pointed at graphics memory that had already
+  been given back, which AMD cards stop on. Such memory is no longer used once it is let go.
+- Photo mode keys (`LARP_PHOTO_MODE_KEYS=1`, #460): the left and right mouse buttons zoom as soon as photo mode opens,
+  not only after a tab change, and the right mouse button no longer also works as "back" in photo mode (it stays
+  "back" in the other menus).
+
+Changed:
+
+- The DirectX 12 runtime that comes with larp is updated to version 1.621. The log's start now has a line with the
+  runtime version and the features the graphics card reports.
+- New test option, off by default: `LARP_FREED_TRACE=1` (#444) adds the graphics memory larp gave back shortly before
+  to the crash report when a card stops with "device removed".
+
 ### New in RC11
 
 - Photo mode's Save Photo no longer saves a black picture (#460): the photo is the picture on screen when the game

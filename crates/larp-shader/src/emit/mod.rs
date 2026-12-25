@@ -107,6 +107,9 @@ mod buffer_tests;
 /// `LARP_COMPOSITE_LEAN`'s composites through root constant buffers (`lower/roots.rs`).
 #[cfg(test)]
 mod composite_lean_tests;
+/// `LARP_GFX_ROOTS_TARGETED`'s programs (`lower/roots.rs`).
+#[cfg(test)]
+mod gfx_roots_targeted_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{
     NativeRules, NativeSpeed, code_key, lamp_shadow_fix, native_fast, native_rules, native_speed, rules_for, shadow_atlas_layout, sun_leaf_alpha,
@@ -115,6 +118,10 @@ pub use by_hash::{
 pub mod sites;
 mod container;
 mod counted;
+mod dead_lds;
+/// `LARP_RQ_DEAD_LDS`'s ray-query programs of the corpus without their dead LDS (`dead_lds.rs`).
+#[cfg(test)]
+mod dead_lds_tests;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod f16native;
@@ -662,12 +669,46 @@ pub fn shader_opt() -> u32 {
     // A program [`by_hash`]'s `OPT_PASSES` names: held to its entry's passes too, unless a speed
     // rule (`by_hash/speed.rs`) lifts the hold and adds passes of its own.
     let h = by_hash::current_hash();
+    // (`LARP_0A5E_FIX`: the hair shadow masks keep their list reads where they are used)
+    let all = if h == HAIR_ONLY && hair_only_fix() { all & !bitcode::opt::LIST_WORDS } else { all };
     match (by_hash::speed_passes_of(h), by_hash::opt_passes_of(h)) {
         (Some(more), _) => all | more,
         (None, Some(passes)) => all & passes,
         (None, None) => all,
     }
 }
+
+/// CS_GenerateShadowMasks_HairOnly, as the layer logs it.
+const HAIR_ONLY: u64 = 0x0a5e_cfee_6b79_e13b;
+
+/// `LARP_0A5E_FIX=1` (off; read once): [`HAIR_ONLY`] is translated without
+/// [`bitcode::opt::LIST_WORDS`] (`LARP_LIST_WORDS_EARLY`), as before 1.5 RC11. The program
+/// leaves at the end of its entry block for most groups (a tile with no hair); the pass made
+/// its 15 table list reads (and their places' arithmetic, 59 instructions) in that block, so
+/// every group waited for them before leaving, and the row's card time rose from 0.058 to
+/// 0.067 ms a frame. Exact as the pass is: the same reads where the lowering put them. Part of
+/// the translation: in [`crate::SWITCHES`].
+fn hair_only_fix() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HAIR_ONLY_FIX.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| dilih_core::switch::on("LARP_0A5E_FIX"))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_HAIR_ONLY_FIX: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_0A5E_FIX`'s count over this process's translations: hair shadow mask programs
+/// translated without the list-word pass. `None` with the switch off.
+pub fn hair_only_fix_counts() -> Option<u64> {
+    hair_only_fix().then(|| HAIR_ONLY_FIXED.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+static HAIR_ONLY_FIXED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The clean-up passes' counters so far (`LARP_PASS_STATS=1`, a development switch: per pass
 /// its runs, time and what it left of the programs' instructions, branches, selects, loads
@@ -718,6 +759,22 @@ pub fn list_words_counts() -> Option<[u64; 3]> {
     list_words_early().then(bitcode::opt::list_words::counts)
 }
 
+/// `LARP_RQ_DEAD_LDS=1` (off; read once; `dead_lds.rs`) for a caller that substitutes the sites itself (`larp translate`): `native`
+/// and `q`, its program with its sites substituted, without the LDS nothing reads, as
+/// [`translate`] takes them; `None` with the switch off or where it leaves them as they are.
+pub fn without_dead_lds(native: &NativeProgram, q: &ir::Program) -> Option<(NativeProgram, ir::Program)> {
+    if !dead_lds::on() {
+        return None;
+    }
+    dead_lds::strip(native, q).map(|(n, q, _)| (n, q))
+}
+
+/// `LARP_RQ_DEAD_LDS`'s counts over this process's translations: programs that lost their LDS,
+/// the LDS bytes a group freed (summed over them), the writes removed. `None` with the switch off.
+pub fn rq_dead_lds_counts() -> Option<[u64; 3]> {
+    dead_lds::on().then(dead_lds::counts)
+}
+
 /// `LARP_LAMP_BYTE_DECODE=1` (off; with the shadow atlas layout; `lower/lampbyte.rs`): whether
 /// the tiled lighting's lamp shadow atlas byte reads are decoded. Part of the translation: in
 /// the shader cache's key (with the layout's state, `larp-gpu` `shader_cache.rs`).
@@ -754,6 +811,35 @@ pub fn composite_lean() -> bool {
 /// constant views through root constant buffers, and those views. `None` with the switch off.
 pub fn composite_lean_counts() -> Option<[u64; 2]> {
     composite_lean().then(lower::roots::composite_counts)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_GFX_ROOTS_TARGETED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_GFX_ROOTS_TARGETED=1` (off; read once), two parts (`lower/roots.rs`):
+/// - the composites' root constant buffers (`LARP_COMPOSITE_LEAN`) are read with no clamp,
+///   compare or select, as a compute program's are with `LARP_CONST_ROOT_HOST_BOUNDS` (with that
+///   switch on): the host checks each draw's views cover what the program reads and draws a
+///   short one with the program's bounded form (`larp-gpu` `pipeline/host.rs`, made on first use);
+/// - the tiled lighting's full-screen pixel programs (`by_hash::gfx_roots_lighting`) read their
+///   constant views through root constant buffers as the composites do, with the same bounds.
+///
+/// Exact: the same bytes as the raw views. Part of the translation: in [`crate::SWITCHES`].
+pub fn gfx_roots_targeted() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_GFX_ROOTS_TARGETED.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| dilih_core::switch::on("LARP_GFX_ROOTS_TARGETED"))
+}
+
+/// `LARP_GFX_ROOTS_TARGETED`'s counts over this process's translations (`lower/roots.rs`
+/// [`lower::roots::targeted_counts`]); `None` with the switch off.
+pub fn gfx_roots_targeted_counts() -> Option<[u64; lower::roots::TARGETED_COUNTS]> {
+    gfx_roots_targeted().then(lower::roots::targeted_counts)
 }
 
 /// `LARP_HEAP_INDEX_GUARD=1` (off): [`bitcode::opt::APART`] for every program, so the
@@ -1193,6 +1279,36 @@ pub(crate) fn legacy_sweep() -> bool {
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static TEST_FINITE_GUARDS2: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_FINITE_GUARDS2=1` (off by default; read once): a program `by_hash` holds to fewer
+/// clean-up passes (`by_hash/opt_passes.rs`) whose hold a speed rule lifts (`by_hash/speed.rs`,
+/// `Speed::Passes`: CS_GenerateMaterialMasks) also takes the `opt::lmb` passes every other
+/// program takes (`bitcode::opt::lmb::passes`): the legacy multiply analysis of
+/// `LARP_LMB_FLM3` (and `LARP_FLM3_FAST`'s reading after it) and `LARP_LMB_GUARD_SELECTS`.
+/// Without it the speed rule lifts the hold of the module's passes but not of those, and the
+/// program keeps every legacy multiply guard of two tests. Exact as those passes are for every
+/// other program. Part of the translation: in [`crate::SWITCHES`], so the shader cache keys on
+/// it.
+pub(crate) fn finite_guards2() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_FINITE_GUARDS2.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| dilih_core::switch::on("LARP_FINITE_GUARDS2"))
+}
+
+/// `LARP_FINITE_GUARDS2`'s counts over this process's translations: programs it let the passes
+/// into, legacy multiplies the lowering made plain products there, guards the pass left out or
+/// narrowed to one test there after the clean-up's rounds. `None` with the switch off.
+pub fn finite_guards2_counts() -> Option<[u64; 3]> {
+    finite_guards2().then(bitcode::opt::lmb::lifted_counts)
+}
+
+#[cfg(test)]
+thread_local! {
     pub(crate) static TEST_CLASS_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
@@ -1410,10 +1526,25 @@ fn translate_with_ops(container: &[u8]) -> Result<HostShader, ShaderError> {
     // (the program whose rules by code `spill::build` takes, `LARP_NATIVE_RULES`)
     let _hash = by_hash::enter_hash(by_hash::hash(&c));
     let native = translated_program(&c)?;
+    if hair_only_fix() && by_hash::hash(&c) == HAIR_ONLY {
+        HAIR_ONLY_FIXED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let p = crate::spill::build(&native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
     // form does not translate.
     if let Some(q) = sites::substituted(&c, &native, &p) {
+        // (`LARP_RQ_DEAD_LDS`: the walks' LDS stack, which nothing reads once they are queries)
+        if dead_lds::on()
+            && let Some((bare, stripped, bytes)) = dead_lds::strip(&native, &q)
+        {
+            match translate_built(&c, &bare, &stripped) {
+                Ok(shader) => {
+                    sites::note(by_hash::hash(&c), &format!("LDS nothing reads left out ({bytes} bytes a group)"));
+                    return Ok(shader);
+                }
+                Err(e) => sites::note(by_hash::hash(&c), &format!("kept its LDS: without it: {e}")),
+            }
+        }
         match translate_built(&c, &native, &q) {
             Ok(shader) => return Ok(shader),
             Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
@@ -1451,6 +1582,11 @@ pub fn conservatively<R>(f: impl FnOnce() -> R) -> R {
 /// [`USER_QUAD_MASK`] dword is clear, and is depth-tested after it runs
 /// (`lower::with_quad_mask`). Programs of other stages translate as by [`translate`].
 pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError> {
+    // (`LARP_GFX_ROOTS_TARGETED`: a quad mask variant has no bounded twin of its own, so its root
+    // constant buffers keep their bounds, as without the switch)
+    if gfx_roots_targeted() {
+        return with_const_root_guards(|| lower::with_quad_mask(|| translate(container)));
+    }
     lower::with_quad_mask(|| translate(container))
 }
 
@@ -2622,14 +2758,20 @@ fn emit_program(
         mesh_stride,
     };
     let composite = by_hash::composite_lean(c);
+    let targeted = by_hash::gfx_roots_targeted(c);
     let l = shader::with_rt_temporal_cap(by_hash::rt_temporal_blend_cap(c), by_hash::rt_spatial_filter_bypass(c), || {
         lower::roots::with_composite(composite, || {
-            lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))
+            lower::roots::with_targeted(targeted, || {
+                lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))
+            })
         })
     })?;
     lower::lampbyte::count(l.lamp_bytes);
     if composite {
         lower::roots::count_composite(l.const_roots.len());
+    }
+    if gfx_roots_targeted() {
+        lower::roots::count_targeted(composite, targeted, &l);
     }
     let wave_size = l.wave_size;
     let shader = HostShader {

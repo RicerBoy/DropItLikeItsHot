@@ -275,6 +275,7 @@ impl Meter {
         crate::memwatch::start();
         super::objects_line();
         super::uploadpool::second();
+        crate::freedtrace::line();
         crate::heapfeed::line(frames);
         crate::shadow::object_direct_line(frames);
         copy_line(frames);

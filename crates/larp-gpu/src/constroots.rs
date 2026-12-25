@@ -133,6 +133,27 @@ pub(crate) fn draw_counts() -> [u64; 2] {
     DRAW_BOUND.each_ref().map(|c| c.load(Relaxed))
 }
 
+/// `LARP_GFX_ROOTS_TARGETED`: draws whose root constant buffers (read with no bound) were checked,
+/// those with a view short of what a program reads (drawn with the pipeline's bounded form),
+/// and those refused (no bounded form could be made: the draw is dropped), since the start.
+static DRAW_BOUNDS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+/// One more draw checked ([`DRAW_BOUNDS`]): `short`, and if so whether it was `refused`.
+pub(crate) fn count_draw_bounds(short: bool, refused: bool) {
+    DRAW_BOUNDS[0].fetch_add(1, Relaxed);
+    if short {
+        DRAW_BOUNDS[1].fetch_add(1, Relaxed);
+    }
+    if refused {
+        DRAW_BOUNDS[2].fetch_add(1, Relaxed);
+    }
+}
+
+/// [`DRAW_BOUNDS`] since the start: checked, short, refused.
+pub(crate) fn draw_bounds_counts() -> [u64; 3] {
+    DRAW_BOUNDS.each_ref().map(|c| c.load(Relaxed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::place;
@@ -168,6 +189,29 @@ mod tests {
         // a view as large as the window less its skipped rows covers the reach too
         let (_, dword) = place(0x1_00f0, 1 << 20, 1 << 20).expect("placed");
         assert!(!short(dword, larp_shader::emit::CONST_ROOT_REACH));
+    }
+
+    #[test]
+    fn a_root_constant_buffer_is_on_256_bytes_and_its_readable_rows_stay_in_the_memory_given() {
+        use super::{WINDOW_ROWS, zeros_dword};
+        // (D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT: some cards fault on another address)
+        for gpu in (0x4_0000u64..0x4_0400).step_by(16) {
+            for room in [16u64, 48, 256, 4096, 65_520, 65_536, 1 << 20] {
+                for len in [16u64, 1352, 65_536, 1 << 30] {
+                    let Some((bound, dword)) = place(gpu, len, room) else { continue };
+                    let (skip, rows) = (u64::from(dword & 15), u64::from(dword >> 4 & 0x1fff));
+                    assert_eq!(bound % 256, 0, "{gpu:#x}");
+                    assert!(bound <= gpu && gpu - bound < 256);
+                    assert_eq!(bound + skip * 16, gpu);
+                    // every row a program may read (bounded: up to the last readable one;
+                    // unbounded: only where they cover what it reads) lies in the bytes given
+                    assert!(rows * 16 <= room.min(len), "{gpu:#x} {len} {room}");
+                    assert!(skip + rows <= WINDOW_ROWS);
+                }
+            }
+        }
+        // the zeros: their own 64 KiB, every row of the window readable
+        assert_eq!(u64::from(zeros_dword() >> 4), WINDOW_ROWS);
     }
 
     #[test]

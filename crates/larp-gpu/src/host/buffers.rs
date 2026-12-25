@@ -400,6 +400,10 @@ impl Host {
                     const CVV_HEAP_KEY: windows::core::GUID =
                         windows::core::GUID::from_u128(0x4f78_1c83_9b0a_4d62_a3f1_28e9_6c0d_5a11);
                     b.SetPrivateDataInterface(&CVV_HEAP_KEY, heap)?;
+                    // (`LARP_FREED_TRACE`: the heap goes with the buffer)
+                    crate::freedtrace::track_heap(&self.device, heap, "NVAPI CPU-visible heap of a mapped buffer");
+                    let placed = crate::freedtrace::Mem::Placed;
+                    crate::freedtrace::track(b, "mapped in the card's memory", "NVAPI CVV", placed, size);
                 }
                 b.Map(0, None, Some(&mut data))
             })
@@ -500,7 +504,15 @@ impl Host {
         // SAFETY: a plain buffer, with a live heap for a placed allocation.
         let made = unsafe {
             if let Some((heap, offset)) = placement {
-                device.CreatePlacedResource2(heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer)
+                device
+                    .CreatePlacedResource2(heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer)
+                    .map(|()| {
+                        if let Some(buffer) = &buffer {
+                            const WHERE: &str = "placed (copy slab, owned slab or alias pool)";
+                            let placed = crate::freedtrace::Mem::Placed;
+                            crate::freedtrace::track(buffer, "host copy of title memory", WHERE, placed, size);
+                        }
+                    })
             } else {
                 crate::made::at("card buffer", size);
                 MADE[4].fetch_add(1, Ordering::Relaxed);
@@ -566,6 +578,7 @@ impl Host {
         };
         crate::hostmem::heap(pool, &heap);
         crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+        crate::freedtrace::track_heap(&self.device, &heap, "heap of its own of an unordered-access buffer");
         let buffer = self.uav_buffer_from(&heap, lead, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
@@ -605,6 +618,7 @@ impl Host {
             tracing::warn!(size, "host buffers: no heap in card memory the CPU maps for an unordered-access buffer");
             return None;
         };
+        crate::freedtrace::track_heap(&self.device, &heap, "heap of its own the CPU maps of an unordered-access buffer");
         let buffer = self.uav_buffer_from(&heap, lead, size)?;
         let read = D3D12_RANGE::default();
         let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
@@ -646,7 +660,10 @@ impl Host {
         let made =
             unsafe { self.device.CreatePlacedResource(heap, from, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) };
         match made {
-            Ok(()) => buffer,
+            Ok(()) => buffer.inspect(|b| {
+                const WHAT: &str = "unordered access, over a heap of its own";
+                crate::freedtrace::track(b, WHAT, "", crate::freedtrace::Mem::Placed, size);
+            }),
             Err(e) => {
                 tracing::warn!(error = %e, from, size, "host buffers: no unordered-access buffer placed in its heap");
                 None

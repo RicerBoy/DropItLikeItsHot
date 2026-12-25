@@ -640,6 +640,38 @@ pub(super) fn composite_lean_test_of(h: u64) -> bool {
     super::composite_lean() && composite_lean_of(h)
 }
 
+/// `LARP_GFX_ROOTS_TARGETED`: the tiled lighting's full-screen pixel programs (with vertex
+/// program 25ebc92075b62822) whose constant views the switch reads through root constant buffers
+/// as the composites' (`lower/roots.rs`).
+const GFX_ROOTS_LIGHTING: [u64; 3] = [0x1cd9_bc63_4417_a981, 0xa9a0_b814_cd93_8ec0, 0x48e7_4d16_cbfa_45e3];
+
+/// What `LARP_GFX_ROOTS_TARGETED` does to the program in `c` (nothing with the switch off, or
+/// where the program takes no rules by hash, `LARP_NATIVE_RULES`).
+pub(super) fn gfx_roots_targeted(c: &Container) -> super::lower::roots::Targeted {
+    if !super::gfx_roots_targeted() {
+        return super::lower::roots::Targeted::None;
+    }
+    gfx_roots_targeted_of(hash(c))
+}
+
+fn gfx_roots_targeted_of(h: u64) -> super::lower::roots::Targeted {
+    use super::lower::roots::Targeted;
+    if GFX_ROOTS_LIGHTING.contains(&h) && native(h) {
+        Targeted::Lighting
+    } else {
+        Targeted::None
+    }
+}
+
+/// [`gfx_roots_targeted`] by the program's hash, for tests.
+#[cfg(test)]
+pub(super) fn gfx_roots_targeted_test_of(h: u64) -> super::lower::roots::Targeted {
+    if !super::gfx_roots_targeted() {
+        return super::lower::roots::Targeted::None;
+    }
+    gfx_roots_targeted_of(h)
+}
+
 /// Whether the program in `c` is one of [`IDLE_LDS_READS`].
 pub(super) fn idle_lds_reads(c: &Container) -> bool {
     idle_lds_reads_of(hash(c))

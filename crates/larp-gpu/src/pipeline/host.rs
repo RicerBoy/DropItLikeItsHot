@@ -193,6 +193,20 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
 /// render targets, their formats (unused slots 0) and the depth format.
 pub(crate) type TargetSet = (u32, [i32; 8], i32);
 
+impl Clone for GraphicsState {
+    /// A copy whose input elements name its own copies of the semantic names.
+    fn clone(&self) -> Self {
+        let names = self.names.clone();
+        let inputs = self
+            .inputs
+            .iter()
+            .zip(&names)
+            .map(|(e, name)| D3D12_INPUT_ELEMENT_DESC { SemanticName: PCSTR(name.as_ptr().cast()), ..*e })
+            .collect();
+        GraphicsState { inputs, names, ..*self }
+    }
+}
+
 impl GraphicsState {
     /// Its render targets' formats and depth format, as one small key.
     pub(crate) fn target_set(&self) -> TargetSet {
@@ -471,6 +485,11 @@ pub(crate) struct Stage {
     /// buffers, each with its root parameter and the user-data dword the bind sets for it
     /// (`larp_shader::emit::USER_CONST_ROOT`).
     pub(crate) const_roots: Vec<(larp_shader::emit::ConstRoot, u32, u32)>,
+    /// `LARP_CONST_ROOT_HOST_BOUNDS`: the program reads them with no bound of its own (a compute
+    /// program, and with `LARP_GFX_ROOTS_TARGETED` a draw's but a quad mask variant's): a bind
+    /// with a view shorter than it reads runs the pipeline's bounded form
+    /// (`HostPipeline::bounded`, `HostPipeline::bounded_draw`).
+    pub(crate) unbounded_roots: bool,
     /// `LARP_CS_TABLE_ROOTS`, `LARP_GFX_TABLE_ROOTS`: the view tables whose words the program
     /// reads through root constant buffers, each with its root parameter and the user-data
     /// dword the bind sets for it (`larp_shader::emit::USER_TABLE_ROOT`).
@@ -725,8 +744,33 @@ pub(crate) struct HostPipeline {
     /// Its root signature's serialized bytes, hashed: a pair's two are checked to be the same.
     root_id: u64,
     /// `LARP_CONST_ROOT_HOST_BOUNDS`: the compute pipeline of its program's bounded form, made
-    /// at the first dispatch with a view short of what the program reads ([`Self::bounded`]).
+    /// at the first dispatch with a view short of what the program reads ([`Self::bounded`]);
+    /// with `LARP_GFX_ROOTS_TARGETED` a graphics pipeline's likewise ([`Self::bounded_draw`]).
     bounded: std::sync::OnceLock<Option<ID3D12PipelineState>>,
+    /// `LARP_GFX_ROOTS_TARGETED`: what a graphics pipeline with a stage whose root constant buffers
+    /// read with no bound is made again from in its bounded form ([`Self::bounded_draw`]).
+    remake: Option<Box<Remake>>,
+}
+
+/// What [`HostPipeline::bounded_draw`] makes a graphics pipeline again from: the arguments of
+/// its [`HostPipeline::build`].
+struct Remake {
+    shaders: Vec<Arc<Shader>>,
+    g: Option<GraphicsState>,
+    quad: bool,
+    dynamic: bool,
+}
+
+// SAFETY: read only once made; the input elements' names point into its own `names`, which
+// live and stay put as long as it does.
+unsafe impl Send for Remake {}
+// SAFETY: as above.
+unsafe impl Sync for Remake {}
+
+thread_local! {
+    /// [`HostPipeline::bounded_draw`]: the root signature [`HostPipeline::build`] takes for the
+    /// pipeline it makes on this thread, in place of one of its own.
+    static BOUNDED_ROOT: std::cell::RefCell<Option<ID3D12RootSignature>> = const { std::cell::RefCell::new(None) };
 }
 
 /// What the stages of a host pipeline run of their programs.
@@ -754,6 +798,9 @@ enum Code {
     /// without them: the pipeline the host refused with them made again
     /// (`LARP_CS_TABLE_ROOTS`, `LARP_GFX_TABLE_ROOTS`).
     Untabled,
+    /// For the draw programs whose root constant buffers read with no bound, their bounded form
+    /// (`LARP_GFX_ROOTS_TARGETED`, [`HostPipeline::bounded_draw`]).
+    Bounded,
 }
 
 /// Whether a stage of `shaders` reads view tables through root constant buffers (its
@@ -869,6 +916,61 @@ impl HostPipeline {
     /// drops the dispatch (`crate::draw`, counted in the switch's `acted:` line).
     pub(crate) fn bounded(&self, stage: &Stage) -> Option<&ID3D12PipelineState> {
         self.bounded.get_or_init(|| bounded_pipeline(stage, &self.root)).as_ref()
+    }
+}
+
+impl HostPipeline {
+    /// `LARP_GFX_ROOTS_TARGETED`: this graphics pipeline made again with each stage whose root
+    /// constant buffers read with no bound in its bounded form (`Shader::bounded_translated`), with
+    /// this pipeline's root signature, made on first use; None where it cannot be made (said
+    /// once a pipeline), which drops the draw (`crate::draw`, counted in the `acted:` line).
+    pub(crate) fn bounded_draw(&self) -> Option<&ID3D12PipelineState> {
+        self.bounded.get_or_init(|| self.bounded_graphics()).as_ref()
+    }
+
+    fn bounded_graphics(&self) -> Option<ID3D12PipelineState> {
+        let give_up = |why: &str| {
+            tracing::warn!(
+                pipeline = %self.name,
+                "root constant bounds (LARP_GFX_ROOTS_TARGETED): no bounded form for a draw whose root constant buffer's \
+                 view is shorter than its program reads ({why}); such draws are dropped and counted"
+            );
+            None
+        };
+        let Some(r) = self.remake.as_deref() else {
+            return give_up("the pipeline is no plain translation's with root constant buffers");
+        };
+        BOUNDED_ROOT.set(Some(self.root.clone()));
+        let made = Self::build(&r.shaders, r.g.as_ref(), r.quad, r.dynamic, Code::Bounded);
+        BOUNDED_ROOT.set(None);
+        let Some(made) = made else {
+            return give_up("it could not be made");
+        };
+        // The same root signature's bytes and the same places for every root argument.
+        let same = |a: &Stage, b: &Stage| {
+            a.user_data == b.user_data
+                && a.const_roots == b.const_roots
+                && a.root_cbvs == b.root_cbvs
+                && a.root_srvs == b.root_srvs
+                && a.root_uavs == b.root_uavs
+                && a.table_roots == b.table_roots
+                && a.static_param == b.static_param
+                && a.layer_constants == b.layer_constants
+        };
+        if made.root_id != self.root_id
+            || made.stages.len() != self.stages.len()
+            || !made.stages.iter().zip(&self.stages).all(|(a, b)| same(a, b))
+            || made.depth_bias != self.depth_bias
+        {
+            return give_up("its bounded form binds otherwise");
+        }
+        tracing::info!(
+            pipeline = %self.name,
+            "root constant bounds (LARP_GFX_ROOTS_TARGETED): a view shorter than a draw's program reads, its bounded \
+             form made for such draws"
+        );
+        crate::host::name(&made.pso, || format!("{} (bounded root constants)", self.name));
+        Some(made.pso.clone())
     }
 }
 
@@ -1272,6 +1374,9 @@ impl HostPipeline {
                 s.unlmb_translated()
             } else if which == Code::Untabled && s.untabled_translated().is_some() {
                 s.untabled_translated()
+            } else if which == Code::Bounded && s.stage != "compute" && s.translated().is_some_and(|t| !t.host.const_roots.is_empty()) {
+                // (none where it has no bounded form with the same binding: no pipeline)
+                s.bounded_translated()
             } else {
                 s.translated()
             }
@@ -1337,6 +1442,10 @@ impl HostPipeline {
                 untabled: which == Code::Untabled && shader.untabled_translated().is_some(),
                 layer_constants: None,
                 const_roots: Vec::new(),
+                unbounded_roots: !t.const_roots.is_empty()
+                    && larp_shader::emit::const_root_host_bounds_asked()
+                    && (compute.is_some()
+                        || (larp_shader::emit::gfx_roots_targeted() && !quad && !translated.replaced && which != Code::Bounded)),
                 table_roots: Vec::new(),
                 static_views: Vec::new(),
                 static_param: None,
@@ -1553,10 +1662,18 @@ impl HostPipeline {
             }
         };
         let root_id = u64::from_le_bytes(blake3::hash(&root_sig).as_bytes()[..8].try_into().expect("8 bytes"));
+        // `LARP_GFX_ROOTS_TARGETED`: what a draw with a short view's bounded form is made from
+        // (only of a pipeline of the programs' own translations).
+        let remake = (compute.is_none() && which == Code::Run && bound.iter().any(|s| s.unbounded_roots))
+            .then(|| Box::new(Remake { shaders: shaders.to_vec(), g: g.cloned(), quad, dynamic }));
         // Made only once the pipeline is known not to be passed over
         // (`super::blobs::pass_over_if_on_disk`).
         // (`LARP_ROOT_SIG_DEDUP`: one object for the same bytes, `super::rootsigs`)
         let create_root = || -> Option<ID3D12RootSignature> {
+            // (`LARP_GFX_ROOTS_TARGETED`: a bounded form takes its pipeline's root signature)
+            if let Some(root) = BOUNDED_ROOT.with_borrow(Clone::clone) {
+                return Some(root);
+            }
             super::rootsigs::shared(&root_sig, || {
                 // SAFETY: a root signature D3D12 serialized above.
                 match unsafe { host.device.CreateRootSignature(0, &root_sig) } {
@@ -1653,6 +1770,7 @@ impl HostPipeline {
                 lmb_arm: None,
                 root_id,
                 bounded: std::sync::OnceLock::new(),
+                remake: None,
             });
         }
         let Some(g) = g else {
@@ -1743,6 +1861,7 @@ impl HostPipeline {
                 lmb_arm: None,
                 root_id,
                 bounded: std::sync::OnceLock::new(),
+                remake,
             });
         }
 
@@ -1898,6 +2017,7 @@ impl HostPipeline {
             lmb_arm: None,
             root_id,
             bounded: std::sync::OnceLock::new(),
+            remake,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

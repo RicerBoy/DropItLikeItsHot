@@ -36,6 +36,7 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::super::{Bin, Cast, Const, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred, successors};
 use super::{Effect, FixedFuncs, Tree, map_operands, mask, resolve, signed};
@@ -136,7 +137,8 @@ pub fn asked() -> u8 {
 }
 
 /// The passes of the program being translated: [`asked`], but none for a program
-/// `by_hash` holds to fewer clean-up passes (what broke with those may break with these),
+/// `by_hash` holds to fewer clean-up passes (what broke with those may break with these)
+/// unless `LARP_FINITE_GUARDS2` lets them in where a speed rule lifts that hold ([`lifted`]),
 /// and no [`FLM3`] for the programs larp-more-better itself keeps on its sound multiply
 /// ([`flm3::SOUND`]).
 pub fn passes() -> u8 {
@@ -145,10 +147,47 @@ pub fn passes() -> u8 {
         return 0;
     }
     let hash = crate::emit::by_hash::current_hash();
-    if crate::emit::by_hash::opt_passes_of(hash).is_some() {
+    if crate::emit::by_hash::opt_passes_of(hash).is_some() && !lifted(hash) {
         return 0;
     }
     if flm3::SOUND.contains(&hash) { asked & !FLM3 } else { asked }
+}
+
+/// `LARP_FINITE_GUARDS2` ([`crate::emit::finite_guards2`]): whether the program with hash `h`
+/// takes this module's passes although `by_hash` holds it to fewer clean-up passes: a speed
+/// rule (`by_hash/speed.rs`, `Speed::Passes`) lifts that hold, so the module's own passes run
+/// in it as in every other program (the rule's reason: they are exact), and with the switch so
+/// do these. (CS_GenerateMaterialMasks, held to none while a fault of its picture was told
+/// apart from the translator's, kept every legacy multiply guard of two tests without it.)
+fn lifted(h: u64) -> bool {
+    crate::emit::finite_guards2() && crate::emit::by_hash::speed_passes_of(h).is_some()
+}
+
+/// [`lifted`] for the program being translated (on this thread).
+pub(crate) fn lifted_now() -> bool {
+    crate::emit::finite_guards2() && {
+        let h = crate::emit::by_hash::current_hash();
+        crate::emit::by_hash::opt_passes_of(h).is_some() && lifted(h)
+    }
+}
+
+/// `LARP_FINITE_GUARDS2`'s counts ([`lifted_counts`]): programs the passes went into, legacy
+/// multiplies the lowering made plain there, guards [`FLM3`]'s pass left out or narrowed there.
+static LIFTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Counts a lifted program ([`lifted_now`]), the plain products the lowering made in it, the
+/// guards the pass took in it.
+pub(crate) fn count_lifted(programs: u64, plain: u64, guards: u64) {
+    for (slot, n) in LIFTED.iter().zip([programs, plain, guards]) {
+        if n > 0 {
+            slot.fetch_add(n, Relaxed);
+        }
+    }
+}
+
+/// `LARP_FINITE_GUARDS2`'s counts so far ([`count_lifted`]).
+pub(crate) fn lifted_counts() -> [u64; 3] {
+    LIFTED.each_ref().map(|c| c.load(Relaxed))
 }
 
 /// Whether the program `hash` is one larp-more-better keeps on its exact legacy multiply

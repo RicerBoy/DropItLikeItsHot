@@ -344,6 +344,10 @@ impl Selection {
             let _the_switch = crate::emit::shader_d2;
             all & super::opt::D2_TEST != 0
         };
+        // (`LARP_FINITE_GUARDS2`: a program it lets `opt::lmb`'s passes into, counted once)
+        if lmb::lifted_now() {
+            lmb::count_lifted(1, 0, 0);
+        }
         Self { mask: all & (super::opt::MODULE | TABLE_LOADS | LEGACY_SWEEP | LIST_WORDS), d2, lmb: lmb::passes() }
     }
 

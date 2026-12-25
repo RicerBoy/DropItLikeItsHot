@@ -437,6 +437,7 @@ fn make_heap(s: &Slabs, i: usize) -> bool {
     };
     crate::host::name(&heap, || format!("copy slabs, class {} KiB", piece >> 10));
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
+    crate::freedtrace::track_heap(&host.device, &heap, "copy slabs' standing heap");
     let mut pieces = Vec::with_capacity(n as usize);
     for k in 0..n {
         let rd = D3D12_RESOURCE_DESC {
@@ -454,6 +455,7 @@ fn make_heap(s: &Slabs, i: usize) -> bool {
         // SAFETY: a heap of ours, a piece of it nothing else lies in.
         let placed = unsafe { host.device.CreatePlacedResource(&heap, k * piece, &rd, D3D12_RESOURCE_STATE_COMMON, None, &mut r) };
         let Some(r) = placed.ok().and(r) else { break };
+        crate::freedtrace::track(&r, "copy slab piece", "standing heap", crate::freedtrace::Mem::Placed, piece);
         let mut data = std::ptr::null_mut();
         // SAFETY: a live buffer in memory the CPU maps, mapped whole, for the run.
         if unsafe { r.Map(0, None, Some(&mut data)) }.is_err() {
@@ -748,6 +750,7 @@ fn make_card_heap(s: &Slabs, i: usize) -> bool {
     };
     crate::host::name(&heap, || format!("copy slabs, card, class {} KiB", piece >> 10));
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
+    crate::freedtrace::track_heap(&host.device, &heap, "copy slabs' card heap");
     s.heaps.lock().unwrap_or_else(|e| e.into_inner()).push(heap.clone());
     s.card_bytes.fetch_add(size, Relaxed);
     add(C::CardHeapsMade, 1);
@@ -970,6 +973,13 @@ impl Drop for Back {
                 }
             }
         }
+        crate::freedtrace::range_back_of(
+            &p.resource,
+            0,
+            class_bytes(self.class),
+            "copy slab piece back to its stock",
+            if self.on_card { "card" } else { "standing heap" },
+        );
         if self.on_card {
             add(C::CardGivenBack, 1);
             p.fresh = false;

@@ -32,6 +32,12 @@
 //! their constant view's loads become constant buffer loads in place of raw loads through the
 //! heap view with an address clamp each. Always in the bounded form above (a draw has no bounded
 //! twin to fall back to), so each dword is the one the raw view gives, 0 past the view's rows.
+//!
+//! `LARP_GFX_ROOTS_TARGETED` (off) gives draws that twin: with `LARP_CONST_ROOT_HOST_BOUNDS` a
+//! pixel program's root constant buffers read with no bound as a compute program's do, and the
+//! host draws with the program's bounded form (`larp-gpu` `pipeline/host.rs`, made on first use)
+//! where a view is short of what it reads. It also takes the tiled lighting's full-screen pixel
+//! programs as composites ([`Targeted::Lighting`]).
 
 #[allow(clippy::wildcard_imports)]
 use super::*;
@@ -45,6 +51,63 @@ thread_local! {
     /// `LARP_COMPOSITE_LEAN`: whether the program lowered is one of the title's final composite
     /// pixel programs the switch takes (`by_hash::composite_lean`, set by [`with_composite`]).
     static COMPOSITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `LARP_GFX_ROOTS_TARGETED`: what the switch does to the program lowered
+    /// (`by_hash::gfx_roots_targeted`, set by [`with_targeted`]).
+    static TARGETED: std::cell::Cell<Targeted> = const { std::cell::Cell::new(Targeted::None) };
+}
+
+/// What `LARP_GFX_ROOTS_TARGETED` does to a program besides the composites' bounds
+/// ([`unbounded`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum Targeted {
+    /// Nothing.
+    #[default]
+    None,
+    /// A tiled lighting pixel program: its constant views through root constant buffers, as a
+    /// composite's ([`stage_cap`]).
+    Lighting,
+}
+
+/// Runs `f` with the program lowered taken as `t` for `LARP_GFX_ROOTS_TARGETED`.
+pub(crate) fn with_targeted<R>(t: Targeted, f: impl FnOnce() -> R) -> R {
+    let was = TARGETED.replace(t);
+    let r = f();
+    TARGETED.set(was);
+    r
+}
+
+/// How many counts [`targeted_counts`] gives.
+pub(crate) const TARGETED_COUNTS: usize = 5;
+
+/// `LARP_GFX_ROOTS_TARGETED`'s counts of this process's translations ([`count_targeted`]):
+/// composites whose root constant buffers read with no bound, and their rows read so; lighting
+/// programs with root constant buffers, their views, and those read with no bound.
+static TARGETED_MADE: [std::sync::atomic::AtomicU64; TARGETED_COUNTS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; TARGETED_COUNTS];
+
+/// [`TARGETED_MADE`]: `[composites unbounded, their rows, lighting programs, their views,
+/// lighting programs unbounded]`.
+pub(crate) fn targeted_counts() -> [u64; TARGETED_COUNTS] {
+    TARGETED_MADE.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Counts a translation of `LARP_GFX_ROOTS_TARGETED` (`composite`: a composite
+/// `LARP_COMPOSITE_LEAN` took; `targeted`: what the switch did) from its lowering `l`.
+pub(crate) fn count_targeted(composite: bool, targeted: Targeted, l: &Lowered) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let add = |k: usize, n: u64| {
+        TARGETED_MADE[k].fetch_add(n, Relaxed);
+    };
+    let rows = u64::from(l.changed[2]);
+    if composite && rows > 0 {
+        add(0, 1);
+        add(1, rows);
+    }
+    if targeted == Targeted::Lighting && !l.const_roots.is_empty() {
+        add(2, 1);
+        add(3, l.const_roots.len() as u64);
+        add(4, u64::from(rows > 0));
+    }
 }
 
 /// The most constant views a composite pixel program reads through root constant buffers
@@ -86,17 +149,19 @@ pub(crate) fn count_composite(views: usize) {
 pub(super) fn stage_cap(stage: HwStage) -> usize {
     match stage {
         HwStage::Cs if crate::emit::cs_const_roots() => CONST_ROOTS_MAX,
-        HwStage::Ps if COMPOSITE.get() => COMPOSITE_ROOTS_MAX,
+        HwStage::Ps if COMPOSITE.get() || TARGETED.get() == Targeted::Lighting => COMPOSITE_ROOTS_MAX,
         _ => 0,
     }
 }
 
 /// Whether a program of `stage` reads its root constant buffers with no bound of its own
-/// (`LARP_CONST_ROOT_HOST_BOUNDS`): compute only. The host checks the view at each dispatch and
-/// runs a compute program's bounded twin for a short one; a draw has no such twin, so a pixel
-/// program always keeps its bound (a row past the view reads 0, as its raw view does).
+/// (`LARP_CONST_ROOT_HOST_BOUNDS`): compute, and with `LARP_GFX_ROOTS_TARGETED` every stage. The
+/// host checks the views at each dispatch or draw and runs the program's bounded twin for a short
+/// one (`larp-gpu` `draw.rs`, `pipeline/host.rs`); a quad mask variant keeps its bound
+/// (`translate_quad_masked`). Without the switch a draw has no such twin, so a pixel program
+/// keeps its bound (a row past the view reads 0, as its raw view does).
 fn unbounded(stage: HwStage) -> bool {
-    stage == HwStage::Cs && crate::emit::const_root_host_bounds()
+    crate::emit::const_root_host_bounds() && (stage == HwStage::Cs || crate::emit::gfx_roots_targeted())
 }
 
 /// The table entry (root parameter of the table, entry) a descriptor `src` is loaded from, when
@@ -159,6 +224,10 @@ pub(super) fn select(x: &Parts, cap: usize) -> Vec<ConstRoot> {
         };
         let inst = &x.p.blocks[d.site.0].insts[d.site.1];
         let s = seen.entry(key).or_default();
+        #[cfg(test)]
+        if matches!(&inst.fields, Fields::Image { .. } | Fields::Buffer { .. }) {
+            trace(|| format!("  {key:?} {}", inst.name()));
+        }
         match &inst.fields {
             Fields::Image { .. } => s.out = true,
             Fields::Buffer { .. } if inst.name().contains("store") || inst.name().contains("atomic") => s.out = true,
@@ -176,12 +245,16 @@ pub(super) fn select(x: &Parts, cap: usize) -> Vec<ConstRoot> {
                 };
                 // (loads at a computed offset keep their raw form and do not count)
                 if !matches!(soffset, Operand::Scalar { code: NULL, .. }) || *offset < 0 {
+                    #[cfg(test)]
+                    trace(|| format!("  {key:?} {} at a computed offset", inst.name()));
                     continue;
                 }
                 let base = *offset as u32;
                 let Some(end) = base.checked_add(4 * count) else {
                     continue;
                 };
+                #[cfg(test)]
+                trace(|| format!("  {key:?} {} at {base}", inst.name()));
                 if !base.is_multiple_of(4) || end > CONST_ROOT_REACH {
                     continue;
                 }
@@ -192,6 +265,10 @@ pub(super) fn select(x: &Parts, cap: usize) -> Vec<ConstRoot> {
             _ => {}
         }
     }
+    #[cfg(test)]
+    for (key, s) in &seen {
+        trace(|| format!("view {key:?}: sites {} dwords {} end {} out {}", s.sites, s.dwords, s.end, s.out));
+    }
     let mut ranked: Vec<((u8, u32), Seen)> = seen.into_iter().filter(|(_, s)| !s.out && s.sites > 0).collect();
     ranked.sort_by(|a, b| b.1.sites.cmp(&a.1.sites).then(b.1.dwords.cmp(&a.1.dwords)).then(a.0.cmp(&b.0)));
     ranked
@@ -200,6 +277,19 @@ pub(super) fn select(x: &Parts, cap: usize) -> Vec<ConstRoot> {
         .enumerate()
         .map(|(reg, ((table, entry), s))| ConstRoot { table, entry, reg: reg as u8, max_bytes: s.end })
         .collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`select`] prints what it sees.
+    pub(crate) static TRACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn trace(line: impl FnOnce() -> String) {
+    if TRACE.get() {
+        eprintln!("{}", line());
+    }
 }
 
 impl Lower<'_> {

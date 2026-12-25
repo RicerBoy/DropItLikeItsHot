@@ -1036,6 +1036,10 @@ fn the_registry_keys_the_cache_as_the_hand_kept_list_did() {
         "LARP_F16_ALU_NATIVE",
         "LARP_LAMP_BYTE_DECODE",
         "LARP_COMPOSITE_LEAN",
+        "LARP_GFX_ROOTS_TARGETED",
+        "LARP_RQ_DEAD_LDS",
+        "LARP_0A5E_FIX",
+        "LARP_FINITE_GUARDS2",
     ];
     // (the switches a plain twin's key leaves out are all among them)
     assert_eq!(&ADDED_SINCE_1_4_1[5..11], &larp_shader::emit::LMB_SWITCHES[..6]);

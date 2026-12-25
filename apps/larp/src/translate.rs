@@ -509,6 +509,12 @@ fn translate_program(
         Ok(program) => {
             // Listed structure walks as host ray queries, as the layer translates them.
             let program = emit::sites::substituted(container, p, &program).unwrap_or(program);
+            // (`LARP_RQ_DEAD_LDS`: without the LDS nothing reads once the walks are queries)
+            let (bare, program) = match emit::without_dead_lds(p, &program) {
+                Some((n, q)) => (Some(n), q),
+                None => (None, program),
+            };
+            let p = bare.as_ref().unwrap_or(p);
             t.translated += 1;
             t.instructions += program.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
             // Per-lane descriptors are traced on the per-lane form; its

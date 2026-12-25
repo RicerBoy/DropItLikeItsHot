@@ -406,6 +406,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             high_residency(host, &heap);
         }
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
+        crate::freedtrace::track_heap(&host.device, &heap, "the alias pool's heap");
         held += desc.SizeInBytes;
         heaps.push(heap);
     }

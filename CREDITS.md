@@ -690,6 +690,10 @@ maintainers; GPL-3.0-or-later), on by default since 1.5 RC11: `LARP_LMB_BUDGET_A
 indirect budget in card memory zeroed at a list's close and not before the next recording's first clamp
 (`bubbles.rs`, `card_budget_out` and `budget` of its `crates/larp-gpu/src/host.rs`), here in `HostList::budget`,
 `card_budget_out` and `card_budget_sent` of `crates/larp-gpu/src/host.rs`.
+Branch `rework/rc12-guards-sink`, after comparing our translation of CS_GenerateMaterialMasks with its translator's
+output (larp-more-better v0.8.1, its authors, the larp-more-better maintainers; GPL-3.0-or-later), off by default, no
+code of theirs: `LARP_FINITE_GUARDS2` (the passes above also for a program whose clean-up hold a speed rule lifts;
+`lifted` in `crates/larp-shader/src/emit/bitcode/opt/lmb.rs`).
 The plain twin and the live arm (`LARP_LMB_PASSES_LIVE`, `crates/larp-gpu/src/lmbpasses.rs`) are ours. larp-more-better's
 own README credits upstream larp, Marvisak/VIctory, larpcity/larp, cuddlyblanket/larp-frontier, LarpCeption, sov87,
 dasidk/bandaid, RicerBoy/DropItLikeItsHot and fxceless/bbc-mods.

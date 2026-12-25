@@ -759,6 +759,7 @@ fn notes_on() -> bool {
 /// memory a fault report's address lay in: the report lists every range
 /// that ever held the address, with the times it was bound and unbound.
 pub(crate) fn note_buffer(what: &'static str, buffer: &ID3D12Resource, size: u64) {
+    crate::freedtrace::track(buffer, what, "", crate::freedtrace::Mem::Committed, size);
     if size < (1 << 20) || !notes_on() {
         return;
     }
@@ -773,7 +774,7 @@ pub(crate) fn note_buffer(what: &'static str, buffer: &ID3D12Resource, size: u64
 /// on the card: the fault report names its range by the image's size, levels
 /// and format, so its line gives those.
 pub(crate) fn note_texture(what: &'static str, texture: &ID3D12Resource) {
-    if !notes_on() {
+    if !notes_on() && !crate::freedtrace::on() {
         return;
     }
     let Some(host) = host() else { return };
@@ -782,7 +783,8 @@ pub(crate) fn note_texture(what: &'static str, texture: &ID3D12Resource) {
         let desc = texture.GetDesc();
         (desc, host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes)
     };
-    if size < (1 << 20) {
+    crate::freedtrace::track_texture(texture, what, size);
+    if size < (1 << 20) || !notes_on() {
         return;
     }
     let shape = format!(
@@ -1017,17 +1019,19 @@ pub(crate) fn retire<T: 'static>(object: T) {
     let started = STARTED.load(Ordering::Acquire);
     if started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
+        crate::freedtrace::drop_at_once(object);
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+    let object = if crate::freedtrace::on() {
+        Retired(Box::new(crate::freedtrace::Tagged::after(started, object)))
+    } else {
+        Retired(Box::new(object))
+    };
     if retirebuckets::on() {
-        return retirebuckets::retire(started, Retired(Box::new(object)));
+        return retirebuckets::retire(started, object);
     }
-    RETIRED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((started, Retired(Box::new(object))));
+    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push((started, object));
 }
 
 /// Bounded background reaper for release-only GPU objects (upload buffers,
@@ -1044,17 +1048,19 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     let started = STARTED.load(Ordering::Acquire);
     if started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
+        crate::freedtrace::drop_at_once(object);
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+    let object: Box<dyn std::any::Any + Send> = if crate::freedtrace::on() {
+        Box::new(crate::freedtrace::Tagged::after(started, object))
+    } else {
+        Box::new(object)
+    };
     if retirebuckets::on() {
-        return retirebuckets::retire_release(started, bytes, Box::new(object));
+        return retirebuckets::retire_release(started, bytes, object);
     }
-    RETIRED_RELEASE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((started, bytes, Box::new(object)));
+    RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).push((started, bytes, object));
 }
 
 fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>> {
@@ -2111,6 +2117,8 @@ fn create() -> windows::core::Result<Host> {
         // The card's maker and wave size, before Streamline and any translation.
         crate::vendor::at_device(&device);
         crate::posfetch::after_device(&device);
+        // The runtime loaded and the newer runtimes' features, said once (information only).
+        crate::featureprobe::say(&device);
         // Before any swap chain is made.
         crate::streamline::init(&device);
         crate::tdr::log();
@@ -10596,6 +10604,7 @@ impl Host {
                 text.push_str(&crate::descriptor::host::near_heaps(va));
                 // (the ray-tracing buffers near it: #444)
                 text.push_str(&crate::rt::near_fault(va));
+                text.push_str(&crate::freedtrace::report(va));
             }
             // The plain output: the extended one (with marker texts) came
             // back without stopped lists on this host.

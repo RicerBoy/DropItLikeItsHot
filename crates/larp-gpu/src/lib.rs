@@ -111,6 +111,8 @@ pub mod dlssfg;
 mod fgresume;
 /// Frame generation's timed-out waits before a removal (issue #351).
 mod fg_hang;
+/// `LARP_FREED_TRACE`: the layer's releases of card memory kept for a page fault report (#444; off by default).
+mod freedtrace;
 mod gbuffer;
 mod rrdecode;
 mod rrhold;
@@ -162,6 +164,7 @@ pub mod hdr;
 mod host;
 pub(crate) mod hudless;
 mod mvfg;
+mod featureprobe;
 mod hostcaps;
 pub mod nvapi;
 mod indirect;

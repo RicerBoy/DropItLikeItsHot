@@ -95,6 +95,15 @@ pub(crate) enum Class {
 const CLASSES: usize = 3;
 
 impl Class {
+    /// What a buffer of this class is, for `crate::freedtrace`.
+    fn word(self) -> &'static str {
+        match self {
+            Class::Positions => "ray tracing positions' pool",
+            Class::Structures => "ray tracing structure memory",
+            Class::Geometry => "streamed geometry's pieces",
+        }
+    }
+
     /// The pool of the memory account its chunks' memory is counted in.
     fn pool(self) -> crate::hostmem::Pool {
         match self {
@@ -322,6 +331,7 @@ impl Sparse {
             });
             return None;
         };
+        crate::freedtrace::track(&resource, class.word(), "reserved buffer", crate::freedtrace::Mem::Reserved, width);
         let id = {
             let mut r = registry();
             let id = r.next;
@@ -556,6 +566,13 @@ pub(crate) fn send(host: &crate::host::Host) {
         host.behind_copies(crate::queues::GRAPHICS);
     }
     if !unmaps.is_empty() {
+        // (`LARP_FREED_TRACE`: each chunk mapped to NULL ahead of this submission)
+        if crate::freedtrace::on() {
+            for o in &unmaps {
+                let (at, len) = (u64::from(o.tile) * TILE, u64::from(o.tiles) * TILE);
+                crate::freedtrace::unmapped(&o.resource, at, len, "reserved buffer chunk");
+            }
+        }
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
     }
     if !maps.is_empty() {

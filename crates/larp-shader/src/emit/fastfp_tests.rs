@@ -496,3 +496,217 @@ fn flm3_fast_tests_one_factor_outside_the_class_cone() {
     let after = [vop1(RCP, 2, V2), vop2(ADD, 3, V3, 2), vop2(MUL_LEGACY, 1, V3, 2), vopc(CMP_CLASS, V1, 4)];
     assert_eq!(with(true, &after), with(false, &after));
 }
+
+/// `LARP_FINITE_GUARDS2` (off by default): CS_GenerateMaterialMasks (`f0c91b4d2578f5bf`), held
+/// to no clean-up pass by `by_hash/opt_passes.rs` with a speed rule over the hold, took no
+/// `opt::lmb` pass, so its legacy multiplies kept the two-test guard of a program the analysis
+/// never saw. With the switch it takes them as any other program does: the same translation as
+/// a program no table names. A program held with no speed rule over its hold
+/// (`c1eee35dbc50a9ef`), and every other program, translate as before. Each body tests a float
+/// class elsewhere (so the lowering asks `LARP_LMB_FLM3`'s analysis, not `LARP_FAST_FP`'s
+/// reading) and makes one legacy multiply of the kinds f0c9 has.
+#[test]
+fn finite_guards2_lets_the_analysis_into_a_lifted_program() {
+    use crate::emit::bitcode::opt::lmb;
+    use crate::emit::by_hash::enter_hash;
+    const LIFTED: u64 = 0xf0c9_1b4d_2578_f5bf;
+    const HELD: u64 = 0xc1ee_e35d_bc50_a9ef;
+    const OTHER: u64 = 0x0123_4567_89ab_cdef;
+    let with = |hash: u64, on: bool, body: &[u32]| {
+        let _hash = enter_hash(hash);
+        lmb::TEST_PASSES.set(Some(lmb::FLM3 | lmb::GUARD_SELECTS));
+        lmb::TEST_FLM3_CLASS.set(Some(true));
+        crate::emit::TEST_FINITE_GUARDS2.set(Some(on));
+        let r = (lmb::passes(), lmb::lifted_now(), lowered(body, true).0);
+        crate::emit::TEST_FINITE_GUARDS2.set(None);
+        lmb::TEST_FLM3_CLASS.set(None);
+        lmb::TEST_PASSES.set(None);
+        r
+    };
+    const ADD3: u16 = 0x103;
+    let class = vopc(CMP_CLASS, 260, 3);
+    // v<v> = saturate(v<v> + 0) (the VOP3 clamp bit)
+    let sat = |v: u8| {
+        let [a, b] = vop3(ADD3, v, 256 + u16::from(v), K0, 0);
+        [a | 1 << 15, b]
+    };
+    let bodies: [(&str, Vec<u32>); 4] = [
+        ("a constant beside a read", vec![class, vop2(MUL_LEGACY, 1, 255, 2), 255f32.to_bits()]),
+        ("two saturated values", [&[class][..], &sat(2), &sat(3), &[vop2(MUL_LEGACY, 1, V2, 3)]].concat()),
+        ("two reads", vec![class, vop2(MUL_LEGACY, 1, V1, 2)]),
+        ("a reciprocal beside a read", vec![class, vop1(RCP, 2, V2), vop2(MUL_LEGACY, 1, V1, 2)]),
+    ];
+    for (what, body) in &bodies {
+        let (passes_off, lifted_off, off) = with(LIFTED, false, body);
+        let (passes_on, lifted_on, on) = with(LIFTED, true, body);
+        assert_eq!((passes_off, lifted_off), (0, false), "{what}: held without the switch");
+        assert_eq!((passes_on, lifted_on), (lmb::FLM3 | lmb::GUARD_SELECTS, true), "{what}: lifted with it");
+        assert!(on.len() < off.len(), "{what}: {} -> {} bytes", off.len(), on.len());
+        assert_eq!(on, with(OTHER, false, body).2, "{what}: as a program no table names");
+        for h in [HELD, OTHER] {
+            let (a, b) = (with(h, false, body), with(h, true, body));
+            assert_eq!((a.0, &a.2), (b.0, &b.2), "{what}: {h:016x} as before");
+            assert!(!a.1 && !b.1, "{what}: {h:016x} not lifted");
+        }
+        assert_eq!(with(HELD, true, body).0, 0, "{what}: still held");
+    }
+}
+
+/// What `LARP_FINITE_GUARDS2` lets the analysis make plain whatever the program reads: the
+/// legacy product (`0 x anything = 0`) of a finite constant of at least 1e-18 in magnitude and
+/// any value, and of two saturated values (D3D's saturate: NaN to 0), is the plain product for
+/// every pair of a spread of floats (both zeros, denormals, the normal edges, infinities, NaNs
+/// of every kind, random bits), as the card's `==` reads a zero (a denormal it flushes is a
+/// zero to the compare and to the product alike); the sign of a zero aside, as everywhere under
+/// `LARP_FAST_FP`'s `fast` flags. (Two reads, or a reciprocal and a read, are plain or narrowed
+/// on the analysis' reading that what a program reads is finite, as in every other program;
+/// the guard of a factor the program makes infinite itself stays, `buffer_tests`.)
+#[test]
+fn the_products_it_makes_plain_on_their_own_are_the_legacy_products() {
+    let mut xs: Vec<u32> = vec![
+        0, 0x8000_0000, 1, 0x8000_0001, 0x007F_FFFF, 0x807F_FFFF, 0x0080_0000, 0x8080_0000, 0x3F80_0000, 0xBF80_0000,
+        0x3F00_0000, 0x7F7F_FFFF, 0xFF7F_FFFF, 0x7F80_0000, 0xFF80_0000, 0x7FC0_0000, 0xFFC0_0000, 0x7F80_0001, 0xFFFF_FFFF,
+        0x1E80_0000, 0x2000_0000, 0x6000_0000, 0x4B00_0000, 0x3DCC_CCCD, 0xC2F6_E979,
+    ];
+    let mut r = 0x0F0C_91B4u32;
+    for _ in 0..200 {
+        r ^= r << 13;
+        r ^= r >> 17;
+        r ^= r << 5;
+        xs.push(r);
+    }
+    let legacy = |a: f32, b: f32| if a == 0.0 || b == 0.0 { 0.0 } else { a * b };
+    let alike = |x: f32, y: f32| x == y || (x.is_nan() && y.is_nan());
+    let flush = |x: f32| if x.is_subnormal() { 0.0 } else { x };
+    let sat = |x: f32| if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) };
+    let constants = [255.0f32, 1.0 / 65536.0, -2.0, 0.5, f32::MAX, -f32::MAX, f32::MIN_POSITIVE * 1e20, 1e-18, 3.0e38];
+    let mut pairs = 0;
+    for &bits in &xs {
+        for ftz in [false, true] {
+            let x = if ftz { flush(f32::from_bits(bits)) } else { f32::from_bits(bits) };
+            for &k in &constants {
+                for (a, b) in [(k, x), (x, k)] {
+                    assert!(alike(legacy(a, b), a * b), "{a:e} x {b:e}");
+                    pairs += 1;
+                }
+            }
+            for &other in &xs {
+                let y = if ftz { flush(f32::from_bits(other)) } else { f32::from_bits(other) };
+                let (a, b) = (sat(x), sat(y));
+                assert!(alike(legacy(a, b), a * b), "sat {x:e} x sat {y:e}");
+                pairs += 1;
+            }
+        }
+    }
+    assert!(pairs > 100_000);
+}
+
+/// `LARP_FINITE_GUARDS2` over the corpus a run created (named by `LARP_TEST_CREATED_SHADERS`;
+/// never in the repository; skipped where that is unset): each program the tables hold to fewer
+/// clean-up passes, and the first 400 others, translated without the switch and with it (the
+/// switch goes by the hash alone); the programs it changes (by stage), every changed
+/// translation validated, and what its counters say it did. `GUARDSINK_PART=k/n` takes the
+/// programs whose place in the corpus is `k` modulo `n` (a part a run). (`LARP_SINK_LOADS`, on
+/// the same branch, measured slower and was left out of 1.5 RC12.)
+///
+/// ```text
+/// cargo test --release -p larp-shader --lib corpus_finite_guards2 -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "translates the whole corpus: run in a release build with LARP_TEST_CREATED_SHADERS"]
+fn corpus_finite_guards2() {
+    use crate::emit::bitcode::opt::lmb;
+    use crate::emit::{TEST_FINITE_GUARDS2, by_hash};
+    let Some(path) = dilih_core::env::var_os("LARP_TEST_CREATED_SHADERS") else {
+        eprintln!("skipped: LARP_TEST_CREATED_SHADERS is not set");
+        return;
+    };
+    let Ok(data) = std::fs::read(&path) else {
+        eprintln!("skipped: no {}", path.to_string_lossy());
+        return;
+    };
+    let (part, parts) = dilih_core::env::var("GUARDSINK_PART")
+        .ok()
+        .and_then(|v| v.split_once('/').and_then(|(k, n)| Some((k.trim().parse::<usize>().ok()?, n.trim().parse::<usize>().ok()?))))
+        .filter(|&(k, n)| n > 0 && k < n)
+        .unwrap_or((0, 1));
+    let mut validator = crate::emit::validator::Validator::load(crate::emit::validator::Validator::default_path().as_deref()).ok();
+    if validator.is_none() {
+        eprintln!("(no validator: DXIL not validated)");
+    }
+    let mut valid = |dxil: &[u8]| -> Result<(), String> {
+        let Some(v) = validator.as_mut() else { return Ok(()) };
+        let mut copy = dxil.to_vec();
+        v.validate(&mut copy).map_err(|e| e.to_string())
+    };
+    const F0C9: u64 = 0xf0c9_1b4d_2578_f5bf;
+    let translated = |raw: &[u8], guards: bool| {
+        let was = TEST_FINITE_GUARDS2.replace(Some(guards));
+        let r = crate::emit::translate_with_ops(raw);
+        TEST_FINITE_GUARDS2.set(was);
+        r
+    };
+    let mut seen = 0usize;
+    let started = std::time::Instant::now();
+    // changed programs by stage, changed that fail validation where the plain one passes, failing both ways
+    let mut changed: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut invalid = 0usize;
+    let mut invalid_before = 0usize;
+    let lifted_before = lmb::lifted_counts();
+    for (place, raw) in data.strip_prefix(b"VICPSHD1").map(|mut rest| {
+        let mut out = Vec::new();
+        while let Some((n, tail)) = rest.split_first_chunk::<4>() {
+            let n = u32::from_le_bytes(*n) as usize;
+            let Some(c) = tail.get(..n) else { break };
+            out.push(c);
+            rest = &tail[n..];
+        }
+        out
+    }).unwrap_or_default().into_iter().enumerate() {
+        if place % parts != part {
+            continue;
+        }
+        let Ok(c) = crate::dxbc::Container::parse(raw) else { continue };
+        let h = by_hash::hash(&c);
+        let Ok(plain) = translated(raw, false) else { continue };
+        seen += 1;
+        if seen.is_multiple_of(500) {
+            eprintln!("part {part}/{parts}: {seen} programs, {:.0} s", started.elapsed().as_secs_f64());
+        }
+        // (it acts by the hash alone: on the programs the tables hold, and on the first 400
+        // others to show it leaves them be)
+        if by_hash::opt_passes_of(h).is_none() && seen > 400 {
+            continue;
+        }
+        let stage = format!("{:?}", plain.stage);
+        let Ok(on) = translated(raw, true) else {
+            panic!("{h:016x}: translates without LARP_FINITE_GUARDS2, not with it");
+        };
+        if on.dxil == plain.dxil {
+            continue;
+        }
+        *changed.entry(stage.clone()).or_default() += 1;
+        if h == F0C9 {
+            eprintln!("f0c9 ({h:016x}): DXIL {} -> {} bytes", plain.dxil.len(), on.dxil.len());
+        }
+        if let Err(e) = valid(&on.dxil) {
+            if valid(&plain.dxil).is_err() {
+                invalid_before += 1;
+            } else {
+                invalid += 1;
+                eprintln!("{h:016x} ({stage}): DXIL validation failed with LARP_FINITE_GUARDS2: {e}");
+            }
+        }
+    }
+    let lifted = lmb::lifted_counts();
+    eprintln!("part {part}/{parts}: {seen} programs");
+    eprintln!(
+        "LARP_FINITE_GUARDS2: changed {changed:?}; lifted programs {}, products made plain {}, guards taken {}; invalid {invalid} (and {invalid_before} failing without it too)",
+        lifted[0] - lifted_before[0],
+        lifted[1] - lifted_before[1],
+        lifted[2] - lifted_before[2],
+    );
+    assert_eq!(invalid, 0, "a changed program fails validation");
+    let guards_changed: usize = changed.values().sum();
+    assert!(guards_changed <= 1, "LARP_FINITE_GUARDS2 changed {guards_changed} programs: only f0c9 has a lifted hold");
+}

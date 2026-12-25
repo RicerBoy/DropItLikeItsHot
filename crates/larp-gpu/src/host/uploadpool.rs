@@ -212,6 +212,7 @@ pub(crate) fn give_back(buffer: ID3D12Resource, data: *mut u8, bytes: u64) {
     if !on() || data.is_null() {
         return;
     }
+    crate::freedtrace::range_back_of(&buffer, 0, bytes, "upload buffer back to the upload pool", "");
     let kept = Kept {
         buffer,
         data: data as usize,

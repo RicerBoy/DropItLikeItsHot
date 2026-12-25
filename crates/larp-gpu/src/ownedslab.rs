@@ -220,6 +220,7 @@ fn make() -> Option<ID3D12Heap> {
     // Shader-writable copies in the card's memory: as `Host::uav_buffer`'s (`crate::residency`).
     crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Elevated);
     crate::host::name(&heap, || "host copies of memory the GPU owns".to_owned());
+    crate::freedtrace::track_heap(&host.device, &heap, "owned slabs' heap of host copies");
     tracing::debug!(
         live_mb = COUNTS.live.load(Relaxed) >> 20,
         kept_mb = (COUNTS.kept.load(Relaxed) + HEAP) >> 20,

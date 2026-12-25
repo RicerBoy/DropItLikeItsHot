@@ -3694,10 +3694,19 @@ impl State {
                     };
                     // `LARP_CONST_ROOT_HOST_BOUNDS`: a view short of the rows the program reads with
                     // no bound runs the program's bounded form (made on first use), whose rows past
-                    // the view read 0; the same root signature and arguments.
-                    if larp_shader::emit::const_root_host_bounds_asked() && compute {
-                        let bounded = if short { p.bounded(stage) } else { None };
-                        crate::constroots::count_bounds(short, short && bounded.is_none());
+                    // the view read 0; the same root signature and arguments. A draw's
+                    // (`LARP_GFX_ROOTS_TARGETED`) runs its pipeline made again with its bounded forms.
+                    if stage.unbounded_roots {
+                        let bounded = match (short, compute) {
+                            (false, _) => None,
+                            (true, true) => p.bounded(stage),
+                            (true, false) => p.bounded_draw(),
+                        };
+                        if compute {
+                            crate::constroots::count_bounds(short, short && bounded.is_none());
+                        } else {
+                            crate::constroots::count_draw_bounds(short, short && bounded.is_none());
+                        }
                         if short {
                             let Some(pso) = bounded else {
                                 self.scratch.values = values;
@@ -6527,7 +6536,7 @@ impl State {
         values: &mut [u32],
     ) -> Option<bool> {
         let heap = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten();
-        let unbounded = larp_shader::emit::const_root_host_bounds_asked();
+        let unbounded = stage.unbounded_roots;
         let mut short = false;
         for &(root, param, user) in &stage.const_roots {
             let word = if listed { self.list_word(compute, root.table, root.entry) } else { None };
@@ -6537,6 +6546,9 @@ impl State {
                 crate::constroots::count_draw(placed.is_some());
             }
             let (gpu, dword) = placed.or_else(crate::constroots::zeros)?;
+            // (a root constant buffer's address must be on 256 bytes: `constroots::place` and
+            // the zeros give no other)
+            debug_assert!(gpu.is_multiple_of(256), "a root constant buffer off 256 bytes");
             short |= unbounded && crate::constroots::short(dword, root.max_bytes);
             if let Some(v) = values.get_mut(user as usize) {
                 *v = dword;

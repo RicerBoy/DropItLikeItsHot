@@ -5,7 +5,7 @@
 //!
 //! Before the device ([`before_device`]): the preview runtime (Agility SDK 1.722.0-preview's
 //! `D3D12Core.dll`, copied to `<exe dir>\D3D12-sm610\` from [`sdk_dir`] the first time) through
-//! `ID3D12SDKConfiguration::SetSDKVersion`, in place of the 620 runtime `apps/larp`'s exports
+//! `ID3D12SDKConfiguration::SetSDKVersion`, in place of the 621 runtime `apps/larp`'s exports
 //! name, then the experimental features `D3D12ExperimentalShaderModels` and
 //! `D3D12RaytracingPreview`. Both need Windows Developer Mode. After it ([`after_device`]): the
 //! card must say shader model 6.10 and ray tracing tier 1.1, or the switch is dropped (one line

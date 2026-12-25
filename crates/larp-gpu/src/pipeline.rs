@@ -83,6 +83,9 @@ pub(crate) struct Shader {
     /// A program read its view tables through root constant buffers and the host refused a
     /// pipeline with it: its translation without them ([`Shader::untabled_translated`]).
     untabled: OnceLock<Option<Translated>>,
+    /// `LARP_GFX_ROOTS_TARGETED`: a draw's program whose root constant buffers read with no bound:
+    /// its bounded form ([`Shader::bounded_translated`]).
+    bounded: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
     /// Part of the title's culling chain, by its program's name (`crate::cullfirst`).
@@ -156,6 +159,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 unlocal: OnceLock::new(),
                 unlmb: OnceLock::new(),
                 untabled: OnceLock::new(),
+                bounded: OnceLock::new(),
                 quad: OnceLock::new(),
                 cull: crate::cullfirst::of_container(stage, bytes),
                 ambient: crate::ambient::role_of(bytes),
@@ -448,6 +452,30 @@ impl Shader {
         })
     }
 
+    /// `LARP_GFX_ROOTS_TARGETED`: a vertex, pixel or mesh program whose translation reads root
+    /// constant buffers with no bound (`LARP_CONST_ROOT_HOST_BOUNDS`): its bounded form, as a run
+    /// without the host bounds makes it (the same binding), made on first use for the pipeline a
+    /// draw with a view shorter than the program reads runs (`host::HostPipeline::bounded_draw`).
+    /// None for every other program, and where it does not translate so (said once).
+    pub(crate) fn bounded_translated(&self) -> Option<&Translated> {
+        timed(&self.bounded, || {
+            let t = self.translated().filter(|t| !t.replaced && !t.native && !t.host.const_roots.is_empty())?;
+            match translate_with(&self.container, crate::shader_cache::host_shader_bounded) {
+                Ok(b) if (larp_shader::emit::HostShader { dxil: t.host.dxil.clone(), ..b.host.clone() }) == t.host => Some(b),
+                other => {
+                    tracing::warn!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        failed = other.is_err(),
+                        "root constant bounds (LARP_GFX_ROOTS_TARGETED): no bounded form of a draw's program with the \
+                         same binding; its draws with a short view are dropped and counted"
+                    );
+                    None
+                }
+            }
+        })
+    }
+
     /// A pixel program's quad mask variant, made on first use: its translation
     /// that begins by killing the pixels the draw's quad sample mask leaves out
     /// and is depth-tested after it runs
@@ -583,6 +611,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         unlocal: OnceLock::new(),
         unlmb: OnceLock::new(),
         untabled: OnceLock::new(),
+        bounded: OnceLock::new(),
         quad: OnceLock::new(),
         cull: first.cull,
         composite: first.composite,

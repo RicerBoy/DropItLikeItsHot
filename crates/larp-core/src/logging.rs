@@ -103,7 +103,8 @@ pub const KEPT_AT_WARN: &[&str] = &["larp_gpu::heartbeat", "larp_gpu::memwatch",
 /// checks top levels), `acted` (what an A/B candidate switch that is on did,
 /// a line every 30 s or so, with counts), and the `acted:` lines of other
 /// switches that are off by default (`larp_gpu::acted`:
-/// `LARP_LOCAL_SHADOW_RETRY`, one for each translation of its program).
+/// `LARP_LOCAL_SHADOW_RETRY`, one for each translation of its program), and
+/// photo mode's detection (`larp_hle::photomode`, with `LARP_PHOTO_MODE_KEYS`).
 /// Warnings and errors pass from every target.
 pub const KEPT_IN_WORLD: &[&str] = &[
     "larp_core::logging",
@@ -121,10 +122,13 @@ pub const KEPT_IN_WORLD: &[&str] = &[
     "larp_gpu::denoise",
     "larp_gpu::rt::tlasval",
     // what a switch under test did, a line each every 30 s, only with its switch on
-    // (`LARP_SPREAD_SERIAL`, `LARP_LIST_WORDS_EARLY`, `LARP_LAMP_BYTE_DECODE`, `LARP_COMPOSITE_LEAN`): a run proves its
-    // switch acted
+    // (`LARP_SPREAD_SERIAL`, `LARP_LIST_WORDS_EARLY`, `LARP_LAMP_BYTE_DECODE`, `LARP_COMPOSITE_LEAN`,
+    // `LARP_RQ_DEAD_LDS`, `LARP_FINITE_GUARDS2`): a run proves its switch acted
     "acted",
     "larp_gpu::acted",
+    // photo mode's detection (`LARP_PHOTO_MODE_KEYS`, off by default; a line for each pause
+    // menu event and each turn on or off): a bug report shows when it saw photo mode (#460)
+    "larp_hle::photomode",
 ];
 
 /// The header for a bare `warn`.
@@ -383,7 +387,8 @@ mod tests {
         assert!(kept("weather"), "the World page's option lines");
         assert!(!kept("larp::weather"), "the weather fix's own lines stay out");
         assert!(kept("acted"), "the A/B switches' lines of what they did");
-        assert!(!kept("larp_gpu::acted"));
+        assert!(kept("larp_hle::photomode"), "photo mode's detection (#460)");
+        assert!(!kept("larp_hle::photomode_x") && !kept("larp_hle"));
     }
 
     /// The only test that moves [`MINIMAL`] and [`WORLD`] (the others never

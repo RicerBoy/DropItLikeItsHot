@@ -5823,12 +5823,16 @@ static MAP_CLICK_T: AtomicU64 = AtomicU64::new(0);
 
 /// A key as the action-button feed reads it: the wheel's virtual keys from the pulse, the
 /// rest from the keyboard. In menus (not gameplay, not world map), LMB only registers when
-/// hovering a selectable menu item (22ak).
+/// hovering a selectable menu item (22ak). In photo mode the mouse buttons its keys took are
+/// never down here (`crate::photomode::takes_mouse`).
 fn vk_down(vk: u32) -> bool {
     match vk {
         WHEEL_UP_VK => WHEEL_UP_HELD.load(Ordering::Relaxed),
         WHEEL_DOWN_VK => WHEEL_DOWN_HELD.load(Ordering::Relaxed),
         MAP_CLICK_VK => MAP_CLICK_HELD.load(Ordering::Relaxed),
+        // Photo mode's keys hold this mouse button (#460: the right one zooms, RT): no action of
+        // the game's hears it meanwhile (`INPUT_FRONTEND_CANCEL = Mouse2` left photo mode).
+        0x01..=0x06 if crate::photomode::takes_mouse(vk) => false,
         0x01 if menu_hover_enabled()
             && our_window_in_front()
             && !crate::native::mouse_captured()

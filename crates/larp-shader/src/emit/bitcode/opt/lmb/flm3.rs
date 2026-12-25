@@ -272,6 +272,8 @@ impl Module {
             }
         };
         let mut any = false;
+        // (`LARP_FINITE_GUARDS2`'s count: the guards this pass took)
+        let mut taken = 0u64;
         for _ in 0..3 {
             let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
             let mut changed = false;
@@ -295,6 +297,7 @@ impl Module {
                     if self.float_k(zero) == Some(0.0) && (self.flm3_plain_g(x, y, held) || fast_plain(self, i, x, y)) {
                         repl[i as usize] = Some(product);
                         changed = true;
+                        taken += 1;
                     }
                 }
                 stack.extend(tree.children[b].iter().map(|&c| (c, held)));
@@ -316,8 +319,13 @@ impl Module {
                 }
             }
         }
-        if fast && self.narrow_fast_guards(&is_guard, &protected) {
-            any = true;
+        if fast {
+            let narrowed = self.narrow_fast_guards(&is_guard, &protected);
+            any |= narrowed > 0;
+            taken += narrowed as u64;
+        }
+        if taken > 0 && super::lifted_now() {
+            super::count_lifted(0, 0, taken);
         }
         any
     }
@@ -327,8 +335,9 @@ impl Module {
     /// outside the class tests' cone ([`Self::class_test_cone`]) whose one factor alone
     /// `LARP_FAST_FP`'s reading takes as finite tests that factor alone: its compare of the
     /// two, which the guard's `or` joined, becomes the select's condition. The plain product
-    /// where both (or one, never zero) are so is [`Self::simplify_legacy_mul_guards`]'.
-    fn narrow_fast_guards(&mut self, is_guard: &[bool], protected: &[bool]) -> bool {
+    /// where both (or one, never zero) are so is [`Self::simplify_legacy_mul_guards`]'. Returns
+    /// how many it narrowed.
+    fn narrow_fast_guards(&mut self, is_guard: &[bool], protected: &[bool]) -> usize {
         let mut narrowed = Vec::new();
         for blk in &self.blocks {
             for &i in &blk.body {
@@ -367,7 +376,7 @@ impl Module {
                 *cond = V::Inst(keep);
             }
         }
-        !narrowed.is_empty()
+        narrowed.len()
     }
 
     /// The lowering's: a value whose float class the program tests (`v_cmp_class_*`), for

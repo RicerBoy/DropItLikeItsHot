@@ -482,6 +482,11 @@ pub(crate) struct Range {
 
 impl Drop for Range {
     fn drop(&mut self) {
+        if crate::freedtrace::on()
+            && let Some(r) = made()
+        {
+            crate::freedtrace::range_back(r.copies.gpu + self.at, self.len, "ray tracing positions' pool range", "");
+        }
         if let Some(p) = ranges().as_mut() {
             p.give(self);
         }
@@ -1946,6 +1951,7 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
+        crate::freedtrace::range_back(self.gpu, self.len, "ray tracing prebuilt slab range", "");
         let emptied = {
             let mut s = slabs();
             s.leases -= 1;

@@ -33,7 +33,8 @@ const fn sw(
 
 /// Every switch, sorted by name.
 #[rustfmt::skip]
-pub static REGISTRY: [Switch; 883] = [
+pub static REGISTRY: [Switch; 888] = [
+    sw("LARP_0A5E_FIX", Bool(Core), "0", "", Translate, 91, "larp-shader", "The hair shadow mask compute program (CS_GenerateShadowMasks_HairOnly) keeps its view table list reads where they are used instead of before its early leave (LARP_LIST_WORDS_EARLY left out for it alone); the same results"),
     sw("LARP_ACCENT", Enum, "", "default|orange|blue|green|purple|red|pink", Startup, 0, "larp-hle", "The in-game panels' accent colour at the start; unset keeps the settings file's; fixes nothing"),
     sw("LARP_AFTERMATH", Path, "", "a folder; empty reads as unset", Startup, 0, "larp-gpu", "Folder for the card driver's fault dumps (NVIDIA Aftermath, Windows only); unset: off"),
     sw("LARP_AFTERMATH_PATH", Path, "", "a folder; empty reads as unset", Startup, 0, "larp-gpu", "Folder the Aftermath library is loaded from; unset: the usual library search"),
@@ -307,6 +308,7 @@ pub static REGISTRY: [Switch; 883] = [
     sw("LARP_FILES_BUFFERED", Bool(Core), "0", "", Startup, 0, "larp-hle", "The game's opens for reading go through Windows' file cache"),
     sw("LARP_FILES_FAST_DRIVES", Bool(CoreOn), "1", "", Startup, 0, "larp-hle", "A game path on a drive letter nothing mounted is passed on without the drives' lock; 0 turns it off"),
     sw("LARP_FILLED_LEVELS", Bool(CoreOn), "1", "", Startup, 0, "larp-gpu", "Texture views start at the first level whose bytes are there; 0 turns it off"),
+    sw("LARP_FINITE_GUARDS2", Bool(Core), "0", "", Translate, 92, "larp-shader", "A program whose clean-up hold a speed rule lifts (CS_GenerateMaterialMasks) is translated with the shader clean-up passes on by default for every other program, among them the legacy multiply analysis of LARP_LMB_FLM3"),
     sw("LARP_FIRE_FIX", Enum, "1", "0|off: off; a number from 2: that many rounds, at most 4096; anything else: 64 rounds (trimmed, any case)", Startup, 0, "larp-shader", "The entity fire programs' walks of the fire volume list stop after 64 rounds instead of the compute stage's 4096; 0 turns it off"),
     sw("LARP_FIRE_WALK_COUNT", Bool(Core), "0", "", Startup, 0, "larp-shader", "Diagnostics: the entity fire programs count their walks of the fire volume list; every 10 s a line says the walks, the rounds a walk and how many the loop limit stopped"),
     sw("LARP_FIRST_DRAW", Enum, "0", "verify|1", Startup, 0, "larp-gpu", "A pipeline the game creates in play is made at once and kept; any other value is off"),
@@ -326,6 +328,7 @@ pub static REGISTRY: [Switch; 883] = [
     sw("LARP_FRAME_PACING", Enum, "", "cap|off|smooth (trimmed, any case); any other text: smooth", Startup, 0, "larp-gpu", "Frame pacing: cap holds frames to the frame-rate cap, smooth holds a clearly quicker frame; unset: settings file"),
     sw("LARP_FRAME_RATE", Enum, "", "30|40|60|72|90|100|120|144|165|180|240|300", Startup, 0, "larp-hle", "Frames a second the game is held to while frame pacing is at cap"),
     sw("LARP_FRAME_RESET_MINUTES", Int, "", "1..=600 else off", Startup, 0, "larp-gpu", "The frame reset of the title is asked for every n minutes of play; unset or out of range: off"),
+    sw("LARP_FREED_TRACE", Bool(Core), "0", "", Startup, 0, "larp-gpu", "1: the layer's releases of card memory (objects destroyed, ranges back to a pool, reserved chunks unmapped) are kept in a ring, and a device removal's page fault report names the freed and live allocations that hold the address and the submissions in flight then (#444)"),
     sw("LARP_FSR_AUTO_EXPOSURE", Enum, "", "0|1 (trimmed); anything else: unset", Startup, 0, "larp-gpu", "0: FSR is made without auto exposure, 1: with it; unset: follows the upscaler auto exposure setting"),
     sw("LARP_FSR_PATH", Path, "", "a folder; blank: unset", Startup, 0, "larp-gpu", "Folder of AMD's amd_fidelityfx_loader_dx12.dll; unset: FSR's runtime is not loaded"),
     sw("LARP_FSR_PRE_EXPOSURE", Float, "", ">0, finite; else ignored with a warning", Startup, 0, "larp-gpu", "The pre-exposure each FSR dispatch gives, in place of the title's"),
@@ -335,6 +338,7 @@ pub static REGISTRY: [Switch; 883] = [
     sw("LARP_GAME_LANGUAGE", Text, "", "a locale tag such as fr-FR (at most 32 letters, digits, - or _); auto|default|system|empty: Windows' own", Startup, 0, "larp-hle", "The language of the game's text and subtitles; unset: settings.ini's game_language, else Windows'"),
     sw("LARP_GAME_TAA_VIEWS", List, "", "comma-separated name=<slot>/<entry>, names output, vectors, depth", Startup, 0, "larp-gpu", "Names the places of the game TAA pass's output, motion vectors and depth views in place of the ones found"),
     sw("LARP_GEOMETRY_CHUNK_MB", Enum, "4", "1|4", Startup, 0, "larp-gpu", "The size in MiB of the chunks the large geometry buffers are mapped in; other values warn and read as 4"),
+    sw("LARP_GFX_ROOTS_TARGETED", Bool(Core), "0", "", Translate, 89, "larp-shader", "The final composite's root constant buffer reads lose their per-row clamp, compare and select (the host draws a view shorter than they read with the program's bounded form, made on first use; with LARP_CONST_ROOT_HOST_BOUNDS); the tiled lighting's full-screen pixel programs read their constant views through root constant buffers likewise; the same bytes"),
     sw("LARP_GFX_TABLE_ROOTS", Bool(Core), "0", "", Translate, 75, "larp-shader", "Vertex, pixel and mesh programs read the words of their view tables at entries the code fixes through root constant buffers at the tables' lists, within 32 root dwords a stage"),
     sw("LARP_GI_BATCH", Text, "", "<batch> or <iterations>x<batch>, iterations 1..=3, batch 8..=24; empty, 0, off: none", Startup, 0, "larp-hle", "The GI radiance cache's update rate apart from its history; anything else is refused with a warning"),
     sw("LARP_GI_HIGH_PLUS", Enum, "off", "off|on", Startup, 0, "larp-game", "Not verified yet: global illumination High with two upgrades of Ultra; taken at the next start"),
@@ -678,6 +682,7 @@ pub static REGISTRY: [Switch; 883] = [
     sw("LARP_RESOLVE_VOLUMETRICS_WHOLE", Bool(Core), "0", "", Startup, 0, "larp-shader", "The volumetrics resolve runs as one console wave of 64 lanes on cards with 32-lane waves"),
     sw("LARP_RETIRE_BUCKETS", Bool(Core), "0", "", Startup, 0, "larp-gpu", "On: objects let go while a submission may still use them wait in one bucket per submission number"),
     sw("LARP_ROOT_SIG_DEDUP", Bool(Core), "0", "", Startup, 0, "larp-gpu", "Host pipelines whose root signatures have the same bytes share one root signature"),
+    sw("LARP_RQ_DEAD_LDS", Bool(Core), "0", "", Translate, 90, "larp-shader", "A compute program whose structure walks all became host ray queries and that reads no group memory after that loses the walks' stack writes and its group memory allocation; the same results"),
     sw("LARP_RR_FIXES", List, "", "words split by comma, space or semicolon, any case: all, 1, on, reset, fallback, exposure; others ignored", Startup, 0, "larp-gpu", "Ray Reconstruction fixes to turn on: reset, fallback, exposure, or all"),
     sw("LARP_RR_GBUFFER_BY_SIZE", Bool(CoreOn), "1", "", Startup, 0, "larp-gpu", "On: ray reconstruction's guides come from the newest G-buffer that covers the scene, not the last one bound"),
     sw("LARP_RR_HOLD", Bool(CoreOn), "1", "", Startup, 0, "larp-gpu", "Frames without guides or camera are evaluated on the last held ones, no new feature made; 0 turns it off"),

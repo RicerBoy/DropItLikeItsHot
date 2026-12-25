@@ -16,7 +16,9 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+mod rawplaces;
 mod stripes;
+use rawplaces::RawPlaces;
 use stripes::Stripes;
 
 #[repr(align(64))]
@@ -64,11 +66,10 @@ pub(crate) struct HostHeap {
     heap_view: ([std::sync::atomic::AtomicU64; 2], Mutex<bool>),
     /// `LARP_CS_CONST_ROOTS`: the GPU address of the heap view's first byte (0: none yet).
     heap_view_gpu: std::sync::atomic::AtomicU64,
-    /// `LARP_CS_CONST_ROOTS`: for each dynamic slot [`HostHeap::raw_at`] made last, the GPU
-    /// address of the view's first byte and its bytes (high half) with the bytes of the buffer
-    /// from there (low half, at most `u32::MAX`); zeros for a slot made otherwise since. Empty
-    /// with the switch off.
-    raws: Box<[[std::sync::atomic::AtomicU64; 2]]>,
+    /// `LARP_CS_CONST_ROOTS`: for each dynamic slot that shows a raw view [`HostHeap::raw_at`]
+    /// made, where it lies on the card ([`RawPlaces`]); forgotten when the slot is given back or
+    /// made otherwise. Empty with the switch off.
+    raws: RawPlaces,
     /// The record (view index and generation) each slot was last made from
     /// ([`HostHeap::make_from`]). Protected per slot by the heap's fixed stripe
     /// mapping (`LARP_DESCRIPTOR_STRIPES`) so all 8 recording threads do not
@@ -604,9 +605,7 @@ impl HostHeap {
             sampler,
             heap_view: Default::default(),
             heap_view_gpu: std::sync::atomic::AtomicU64::new(0),
-            raws: (0..if !sampler && root_places_asked() { dynamic as usize } else { 0 })
-                .map(|_| Default::default())
-                .collect(),
+            raws: RawPlaces::new(dynamic_base, if !sampler && root_places_asked() { dynamic as usize } else { 0 }),
             made_locks: (0..stripes.len()).map(|_| MadeStripe(Mutex::new(()))).collect(),
             stripes,
             made: (0..count as usize)
@@ -1533,6 +1532,10 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.dynamic_base) else {
             return;
         };
+        // Their raw views' places go first, while the slots still read taken: the buffers go
+        // with `old`, and a list that takes a slot next must not bind a root constant buffer
+        // at one (`RawPlaces`).
+        self.raws.forget_run(first, n);
         // (What the slots kept is taken while they still read taken: #1735, `give_back`.)
         let old = give_back(&self.next, &self.kept, self.dynamic_base, self.dynamic, at, n, |given| {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
@@ -1558,6 +1561,7 @@ impl HostHeap {
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
     pub(crate) fn make_null(&self, index: u32) {
+        self.raws.forget(index);
         if self.sampler {
             self.null_sampler(index);
         } else {
@@ -1583,6 +1587,9 @@ impl HostHeap {
     /// Makes slot `index` (a single slot of a list) from `view`, a null view if the host cannot: the host resource it
     /// shows, for the list to hold.
     pub(crate) fn make_held(&self, index: u32, view: &View) -> Option<ID3D12Resource> {
+        // Another kind of view than the raw view it may have shown: no root constant buffer is
+        // bound at that view's memory through this slot (`RawPlaces`).
+        self.raws.forget(index);
         #[cfg(feature = "diagnostics")]
         {
             crate::nullviews::clear();
@@ -1609,6 +1616,7 @@ impl HostHeap {
     /// Makes slot `index` (as [`HostHeap::make_held`]) a null view of the
     /// kind `view` is.
     pub(crate) fn make_null_for(&self, index: u32, view: &View) {
+        self.raws.forget(index);
         null_for(view, self.at(index));
         self.publish(index);
         self.set_shift(index, 0);
@@ -1616,6 +1624,8 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        // (a raw view made at it records itself again after: `raw_at`)
+        self.raws.forget(index);
         #[cfg(feature = "diagnostics")]
         if let Some(resource) = &resource {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
@@ -1637,6 +1647,8 @@ impl HostHeap {
     /// submission running a lock they share and an allocation.
     fn keep_shown(&self, index: u32, resource: &ID3D12Resource) {
         use windows::core::Interface;
+        // (as in `keep`)
+        self.raws.forget(index);
         #[cfg(feature = "diagnostics")]
         crate::host::shown_after_let_go(resource, index, "kept by the slot");
         if let Some(slot) = self.kept.get(index as usize) {
@@ -1677,13 +1689,10 @@ impl HostHeap {
         self.publish(index);
         self.set_shift(index, 0);
         self.keep_shown(index, buffer);
-        if let Some(raw) = self.raw_record(index) {
-            use std::sync::atomic::Ordering::Relaxed;
+        if self.raws.keeps(index) {
             // SAFETY: a live buffer.
             let (gpu, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
-            let room = width.saturating_sub(offset).min(u64::from(u32::MAX));
-            raw[0].store(gpu + offset, Relaxed);
-            raw[1].store(len.min(u64::from(u32::MAX)) << 32 | room, Relaxed);
+            self.raws.set(index, gpu + offset, len, width.saturating_sub(offset));
         }
     }
 
@@ -1694,26 +1703,13 @@ impl HostHeap {
         self.publish(index);
         self.set_shift(index, 0);
         self.keep(index, None);
-        if let Some(raw) = self.raw_record(index) {
-            raw[0].store(0, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    /// The record [`HostHeap::raws`] keeps of dynamic slot `index`; none for any other slot
-    /// (and with `LARP_CS_CONST_ROOTS` off).
-    fn raw_record(&self, index: u32) -> Option<&[std::sync::atomic::AtomicU64; 2]> {
-        self.raws.get(index.checked_sub(self.dynamic_base)? as usize)
     }
 
     /// `LARP_CS_CONST_ROOTS`: where the raw view [`HostHeap::raw_at`] last made at dynamic slot
     /// `index` begins on the card (the GPU address of its first byte), its bytes, and the bytes
     /// of its buffer from there; none for a slot it did not make.
     pub(crate) fn raw_place(&self, index: u32) -> Option<(u64, u64, u64)> {
-        use std::sync::atomic::Ordering::Relaxed;
-        let raw = self.raw_record(index)?;
-        let gpu = raw[0].load(Relaxed);
-        let sizes = raw[1].load(Relaxed);
-        (gpu != 0).then_some((gpu, sizes >> 32, sizes & u64::from(u32::MAX)))
+        self.raws.place(index)
     }
 
     /// `LARP_CS_CONST_ROOTS`: where byte `offset` of the heap view lies on the card and the
@@ -5149,6 +5145,7 @@ mod give_back_tests {
 fn root_places_asked() -> bool {
     larp_shader::emit::cs_const_roots()
         || larp_shader::emit::composite_lean()
+        || larp_shader::emit::gfx_roots_targeted()
         || larp_shader::emit::cs_table_roots()
         || larp_shader::emit::gfx_table_roots()
 }

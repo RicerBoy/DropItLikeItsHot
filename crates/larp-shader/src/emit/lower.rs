@@ -5094,6 +5094,10 @@ impl<'a> Lower<'a> {
         let (plain, fa, fb) = if flm3 { self.s.m.flm3_plain(a, b) } else { (false, false, false) };
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         if plain {
+            // (`LARP_FINITE_GUARDS2`: a product made plain in a program it let the pass into)
+            if super::bitcode::opt::lmb::lifted_now() {
+                super::bitcode::opt::lmb::count_lifted(0, 1, 0);
+            }
             return m;
         }
         let zero = self.s.m.f32(0);

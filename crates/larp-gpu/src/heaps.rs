@@ -94,6 +94,26 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
+    /// What a heap or piece of this kind is, for `crate::freedtrace`.
+    fn word(self) -> &'static str {
+        match self {
+            Kind::Card => "a heap of placed buffers, card",
+            Kind::Upload => "a heap of placed buffers, upload",
+            Kind::ReadBack => "a heap of placed buffers, read-back",
+            Kind::Shared => "a heap of placed buffers, shared",
+        }
+    }
+
+    /// What a buffer placed in a heap of this kind is, for `crate::freedtrace`.
+    fn piece_word(self) -> &'static str {
+        match self {
+            Kind::Card => "a piece of a card heap of placed buffers",
+            Kind::Upload => "a piece of an upload heap of placed buffers",
+            Kind::ReadBack => "a piece of a read-back heap of placed buffers",
+            Kind::Shared => "a piece of a shared heap of placed buffers",
+        }
+    }
+
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
         if self == Kind::Card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
@@ -231,6 +251,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     crate::hostmem::heap_of_pieces(kind.place(), size);
     crate::residency::set_heap(device, &heap, kind.residency());
     crate::host::name(&heap, || "a heap of placed buffers".into());
+    crate::freedtrace::track_heap(device, &heap, kind.word());
     let mut free = BTreeMap::new();
     if size > len {
         free.insert(len, size - len);
@@ -518,6 +539,8 @@ pub(crate) fn buffer(
     // Counted while taken; a lost piece stays counted, as it stays taken.
     crate::hostmem::piece(pool, kind.place(), len);
     COUNT[0].fetch_add(1, Ordering::Relaxed);
+    // (`LARP_FREED_TRACE`: its end gives the piece back; the caller's word is not kept)
+    crate::freedtrace::track(&buffer, kind.piece_word(), pool.name(), crate::freedtrace::Mem::Placed, size);
     Some(buffer)
 }
 
@@ -557,6 +580,8 @@ impl Tiles {
 
 impl Drop for Tiles {
     fn drop(&mut self) {
+        const WHAT: &str = "tile memory back to a heap of placed buffers";
+        crate::freedtrace::range_back_in_heap(&self.heap, self.at, self.len, WHAT, self.pool.name());
         crate::hostmem::piece_back(self.pool, self.kind.place(), self.len);
         put_back(self.kind as usize, self.number, self.at, self.len);
     }
